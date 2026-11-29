@@ -5,6 +5,8 @@ export class Source {
     this.cache = null;
     this.cacheStart = 0;
     this.controller = new AbortController();
+    // Whether a second reader (the subtitle cue index) costs no transfer.
+    this.local = input instanceof Blob;
     if (input instanceof Blob) {
       this.size = input.size;
       this.name = input.name || "video.mkv";
@@ -33,6 +35,7 @@ export class Source {
         );
       }
       this.cache = new Uint8Array(await response.arrayBuffer());
+      this.local = true;
     }
     if (!Number.isSafeInteger(this.size) || this.size <= 0)
       throw new Error("Invalid media length");

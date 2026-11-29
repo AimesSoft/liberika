@@ -291,8 +291,14 @@ will be rejected if the necessary codec configuration is absent.
 Embedded ASS/SSA and external ASS/SSA, SRT and WebVTT are supported. Plain SRT/VTT
 is converted to ASS text; rich VTT positioning/HTML markup is not preserved.
 Embedded ASS seeks use five seconds of preroll and retain already observed
-events. A first seek into a long event that began before the preroll window can
-miss that event; external full ASS scripts do not have this limitation.
+events. For a local file, or a remote one small enough to be fetched whole, the
+first seek also starts indexing the file's ASS packets in the worker's idle
+time, a slice at a time. Once the index is complete (`stats.subtitleIndexing` is
+false again), a seek also shows the events that began before the preroll window
+and are still on, such as signs or song lyrics. Until then, and for HTTP Range
+sources, which are not read a second time, a seek into a long event that began
+before the window can miss that event. External full ASS scripts do not have
+this limitation.
 
 Bitmap subtitles, embedded non-ASS subtitle conversion, DRM, live sources with
 unknown length, and desktop HDR/EDR/Dolby Vision processing are not part of
@@ -316,6 +322,9 @@ in Chrome **155.0.8059.85** on macOS using synthetic media. Coverage includes:
 The standalone regression also renders Chinese/Japanese subtitles and danmaku
 on a WebM with no font attachments, checks that no separate fallback-font request
 occurs, and verifies that the shared font bytes match the complete source asset.
+It checks the captured pixels after paused seeks into embedded ASS cues that
+began long before the preroll window: the first seek after opening, a forward
+seek and a backward seek to a cue libass had pruned.
 
 Erika's regression lives in `web/browser.test.mjs`; its report and screenshots
 are written to `target/web-review/` in that repository. On the same date, Safari

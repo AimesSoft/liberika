@@ -157,6 +157,52 @@ try {
     timeout: 8000,
   });
   await page.evaluate(() => player.pause());
+  console.log("stage: long cues");
+  // Paused seeks into embedded cues that began long before the read-back
+  // window: the first seek after opening, a forward seek past libass's prune
+  // delay, and a backward seek to a cue pruned since then.
+  await page.evaluate(async (url) => {
+    await player.open(await (await fetch(url)).blob());
+    window.subtitleRegions = async () => {
+      const bitmap = await createImageBitmap(await player.capture(640));
+      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height),
+        context = canvas.getContext("2d");
+      context.drawImage(bitmap, 0, 0);
+      const lit = (top, bottom) => {
+        const data = context.getImageData(0, top, bitmap.width, bottom - top).data;
+        let count = 0;
+        for (let i = 0; i < data.length; i += 4)
+          if (data[i] + data[i + 1] + data[i + 2] > 300) count++;
+        return count > 0;
+      };
+      const third = Math.round(bitmap.height / 3);
+      return { top: lit(0, third), bottom: lit(bitmap.height - third, bitmap.height) };
+    };
+  }, base + "/fixtures/long-cues.mkv");
+  const longCues = [];
+  for (const [seconds, expected] of [
+    [15, { top: true, bottom: true }],
+    [80, { top: true, bottom: false }],
+    [16, { top: true, bottom: true }],
+  ]) {
+    const shown = await page.evaluate(
+      async ([seconds, expected]) => {
+        await player.seek(seconds);
+        let shown;
+        for (let i = 0; i < 50; i++) {
+          shown = await subtitleRegions();
+          if (shown.top === expected.top && shown.bottom === expected.bottom) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        return shown;
+      },
+      [seconds, expected],
+    );
+    longCues.push({ seconds, ...shown });
+    assert.deepEqual(shown, expected, `subtitles on screen after a seek to ${seconds} s`);
+  }
+  await page.waitForFunction(() => player.stats.subtitleIndexing === false);
+  report.longCues = longCues;
   console.log("stage: remote");
   // Remote MKV is over 8 MiB and must use HTTP ranges, including seeks.
   await page.evaluate((url) => player.open(url), base + "/fixtures/test.mkv");

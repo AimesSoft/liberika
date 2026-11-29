@@ -11,10 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-static AVFormatContext *format;
-static AVIOContext *io;
-static AVPacket *packet;
-static int64_t position, source_size;
+static AVFormatContext *format, *scan_format;
+static AVIOContext *io, *scan_io;
+static AVPacket *packet, *scan_packet;
+static int64_t position, scan_position, scan_read_bytes, source_size;
 static double origin;
 static ASS_Library *library;
 static ASS_Renderer *renderer;
@@ -25,24 +25,45 @@ static char *info;
 static int renderer_width, renderer_height, subtitle_changed;
 static size_t font_bytes;
 static char default_family[1024] = "Droid Sans Fallback";
+/* Every packet of the file's ASS/SSA streams, read once by a second demuxer
+ * (erika_scan) after the first seek. The player's demuxer reads back only a
+ * few seconds before a seek's target, so a cue that began earlier and is
+ * still on (a sign, a song's lyrics) is found here instead. Subtitle packets
+ * are small, so a whole film's worth fits in memory; a file whose packets
+ * outgrow CUE_INDEX_BYTE_LIMIT keeps the read-back as its only backfill. */
+typedef struct { int stream; long long start, duration; char *data; int size; } Cue;
+static Cue *cues;
+static int cue_count, cue_capacity;
+static size_t cue_bytes;
+enum { SCAN_IDLE, SCAN_RUNNING, SCAN_COMPLETE, SCAN_UNAVAILABLE };
+static int scan_state, backfill_pending;
+#define CUE_INDEX_BYTE_LIMIT (64*1024*1024)
+#define SCAN_STEP_BYTES (1024*1024)
+#define SCAN_STEP_PACKETS 4096
 
 EM_ASYNC_JS(int, source_read, (double offset, int destination, int length), {
     try { return await Module.readSource(offset, destination, length); }
     catch (e) { Module.sourceError = String(e); return -5; }
 });
+// `opaque` is the reading position of the demuxer the I/O context belongs to.
 static int read_packet(void *opaque, uint8_t *buffer, int size) {
-    if (position >= source_size) return AVERROR_EOF;
-    int remaining = (int)((source_size-position) < size ? source_size-position : size);
-    int count = source_read((double)position, (int)(uintptr_t)buffer, remaining);
-    if (count > 0) position += count;
+    int64_t *at = opaque;
+    if (*at >= source_size) return AVERROR_EOF;
+    int remaining = (int)((source_size-*at) < size ? source_size-*at : size);
+    int count = source_read((double)*at, (int)(uintptr_t)buffer, remaining);
+    if (count > 0) {
+        *at += count;
+        if (at == &scan_position) scan_read_bytes += count;
+    }
     return count == 0 ? AVERROR_EOF : count;
 }
 static int64_t seek_source(void *opaque, int64_t offset, int whence) {
+    int64_t *at = opaque;
     if (whence == AVSEEK_SIZE) return source_size;
     whence &= ~AVSEEK_FORCE;
-    int64_t next = whence == SEEK_SET ? offset : whence == SEEK_CUR ? position+offset : whence == SEEK_END ? source_size+offset : -1;
+    int64_t next = whence == SEEK_SET ? offset : whence == SEEK_CUR ? *at+offset : whence == SEEK_END ? source_size+offset : -1;
     if (next < 0 || next > source_size) return AVERROR(EINVAL);
-    return position = next;
+    return *at = next;
 }
 static int fail(int code) { av_strerror(code, error_text, sizeof(error_text)); return code; }
 const char *erika_error(void) { return error_text; }
@@ -59,7 +80,22 @@ static const char *metadata(AVDictionary *dict, const char *key) {
     AVDictionaryEntry *entry = av_dict_get(dict, key, NULL, 0);
     return entry ? entry->value : "";
 }
+static int is_ass(const AVCodecParameters *p) { return p->codec_id==AV_CODEC_ID_ASS || p->codec_id==AV_CODEC_ID_SSA; }
+static long long cue_start(const AVStream *s, const AVPacket *p) { return (long long)(((p->pts==AV_NOPTS_VALUE?0:p->pts*av_q2d(s->time_base))-origin)*1000); }
+static long long cue_duration(const AVStream *s, const AVPacket *p) { return (long long)(p->duration*av_q2d(s->time_base)*1000); }
+static void scan_close(void) {
+    av_packet_free(&scan_packet);
+    avformat_close_input(&scan_format);
+    if (scan_io) { av_freep(&scan_io->buffer); avio_context_free(&scan_io); }
+    scan_position = 0;
+    scan_read_bytes = 0;
+}
+static void cues_free(void) {
+    for (int i=0; i<cue_count; ++i) av_free(cues[i].data);
+    av_freep(&cues); cue_count = cue_capacity = 0; cue_bytes = 0;
+}
 void erika_close(void) {
+    scan_close(); cues_free(); scan_state = SCAN_IDLE; backfill_pending = 0;
     if (subtitles) ass_free_track(subtitles);
     if (renderer) ass_renderer_done(renderer);
     if (library) ass_library_done(library);
@@ -74,7 +110,7 @@ int erika_open(double size, const char *name) {
     erika_close(); position = 0; source_size = (int64_t)size;
     uint8_t *buffer = av_malloc(65536);
     if (!buffer) return fail(AVERROR(ENOMEM));
-    io = avio_alloc_context(buffer, 65536, 0, NULL, read_packet, NULL, seek_source);
+    io = avio_alloc_context(buffer, 65536, 0, &position, read_packet, NULL, seek_source);
     if (!io) { av_free(buffer); return fail(AVERROR(ENOMEM)); }
     format = avformat_alloc_context();
     if (!format) return fail(AVERROR(ENOMEM));
@@ -143,7 +179,7 @@ int erika_subtitle_select(int stream) {
     if (stream < 0) return 0;
     if (!format || (unsigned)stream>=format->nb_streams) return fail(AVERROR(EINVAL));
     AVCodecParameters *p=format->streams[stream]->codecpar;
-    if (p->codec_id!=AV_CODEC_ID_ASS && p->codec_id!=AV_CODEC_ID_SSA) return fail(AVERROR(ENOSYS));
+    if (!is_ass(p)) return fail(AVERROR(ENOSYS));
     subtitles=ass_new_track(library);
     if (!subtitles) return fail(AVERROR(ENOMEM));
     ass_process_codec_private(subtitles,(char*)p->extradata,p->extradata_size);
@@ -171,8 +207,7 @@ int erika_read(void) {
     if (result<0) return fail(result);
     if (packet->stream_index==subtitle_stream && subtitles) {
         AVStream *s=format->streams[subtitle_stream];
-        double pts=(packet->pts==AV_NOPTS_VALUE?0:packet->pts*av_q2d(s->time_base))-origin;
-        ass_process_chunk(subtitles,(char*)packet->data,packet->size,(long long)(pts*1000),(long long)(packet->duration*av_q2d(s->time_base)*1000));
+        ass_process_chunk(subtitles,(char*)packet->data,packet->size,cue_start(s,packet),cue_duration(s,packet));
     }
     return 1;
 }
@@ -188,7 +223,85 @@ int erika_seek(double seconds) {
     av_packet_unref(packet);
     // ASS events are on an absolute timeline. Keep already observed long events
     // across seeks; libass read-order checking suppresses replayed duplicates.
+    // Those that began before the read-back come from the cue index.
+    backfill_pending = 1;
     return 0;
+}
+// A second demuxer over the same source. Nothing is parsed: the scan only
+// looks at the subtitle packets' times and copies them.
+static int scan_open(void) {
+    int wanted = 0;
+    for (unsigned i=0; i<format->nb_streams; ++i) wanted |= is_ass(format->streams[i]->codecpar);
+    if (!wanted) return AVERROR(ENOENT);
+    uint8_t *buffer = av_malloc(65536);
+    if (!buffer) return AVERROR(ENOMEM);
+    scan_position = 0;
+    scan_io = avio_alloc_context(buffer, 65536, 0, &scan_position, read_packet, NULL, seek_source);
+    if (!scan_io) { av_free(buffer); return AVERROR(ENOMEM); }
+    scan_format = avformat_alloc_context(); scan_packet = av_packet_alloc();
+    if (!scan_format || !scan_packet) return AVERROR(ENOMEM);
+    scan_format->pb = scan_io;
+    scan_format->flags |= AVFMT_FLAG_CUSTOM_IO | AVFMT_FLAG_NOPARSE | AVFMT_FLAG_NOFILLIN;
+    int code = avformat_open_input(&scan_format, NULL, format->iformat, NULL);
+    if (code < 0) return code;
+    if (scan_format->nb_streams != format->nb_streams) return AVERROR(EINVAL);
+    for (unsigned i=0; i<format->nb_streams; ++i)
+        if (scan_format->streams[i]->codecpar->codec_id != format->streams[i]->codecpar->codec_id) return AVERROR(EINVAL);
+    return 0;
+}
+static int scan_abandon(void) {
+    scan_close(); cues_free(); scan_state = SCAN_UNAVAILABLE; backfill_pending = 0;
+    return 0;
+}
+/* Reads about SCAN_STEP_BYTES more of the file into the cue index. The worker
+ * calls it in slices while its demuxer is idle, so neither playback nor a seek
+ * waits for the whole file. Every stream stays on so that each read returns
+ * after one packet, however far apart the subtitle packets are. Returns 1
+ * while there is more to read, 0 once the index is complete or cannot be
+ * built (a seek then shows only the cues that began in its read-back). */
+int erika_scan(void) {
+    int64_t read_until = scan_read_bytes + SCAN_STEP_BYTES;
+    if (scan_state == SCAN_IDLE) {
+        scan_state = SCAN_RUNNING;
+        scan_read_bytes = 0;
+        read_until = SCAN_STEP_BYTES;
+        if (!format || scan_open() < 0) return scan_abandon();
+    }
+    if (scan_state != SCAN_RUNNING) return 0;
+    for (int packets = 0; scan_read_bytes < read_until && packets < SCAN_STEP_PACKETS; ++packets) {
+        av_packet_unref(scan_packet);
+        int result = av_read_frame(scan_format, scan_packet);
+        if (result == AVERROR_EOF) { scan_close(); scan_state = SCAN_COMPLETE; return 0; }
+        if (result < 0) return scan_abandon();
+        AVStream *s = scan_format->streams[scan_packet->stream_index];
+        if (!is_ass(s->codecpar)) continue;
+        if (scan_packet->size <= 0 || !scan_packet->data) continue;
+        size_t entry_bytes = sizeof(*cues) + (size_t)scan_packet->size;
+        if (entry_bytes > CUE_INDEX_BYTE_LIMIT || cue_bytes > CUE_INDEX_BYTE_LIMIT - entry_bytes) return scan_abandon();
+        if (cue_count == cue_capacity) {
+            int capacity = cue_capacity ? cue_capacity*2 : 256;
+            Cue *grown = av_realloc_array(cues, capacity, sizeof(*cues));
+            if (!grown) return scan_abandon();
+            cues = grown; cue_capacity = capacity;
+        }
+        char *data = av_memdup(scan_packet->data, scan_packet->size);
+        if (!data) return scan_abandon();
+        cues[cue_count++] = (Cue){ scan_packet->stream_index, cue_start(s,scan_packet), cue_duration(s,scan_packet), data, scan_packet->size };
+        cue_bytes += entry_bytes;
+    }
+    return 1;
+}
+// Once the index is complete, gives libass the indexed cues on at `ms`; its
+// read-order check drops those it already has.
+static void backfill(long long ms) {
+    if (!backfill_pending || scan_state == SCAN_IDLE || scan_state == SCAN_RUNNING) return;
+    backfill_pending = 0;
+    if (scan_state != SCAN_COMPLETE || subtitle_stream < 0 || !subtitles) return;
+    for (int i=0; i<cue_count; ++i) {
+        Cue *c = &cues[i];
+        if (c->stream == subtitle_stream && c->start <= ms && ms < c->start + c->duration)
+            ass_process_chunk(subtitles, c->data, c->size, c->start, c->duration);
+    }
 }
 ASS_Image *erika_subtitle_render(double seconds, int width, int height, double scale) {
     if (!subtitles || !renderer) return NULL;
@@ -197,6 +310,7 @@ ASS_Image *erika_subtitle_render(double seconds, int width, int height, double s
         renderer_width=width; renderer_height=height;
     }
     ass_set_font_scale(renderer,scale);
+    backfill((long long)(seconds*1000));
     return ass_render_frame(renderer,subtitles,(long long)(seconds*1000),&subtitle_changed);
 }
 ASS_Image *erika_image_next(ASS_Image *image) { return image->next; }

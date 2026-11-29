@@ -99,6 +99,10 @@ export interface PlayerStats {
   glyphs?: number;
   atlasUploads?: number;
   subtitleImages?: number;
+  /** True while the embedded ASS packets of a local file are being indexed
+   * after its first seek; until then a seek can miss a cue that began more
+   * than five seconds before its target. */
+  subtitleIndexing?: boolean;
   hasVideo?: boolean;
   eof?: boolean;
   renderer?: RendererBackend;

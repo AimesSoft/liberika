@@ -56,6 +56,8 @@ let frames = [],
   flushed = false,
   loaded = false,
   demuxBusy = false,
+  scanning = false,
+  scanFinished = false,
   queue = Promise.resolve(),
   srQueue = Promise.resolve(),
   destroyed = false,
@@ -106,11 +108,13 @@ const check = (result) => {
 };
 async function call(name, types = [], values = []) {
   demuxBusy = true;
+  media.sourceError = null;
   try {
     return check(
       await media.ccall(name, "number", types, values, { async: true }),
     );
   } finally {
+    media.sourceError = null;
     demuxBusy = false;
   }
 }
@@ -252,7 +256,7 @@ async function selectTracks(videoId, audioId) {
     throw new Error(errors.join("; "));
 }
 function schedulePump() {
-  if (scheduled || !loaded || eof || decodeError) return;
+  if (scheduled || !loaded || (eof && !scanning) || decodeError) return;
   scheduled = true;
   setTimeout(() => {
     scheduled = false;
@@ -262,8 +266,17 @@ function schedulePump() {
     });
   }, 0);
 }
+// Builds the embedded subtitles' cue index (see erika_scan) while the demuxer
+// has nothing to do, a slice at a time so presentation never waits for it.
+async function scan(deadline) {
+  while (scanning && loaded && performance.now() < deadline) {
+    const more = (await call("erika_scan")) > 0;
+    scanning = more;
+    if (!more) scanFinished = true;
+  }
+}
 async function pump() {
-  if (!loaded || eof || decodeError) return;
+  if (!loaded || decodeError) return;
   const deadline = performance.now() + 8;
   let loops = 0;
   while (loaded && !eof && loops++ < 64 && performance.now() < deadline) {
@@ -292,7 +305,7 @@ async function pump() {
       video.decodeQueueSize >= 8 ||
       (audio?.decodeQueueSize || 0) >= 16
     )
-      return;
+      return scan(deadline);
     const p = packet;
     packet = null;
     if (p.stream === videoTrack.id) {
@@ -310,7 +323,8 @@ async function pump() {
     flushed = true;
     await Promise.all([video.flush(), audio?.flush()]);
     send("eof", { generation });
-  } else schedulePump();
+  } else if (eof) await scan(deadline);
+  else schedulePump();
 }
 function draw(t) {
   if (!loaded || !renderer || rendererLost) return;
@@ -381,6 +395,7 @@ function draw(t) {
         glyphs: renderer.glyphs,
         atlasUploads: renderer.uploads,
         subtitleImages: renderer.subtitleImages?.length || 0,
+        subtitleIndexing: scanning,
         hasVideo: !!currentFrame,
         eof,
         renderer: renderer.backend,
@@ -451,13 +466,14 @@ const methods = {
   async open({ input, epoch, hardwareDecode: hardware = true }) {
     hardwareDecode = hardware;
     loaded = false;
+    scanning = false;
+    scanFinished = false;
     generation = epoch;
     for (const key of Object.keys(stats)) stats[key] = 0;
     disposeDecoders();
     source?.close();
     source = new Source();
     await source.open(input);
-    media.sourceError = null;
     await call("erika_open", ["number", "string"], [source.size, source.name]);
     info = JSON.parse(media.UTF8ToString(media._erika_info()));
     for (const track of info.tracks) {
@@ -521,6 +537,9 @@ const methods = {
     flushed = false;
     send("log", { message: "web seek demux" });
     await call("erika_seek", ["number"], [Math.max(0, time - 5)]);
+    // The read-back misses cues that began before it; the first seek starts
+    // the cue index that finds them. A network source is not read twice.
+    scanning = source.local && !scanFinished;
     send("log", { message: "web seek decoder" });
     makeDecoders();
     danmaku.reset();
@@ -607,7 +626,7 @@ const methods = {
     source?.close();
     source = null;
     packet = null;
-    eof = flushed = false;
+    eof = flushed = scanning = scanFinished = false;
     media._erika_close();
     danmaku.load("[]");
     renderer.clearSubtitles();
@@ -618,6 +637,7 @@ const methods = {
   async destroy() {
     destroyed = true;
     loaded = false;
+    scanning = scanFinished = false;
     generation++;
     disposeDecoders();
     source?.close();
