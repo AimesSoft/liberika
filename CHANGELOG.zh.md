@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+### Windows
+
+- 宿主可选择 GPU：`erika_graphics_adapters_json` 列出适配器及其 PCI 位置，`erika_set_preferred_adapter_luid` 让 D3D11VA 解码器和 D3D11 渲染器（以及随之的超分）使用指定适配器。Flutter 插件提供 `ErikaPlayer.graphicsAdapters()` 与 `ErikaPlayer.setPreferredGraphicsAdapter()`。
+- 调试 HUD 与诊断快照显示渲染器所在的 GPU；HUD 还显示超分模式、实现、帧数与回退次数。
+
 ### 浏览器
 
 - Web 运行时以 `@aimessoft/liberika-web` 和不含回退字体的 `@aimessoft/liberika-web-nofont` 发布到 npm，Vite 无需配置即可打包。

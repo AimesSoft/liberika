@@ -767,6 +767,15 @@ ErikaStatus erika_presenter_windows_flutter_texture_iunknown(ErikaPresenterHandl
 
 Windows only; this symbol is not exported on other platforms. Returns the latest completed, immutable SDR Flutter GPU frame as an **AddRef'd `IUnknown*`**. The caller owns the reference and must `Release` it. Keep the reference while consuming the frame; its texture contents remain unchanged throughout its lifetime. A null output pointer returns `NullPointer`. With a valid presenter but no completed Flutter texture, it returns `PlayerError` and clears the output pointer. Drive rendering before requesting a frame.
 
+### Windows GPU adapter
+
+```c
+char *erika_graphics_adapters_json(void);
+void erika_set_preferred_adapter_luid(uint64_t luid);
+```
+
+Windows only; elsewhere the list is `NULL` and the setter does nothing. By default the D3D11VA decoder and the D3D11 renderer use the system default adapter, which on a machine with an integrated and a discrete GPU is often the integrated one. `erika_graphics_adapters_json` lists the adapters as a JSON array in DXGI order — `name`, `luid` (decimal string), `vendorId`, `deviceId`, `dedicatedVideoMemory`, `software`, `systemDefault`, `highPerformance`, `pciLocation` (`bus:device.function` in hex, `null` for software and virtual adapters) — to free with `erika_string_free`. `erika_set_preferred_adapter_luid` names the adapter, process-wide, that decoders and renderers created afterwards use; super-resolution follows the renderer. `0` restores the system default. Set it before opening media. Video shown through a Flutter texture must stay on Flutter's adapter.
+
 ### Render loop and events
 
 ```c

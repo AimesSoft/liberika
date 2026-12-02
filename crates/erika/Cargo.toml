@@ -71,6 +71,7 @@ coreaudio-rs.workspace = true
 [target.'cfg(target_os = "windows")'.dependencies]
 ash = "0.38.0"
 windows = { workspace = true, features = [
+  "Wdk_Graphics_Direct3D",
   "Win32_Foundation",
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D_Fxc",

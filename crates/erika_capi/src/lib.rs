@@ -1077,6 +1077,52 @@ pub unsafe extern "C" fn erika_embedded_fallback_font(out_length: *mut usize) ->
     font.map_or(std::ptr::null(), <[u8]>::as_ptr)
 }
 
+/// The GPU adapters Erika can use, as a JSON array in DXGI enumeration order:
+/// `name`, `luid` (decimal string), `vendorId`, `deviceId`,
+/// `dedicatedVideoMemory`, `software`, `systemDefault`, `highPerformance`,
+/// `pciLocation` (`bus:device.function` in hex; null for software and virtual
+/// adapters). Free it with erika_string_free. Windows only; NULL elsewhere.
+#[unsafe(no_mangle)]
+pub extern "C" fn erika_graphics_adapters_json() -> *mut c_char {
+    #[cfg(target_os = "windows")]
+    {
+        let adapters: Vec<_> = erika::gpu_adapter::adapters()
+            .into_iter()
+            .map(|adapter| {
+                serde_json::json!({
+                    "name": adapter.name,
+                    "luid": adapter.luid.to_string(),
+                    "vendorId": adapter.vendor_id,
+                    "deviceId": adapter.device_id,
+                    "dedicatedVideoMemory": adapter.dedicated_video_memory,
+                    "software": adapter.software,
+                    "systemDefault": adapter.system_default,
+                    "highPerformance": adapter.high_performance,
+                    "pciLocation": adapter.pci_location.map(|(bus, device, function)| {
+                        format!("{bus:02x}:{device:02x}.{function:x}")
+                    }),
+                })
+            })
+            .collect();
+        option_string_to_c(Some(&serde_json::Value::Array(adapters).to_string()))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::ptr::null_mut()
+    }
+}
+
+/// Names the GPU adapter (by LUID, as listed by erika_graphics_adapters_json)
+/// that decoders and renderers created from now on use; 0 restores the system
+/// default. Process-wide. Windows only; a no-op elsewhere.
+#[unsafe(no_mangle)]
+pub extern "C" fn erika_set_preferred_adapter_luid(luid: u64) {
+    #[cfg(target_os = "windows")]
+    erika::gpu_adapter::set_preferred_adapter_luid(luid);
+    #[cfg(not(target_os = "windows"))]
+    let _ = luid;
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn erika_string_free(value: *mut c_char) {
     if value.is_null() {
