@@ -2401,7 +2401,10 @@ fn int32_safe_header_range(range: ByteRange) -> ByteRange {
         .length
         .is_some_and(|length| range.start.saturating_add(length) > HTTP_ORIGIN_INT32_LIMIT)
     {
-        ByteRange { start: range.start, length: None }
+        ByteRange {
+            start: range.start,
+            length: None,
+        }
     } else {
         range
     }
@@ -3494,13 +3497,19 @@ mod tests {
     #[test]
     fn int32_safe_header_range_keeps_wanted_length() {
         let limit = HTTP_ORIGIN_INT32_LIMIT;
-        let safe = int32_safe_header_range(ByteRange { start: 1000, length: Some(4096) });
+        let safe = int32_safe_header_range(ByteRange {
+            start: 1000,
+            length: Some(4096),
+        });
         assert_eq!(http_range_header(safe), "bytes=1000-5095");
         assert_eq!(safe.length, Some(4096));
 
         // Be conservative at the boundary: a bounded end at 2^31 is dropped
         // too, rather than betting on the origin's exact integer conversion.
-        let wanted = ByteRange { start: limit - 1, length: Some(2) };
+        let wanted = ByteRange {
+            start: limit - 1,
+            length: Some(2),
+        };
         let safe = int32_safe_header_range(wanted);
         assert_eq!(http_range_header(safe), "bytes=2147483646-");
         assert_eq!(safe.length, None);
@@ -3508,7 +3517,10 @@ mod tests {
 
         // Past the limit the header goes open-ended, but the caller's wanted
         // length is untouched so the body loop still stops at the requested end.
-        let wanted = ByteRange { start: limit, length: Some(4096) };
+        let wanted = ByteRange {
+            start: limit,
+            length: Some(4096),
+        };
         let safe = int32_safe_header_range(wanted);
         assert_eq!(http_range_header(safe), "bytes=2147483647-");
         assert_eq!(safe.length, None);
@@ -3516,7 +3528,10 @@ mod tests {
 
         // A start already past the limit is served open-ended from the true
         // anchor -- no clamping, no body prefix to skip.
-        let safe = int32_safe_header_range(ByteRange { start: 2_300_000_000, length: Some(4096) });
+        let safe = int32_safe_header_range(ByteRange {
+            start: 2_300_000_000,
+            length: Some(4096),
+        });
         assert_eq!(http_range_header(safe), "bytes=2300000000-");
         assert_eq!(safe.length, None);
     }
