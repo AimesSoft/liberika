@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use erika_ffmpeg_sys as sys;
 
-use crate::core::TrackKind;
+use crate::core::{MediaRequest, TrackKind};
 use crate::ffmpeg::{DecoderOutputFrame, Demuxer, Frame, StreamSelection};
-use crate::source::source_from_uri;
+use crate::source::source_from_uri_with_options;
 
 /// Frames are measured at this size, which is plenty for averages.
 const WIDTH: i32 = 64;
@@ -34,16 +34,50 @@ pub struct OpeningFrame {
     pub red_share: f32,
 }
 
-/// The frames of the first `seconds` of the video at `uri`, `per_second`
-/// of them each second.
+/// The frames of the first `seconds` (clamped to `0.5..=60.0`) of the video
+/// at `uri`, `per_second` (clamped to `0.5..=30.0`) of them each second. Returns
+/// an error if `seconds` or `per_second` is non-finite.
+///
+/// See [`opening_profile_with_request`] to pass HTTP headers or other
+/// [`MediaRequest`] options.
 pub fn opening_profile(
     uri: &str,
     seconds: f64,
     per_second: f64,
 ) -> Result<Vec<OpeningFrame>, String> {
+    opening_profile_with_request(&MediaRequest::new(uri), seconds, per_second)
+}
+
+/// The frames of the first `seconds` (clamped to `0.5..=60.0`) of the video
+/// described by `request`, `per_second` (clamped to `0.5..=30.0`) of them each
+/// second. Returns an error if `seconds` or `per_second` is non-finite.
+///
+/// Honors `request.uri`, `request.source_hint`, `request.http_headers`,
+/// `request.http_read_ahead_bytes`, and `request.http_back_buffer_bytes`
+/// (`http_*` fields only apply to HTTP(S) sources and are ignored for non-HTTP
+/// sources). Always samples from the beginning of the video
+/// (`request.start_position` is ignored).
+pub fn opening_profile_with_request(
+    request: &MediaRequest,
+    seconds: f64,
+    per_second: f64,
+) -> Result<Vec<OpeningFrame>, String> {
+    if !seconds.is_finite() {
+        return Err("opening profile duration must be finite".into());
+    }
+    if !per_second.is_finite() {
+        return Err("opening profile sample rate must be finite".into());
+    }
     let seconds = seconds.clamp(0.5, 60.0);
     let interval = 1.0 / per_second.clamp(0.5, 30.0);
-    let source = source_from_uri(uri).map_err(|error| error.to_string())?;
+    let source = source_from_uri_with_options(
+        &request.uri,
+        request.source_hint,
+        request.http_headers.clone(),
+        request.http_read_ahead_bytes,
+        request.http_back_buffer_bytes,
+    )
+    .map_err(|error| error.to_string())?;
     let mut demuxer = Demuxer::open_source(source).map_err(|error| error.to_string())?;
     let video = demuxer
         .probe()
@@ -216,6 +250,275 @@ fn measure(pixels: &[u8], time: f64) -> OpeningFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::any::Any;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    use crate::core::MediaSourceHint;
+
+    const TEST_AUTH_HEADER: &str = "Bearer opening-secret-token";
+    const TEST_COOKIE_HEADER: &str = "session=opening-cookie";
+
+    fn playback_fixture_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/playback/playback-fixture.mkv")
+    }
+
+    fn read_http_head(stream: &TcpStream) -> Option<String> {
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => return None,
+                Ok(_) if line == "\r\n" => return Some(head),
+                Ok(_) => head.push_str(&line),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn header_value<'a>(head: &'a str, target_name: &str) -> Option<&'a str> {
+        head.lines().skip(1).find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case(target_name)
+                .then_some(value.trim())
+        })
+    }
+
+    fn parse_byte_range(value: &str, len: usize) -> Option<(usize, usize)> {
+        let spec = value.strip_prefix("bytes=")?;
+        let (start_str, end_str) = spec.trim().split_once('-')?;
+        let start = start_str.trim().parse::<usize>().ok()?;
+        let last = len.checked_sub(1)?;
+        let end = if end_str.trim().is_empty() {
+            last
+        } else {
+            end_str.trim().parse::<usize>().ok()?.min(last)
+        };
+        (start <= end).then_some((start, end))
+    }
+
+    struct ServerHits {
+        auth_head: AtomicUsize,
+        auth_get: AtomicUsize,
+        unauth: AtomicUsize,
+        get_ranges: Mutex<Vec<String>>,
+    }
+
+    impl ServerHits {
+        fn new() -> Self {
+            Self {
+                auth_head: AtomicUsize::new(0),
+                auth_get: AtomicUsize::new(0),
+                unauth: AtomicUsize::new(0),
+                get_ranges: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    struct ClientGuard {
+        handles: Vec<thread::JoinHandle<()>>,
+    }
+
+    impl ClientGuard {
+        fn new() -> Self {
+            Self {
+                handles: Vec::new(),
+            }
+        }
+
+        fn push(&mut self, handle: thread::JoinHandle<()>) {
+            self.handles.push(handle);
+        }
+
+        fn reap_finished(&mut self) {
+            let mut index = 0;
+            while index < self.handles.len() {
+                if self.handles[index].is_finished() {
+                    if let Err(payload) = self.handles.swap_remove(index).join() {
+                        std::panic::resume_unwind(payload);
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+        }
+    }
+
+    impl Drop for ClientGuard {
+        fn drop(&mut self) {
+            let mut first_panic: Option<Box<dyn Any + Send>> = None;
+            for handle in self.handles.drain(..) {
+                if let Err(payload) = handle.join()
+                    && first_panic.is_none()
+                {
+                    first_panic = Some(payload);
+                }
+            }
+            if !thread::panicking()
+                && let Some(payload) = first_panic
+            {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+
+    fn handle_http_client(stream: &mut TcpStream, bytes: &[u8], hits: &ServerHits) {
+        let wait = Duration::from_secs(5);
+        if stream.set_nonblocking(false).is_err()
+            || stream.set_read_timeout(Some(wait)).is_err()
+            || stream.set_write_timeout(Some(wait)).is_err()
+        {
+            return;
+        }
+        let Some(head) = read_http_head(stream) else {
+            return;
+        };
+        let authorized = header_value(&head, "authorization") == Some(TEST_AUTH_HEADER)
+            && header_value(&head, "cookie") == Some(TEST_COOKIE_HEADER);
+        if !authorized {
+            hits.unauth.fetch_add(1, Ordering::Release);
+            let _ = stream.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+
+        let request_line = head.lines().next().unwrap_or_default();
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let target = parts.next().unwrap_or_default();
+        if target != "/fixture.mkv" {
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+        if method == "HEAD" {
+            hits.auth_head.fetch_add(1, Ordering::Release);
+            let response_head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            let _ = stream.write_all(response_head.as_bytes());
+            return;
+        }
+        if method != "GET" {
+            let _ = stream.write_all(
+                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+        hits.auth_get.fetch_add(1, Ordering::Release);
+
+        if let Some(range_value) = header_value(&head, "range") {
+            hits.get_ranges
+                .lock()
+                .unwrap()
+                .push(range_value.to_string());
+            let Some((start, end)) = parse_byte_range(range_value, bytes.len()) else {
+                let response_head = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(response_head.as_bytes());
+                return;
+            };
+            let response_head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                bytes.len(),
+                end - start + 1
+            );
+            if stream.write_all(response_head.as_bytes()).is_ok() {
+                let _ = stream.write_all(&bytes[start..=end]);
+            }
+        } else {
+            let response_head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            if stream.write_all(response_head.as_bytes()).is_ok() {
+                let _ = stream.write_all(bytes);
+            }
+        }
+    }
+
+    struct AuthHttpFixtureServer {
+        uri: String,
+        hits: Arc<ServerHits>,
+        shutdown: Arc<AtomicBool>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl AuthHttpFixtureServer {
+        fn start(bytes: Vec<u8>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let uri = format!("http://{}/fixture.mkv", listener.local_addr().unwrap());
+            let bytes = Arc::new(bytes);
+            let hits = Arc::new(ServerHits::new());
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let worker = {
+                let hits = Arc::clone(&hits);
+                let shutdown = Arc::clone(&shutdown);
+                thread::spawn(move || {
+                    let mut clients = ClientGuard::new();
+                    while !shutdown.load(Ordering::Acquire) {
+                        clients.reap_finished();
+                        match listener.accept() {
+                            Ok((mut stream, _)) => {
+                                let bytes = Arc::clone(&bytes);
+                                let hits = Arc::clone(&hits);
+                                clients.push(thread::spawn(move || {
+                                    handle_http_client(&mut stream, &bytes, &hits);
+                                }));
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::Interrupted
+                                        | std::io::ErrorKind::ConnectionAborted
+                                        | std::io::ErrorKind::ConnectionReset
+                                ) =>
+                            {
+                                thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(error) => panic!("mock HTTP accept failed: {error}"),
+                        }
+                    }
+                    drop(listener);
+                })
+            };
+            Self {
+                uri,
+                hits,
+                shutdown,
+                worker: Some(worker),
+            }
+        }
+
+        fn stop(&mut self) {
+            self.shutdown.store(true, Ordering::Release);
+            if let Some(worker) = self.worker.take() {
+                let result = worker.join();
+                if !thread::panicking() {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
+    impl Drop for AuthHttpFixtureServer {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
 
     #[test]
     fn frames_measure_their_shares() {
@@ -229,6 +532,163 @@ mod tests {
         assert_eq!(frame.red_share, 0.25);
         assert_eq!(frame.white, 0.0);
         assert!(frame.red > frame.green && frame.red > frame.blue);
+    }
+
+    #[test]
+    fn opening_profile_with_request_sends_http_headers_and_matches_local_file() {
+        let fixture_path = playback_fixture_path();
+        let bytes = std::fs::read(&fixture_path).unwrap();
+        let mut server = AuthHttpFixtureServer::start(bytes);
+
+        let request = MediaRequest::new(&server.uri)
+            .with_http_headers(vec![
+                ("Authorization".to_string(), TEST_AUTH_HEADER.to_string()),
+                ("Cookie".to_string(), TEST_COOKIE_HEADER.to_string()),
+            ])
+            .with_http_read_ahead_bytes(64 * 1024)
+            .with_http_back_buffer_bytes(16 * 1024);
+
+        let http_frames = opening_profile_with_request(&request, 2.0, 4.0).unwrap();
+        let local_frames = opening_profile(fixture_path.to_str().unwrap(), 2.0, 4.0).unwrap();
+        server.stop();
+
+        assert!(http_frames.len() >= 8);
+        assert_eq!(http_frames[0].time, 0.0);
+        assert!(http_frames.last().unwrap().time < 2.0);
+        assert_eq!(http_frames, local_frames);
+        assert!(server.hits.auth_head.load(Ordering::Acquire) >= 1);
+        assert!(server.hits.auth_get.load(Ordering::Acquire) >= 2);
+        assert!(
+            server
+                .hits
+                .get_ranges
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|range| range == "bytes=0-65535")
+        );
+        assert_eq!(server.hits.unauth.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn opening_profile_with_request_rejects_unauthorized_without_leaking_header_values() {
+        let mut server = AuthHttpFixtureServer::start(Vec::new());
+
+        let missing_err = opening_profile(&server.uri, 2.0, 4.0).unwrap_err();
+        assert!(
+            missing_err.contains("401"),
+            "expected HTTP 401 error for missing headers, got: {missing_err}"
+        );
+        let after_missing = server.hits.unauth.load(Ordering::Acquire);
+        assert!(after_missing >= 1);
+
+        let sentinel = "wrong-secret-sentinel-999";
+        let wrong_request = MediaRequest::new(&server.uri)
+            .with_http_headers(vec![
+                ("Authorization".to_string(), format!("Bearer {sentinel}")),
+                ("Cookie".to_string(), TEST_COOKIE_HEADER.to_string()),
+            ])
+            .with_http_read_ahead_bytes(64 * 1024);
+        let err = opening_profile_with_request(&wrong_request, 2.0, 4.0).unwrap_err();
+        server.stop();
+
+        assert!(err.contains("401"), "expected HTTP 401 error, got: {err}");
+        assert!(!err.contains(sentinel), "error leaked credential: {err}");
+        assert!(
+            !err.contains(TEST_COOKIE_HEADER),
+            "error leaked cookie: {err}"
+        );
+        assert_eq!(server.hits.auth_head.load(Ordering::Acquire), 0);
+        assert_eq!(server.hits.auth_get.load(Ordering::Acquire), 0);
+        assert!(server.hits.unauth.load(Ordering::Acquire) > after_missing);
+    }
+
+    #[test]
+    fn opening_profile_with_request_honors_source_hint() {
+        let fixture_path = playback_fixture_path();
+        let http_on_file = MediaRequest {
+            source_hint: MediaSourceHint::Http,
+            ..MediaRequest::new(format!("file://{}", fixture_path.display()))
+        };
+        let err = opening_profile_with_request(&http_on_file, 1.0, 2.0).unwrap_err();
+        assert!(
+            err.contains("unsupported source URI"),
+            "unexpected error for Http hint on file URI: {err}"
+        );
+
+        let bytes = std::fs::read(&fixture_path).unwrap();
+        let mut server = AuthHttpFixtureServer::start(bytes);
+        let local_on_http = MediaRequest {
+            source_hint: MediaSourceHint::LocalFile,
+            ..MediaRequest::new(&server.uri).with_http_headers(vec![
+                ("Authorization".into(), TEST_AUTH_HEADER.into()),
+                ("Cookie".into(), TEST_COOKIE_HEADER.into()),
+            ])
+        };
+        let err = opening_profile_with_request(&local_on_http, 1.0, 2.0).unwrap_err();
+        server.stop();
+
+        assert!(
+            err.contains("io error:"),
+            "expected local I/O error for LocalFile hint on HTTP URI, got: {err}"
+        );
+        assert!(
+            !err.contains("http error:"),
+            "unexpected HTTP error for LocalFile hint: {err}"
+        );
+        assert_eq!(server.hits.auth_head.load(Ordering::Acquire), 0);
+        assert_eq!(server.hits.auth_get.load(Ordering::Acquire), 0);
+        assert_eq!(server.hits.unauth.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn opening_profile_with_request_ignores_start_position_and_local_http_headers() {
+        let fixture_path = playback_fixture_path();
+        let path_str = fixture_path.to_str().unwrap();
+        let expected = opening_profile(path_str, 2.0, 4.0).unwrap();
+
+        let request = MediaRequest::new(path_str)
+            .with_start_position(Some(Duration::from_secs(4)))
+            .with_http_headers(vec![("Authorization".into(), TEST_AUTH_HEADER.into())])
+            .with_http_read_ahead_bytes(64 * 1024)
+            .with_http_back_buffer_bytes(16 * 1024);
+        let actual = opening_profile_with_request(&request, 2.0, 4.0).unwrap();
+
+        assert!(!actual.is_empty());
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn opening_profile_rejects_non_finite_parameters() {
+        let fixture_path = playback_fixture_path();
+        let path_str = fixture_path.to_str().unwrap();
+        let request = MediaRequest::new(path_str);
+
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = opening_profile_with_request(&request, invalid, 4.0).unwrap_err();
+            assert!(
+                err.contains("duration must be finite"),
+                "unexpected error for duration {invalid}: {err}"
+            );
+
+            let err = opening_profile_with_request(&request, 2.0, invalid).unwrap_err();
+            assert!(
+                err.contains("sample rate must be finite"),
+                "unexpected error for sample rate {invalid}: {err}"
+            );
+
+            let err = opening_profile(path_str, invalid, 4.0).unwrap_err();
+            assert!(
+                err.contains("duration must be finite"),
+                "unexpected error for opening_profile duration {invalid}: {err}"
+            );
+
+            let err = opening_profile(path_str, 2.0, invalid).unwrap_err();
+            assert!(
+                err.contains("sample rate must be finite"),
+                "unexpected error for opening_profile sample rate {invalid}: {err}"
+            );
+        }
     }
 }
 
