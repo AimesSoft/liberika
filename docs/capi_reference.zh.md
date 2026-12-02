@@ -666,6 +666,15 @@ ErikaStatus erika_presenter_windows_flutter_texture_iunknown(ErikaPresenterHandl
 
 仅限 Windows，其他平台不导出此符号。返回最新已完成且不可变的 SDR Flutter GPU 帧，类型为 **已 AddRef 的 `IUnknown*`**。调用方拥有该引用，必须 `Release`；使用帧期间应保留引用，纹理内容在其整个生命周期内不会改变。输出指针为空时返回 `NullPointer`；presenter 有效但尚无已完成 Flutter 纹理时返回 `PlayerError`，并将输出置空。应先驱动渲染再请求帧。
 
+### Windows GPU 适配器
+
+```c
+char *erika_graphics_adapters_json(void);
+void erika_set_preferred_adapter_luid(uint64_t luid);
+```
+
+仅 Windows；其他平台列表为 `NULL`，设置函数不做任何事。默认情况下 D3D11VA 解码器和 D3D11 渲染器使用系统默认适配器，在同时有核显和独显的机器上常常是核显。`erika_graphics_adapters_json` 以 DXGI 顺序返回 JSON 数组：`name`、`luid`（十进制字符串）、`vendorId`、`deviceId`、`dedicatedVideoMemory`、`software`、`systemDefault`、`highPerformance`、`pciLocation`（十六进制 `bus:device.function`，软件与虚拟适配器为 `null`），用 `erika_string_free` 释放。`erika_set_preferred_adapter_luid` 在进程范围内指定之后创建的解码器和渲染器所用的适配器，超分跟随渲染器；`0` 恢复系统默认。请在打开媒体前设置。经 Flutter 纹理显示的视频必须留在 Flutter 所用的适配器上。
+
 ### 渲染循环与事件
 
 ```c

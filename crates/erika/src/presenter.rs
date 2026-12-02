@@ -2251,6 +2251,16 @@ impl PresenterRuntime {
                 .current_danmaku
                 .as_ref()
                 .map_or(0, |plan| plan.items.len()),
+            gpu_adapter: self.renderer.gpu_adapter_label(),
+            upscaler_mode: renderer.upscaler_mode.label(),
+            upscaler_backend: self
+                .renderer
+                .upscaler_status_detail()
+                .1
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{:?}", renderer.upscaler_backend).to_lowercase()),
+            upscaled_frames: renderer.upscaled_frames,
+            upscaler_fallbacks: renderer.upscaler_fallbacks,
         }
     }
 
@@ -2774,6 +2784,7 @@ impl PresenterRuntime {
                 "lastDanmakuPlanMs": diag::duration_ms_value(snapshot.last_danmaku_plan_duration),
                 "lastRenderMs": diag::duration_ms_value(snapshot.last_render_duration),
                 "lastGpuMs": diag::duration_ms_value(renderer.last_gpu_duration),
+                "gpuAdapter": self.renderer.gpu_adapter_label(),
                 "renderedTestFrames": snapshot.stats.rendered_test_frames,
                 "overlayFrames": snapshot.stats.overlay_frames,
                 "decodedSubtitleFrames": snapshot.stats.decoded_subtitle_frames,

@@ -60,6 +60,13 @@ pub struct DebugHudSnapshot {
     pub output_headroom: f32,
     pub output_fallback: String,
     pub danmaku_items: usize,
+    /// The GPU the renderer is on, where the backend says.
+    pub gpu_adapter: Option<String>,
+    pub upscaler_mode: &'static str,
+    /// The engine running the upscaler (for example `cooperative_matrix`).
+    pub upscaler_backend: String,
+    pub upscaled_frames: u64,
+    pub upscaler_fallbacks: u64,
 }
 
 #[derive(Debug)]
@@ -270,6 +277,17 @@ fn hud_lines(snapshot: &DebugHudSnapshot, decoded_fps: f64, rendered_fps: f64) -
             snapshot.output_fallback,
             snapshot.danmaku_items,
         ),
+        format!(
+            "GPU {}",
+            snapshot.gpu_adapter.as_deref().unwrap_or("unknown")
+        ),
+        format!(
+            "Upscaler {}  Backend {}  Frames {}  Fallback {}",
+            snapshot.upscaler_mode,
+            snapshot.upscaler_backend,
+            snapshot.upscaled_frames,
+            snapshot.upscaler_fallbacks,
+        ),
     ]
 }
 
@@ -442,6 +460,11 @@ mod tests {
             output_headroom: 4.0,
             output_fallback: "none".to_string(),
             danmaku_items: 16,
+            gpu_adapter: Some("NVIDIA GeForce RTX 5080 (PCI c6:00.0)".to_string()),
+            upscaler_mode: "artcnn_c4f32",
+            upscaler_backend: "cooperative_matrix".to_string(),
+            upscaled_frames: 28,
+            upscaler_fallbacks: 0,
         }
     }
 
@@ -478,6 +501,8 @@ mod tests {
         assert!(lines[10].contains("Underflow 1"));
         assert!(lines[11].contains("hdr10-pq"));
         assert!(lines[11].contains("Danmaku 16"));
+        assert!(lines[12].contains("GPU NVIDIA GeForce RTX 5080 (PCI c6:00.0)"));
+        assert!(lines[13].contains("Upscaler artcnn_c4f32  Backend cooperative_matrix"));
     }
 
     #[test]

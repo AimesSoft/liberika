@@ -1177,6 +1177,56 @@ class _ErikaDanmakuConfigPatch {
       value != null && !listEquals(value, previous);
 }
 
+/// A GPU adapter Erika can decode, upscale and render on (Windows).
+class ErikaGraphicsAdapter {
+  const ErikaGraphicsAdapter({
+    required this.name,
+    required this.luid,
+    required this.vendorId,
+    required this.deviceId,
+    required this.dedicatedVideoMemory,
+    required this.software,
+    required this.systemDefault,
+    required this.highPerformance,
+    this.pciLocation,
+  });
+
+  factory ErikaGraphicsAdapter.fromJson(Map<String, Object?> json) =>
+      ErikaGraphicsAdapter(
+        name: json['name'] as String? ?? '',
+        luid: json['luid'] as String? ?? '',
+        vendorId: (json['vendorId'] as num?)?.toInt() ?? 0,
+        deviceId: (json['deviceId'] as num?)?.toInt() ?? 0,
+        dedicatedVideoMemory:
+            (json['dedicatedVideoMemory'] as num?)?.toInt() ?? 0,
+        software: json['software'] == true,
+        systemDefault: json['systemDefault'] == true,
+        highPerformance: json['highPerformance'] == true,
+        pciLocation: json['pciLocation'] as String?,
+      );
+
+  final String name;
+
+  /// The adapter's LUID as a decimal string; stable until the next reboot or
+  /// driver reload.
+  final String luid;
+  final int vendorId;
+  final int deviceId;
+  final int dedicatedVideoMemory;
+  final bool software;
+
+  /// The adapter the system uses when none is named.
+  final bool systemDefault;
+
+  /// The adapter the system ranks first for high performance.
+  final bool highPerformance;
+
+  /// Where the GPU sits on PCI, as `bus:device.function` in hex: it tells two
+  /// GPUs of one model apart and stays the same across reboots. Null for
+  /// software and virtual adapters, which can repeat a real GPU's name.
+  final String? pciLocation;
+}
+
 class ErikaPlayer {
   ErikaPlayer({
     this.outputMode,
@@ -1953,6 +2003,37 @@ class ErikaPlayer {
       if (height != null) 'height': height,
       if (includeDanmaku) 'includeDanmaku': true,
     });
+  }
+
+  /// The GPU adapters Erika can use, in system order. Empty where the
+  /// platform or the loaded runtime does not offer a choice (only Windows
+  /// does).
+  static Future<List<ErikaGraphicsAdapter>> graphicsAdapters() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.windows) {
+      return const [];
+    }
+    final json = await _channel.invokeMethod<String>('graphicsAdapters');
+    if (json == null || json.isEmpty) return const [];
+    return (jsonDecode(json) as List<Object?>)
+        .whereType<Map<String, Object?>>()
+        .map(ErikaGraphicsAdapter.fromJson)
+        .toList(growable: false);
+  }
+
+  /// Names the adapter, by [ErikaGraphicsAdapter.luid], that players opened
+  /// from now on decode, upscale and render on; null restores the system
+  /// default. Process-wide. Video shown through a Flutter texture must stay on
+  /// Flutter's adapter, so pick another adapter only with window overlay
+  /// views. Returns false where the choice is not supported.
+  static Future<bool> setPreferredGraphicsAdapter(String? luid) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.windows) {
+      return false;
+    }
+    return await _channel.invokeMethod<bool>(
+          'setPreferredGraphicsAdapter',
+          <String, Object?>{'luid': luid},
+        ) ??
+        false;
   }
 
   /// Exports an animated GIF through liberika's independent headless pipeline.

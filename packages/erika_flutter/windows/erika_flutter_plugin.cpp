@@ -1062,6 +1062,8 @@ struct ErikaFlutterPlugin::ErikaNativeLibrary {
       ErikaStatus (*)(uint32_t, int32_t, uint64_t, char**);
   using LastErrorMessageFn = char* (*)();
   using StringFreeFn = void (*)(char*);
+  using GraphicsAdaptersJsonFn = char* (*)();
+  using SetPreferredAdapterLuidFn = void (*)(uint64_t);
 
   static std::shared_ptr<ErikaNativeLibrary> Shared() {
     static std::mutex mutex;
@@ -1219,6 +1221,8 @@ struct ErikaFlutterPlugin::ErikaNativeLibrary {
   LogReadJsonFn log_read_json = nullptr;
   LastErrorMessageFn last_error_message = nullptr;
   StringFreeFn string_free = nullptr;
+  GraphicsAdaptersJsonFn graphics_adapters_json = nullptr;
+  SetPreferredAdapterLuidFn set_preferred_adapter_luid = nullptr;
 
  private:
   ErikaNativeLibrary() {
@@ -1354,6 +1358,10 @@ struct ErikaFlutterPlugin::ErikaNativeLibrary {
     last_error_message =
         LoadOptional<LastErrorMessageFn>("erika_last_error_message");
     string_free = LoadOptional<StringFreeFn>("erika_string_free");
+    graphics_adapters_json =
+        LoadOptional<GraphicsAdaptersJsonFn>("erika_graphics_adapters_json");
+    set_preferred_adapter_luid = LoadOptional<SetPreferredAdapterLuidFn>(
+        "erika_set_preferred_adapter_luid");
   }
 
   static std::pair<HMODULE, std::filesystem::path> OpenLibrary() {
@@ -4209,6 +4217,31 @@ void ErikaFlutterPlugin::HandleMethodCall(
     std::unique_ptr<flutter::MethodResult<EncodableValue>> result) {
   const auto& method = method_call.method_name();
   try {
+    if (method == "graphicsAdapters") {
+      auto library = ErikaNativeLibrary::Shared();
+      if (!library->graphics_adapters_json) {
+        result->Success();
+        return;
+      }
+      result->Success(EncodableValue(
+          library->TakeOwnedString(library->graphics_adapters_json())));
+      return;
+    }
+    if (method == "setPreferredGraphicsAdapter") {
+      auto library = ErikaNativeLibrary::Shared();
+      const auto* args = std::get_if<EncodableMap>(method_call.arguments());
+      const std::string luid =
+          args == nullptr ? std::string()
+                          : StringValue(FindArg(*args, "luid")).value_or("");
+      if (!library->set_preferred_adapter_luid) {
+        result->Success(EncodableValue(false));
+        return;
+      }
+      library->set_preferred_adapter_luid(
+          luid.empty() ? 0 : std::stoull(luid));
+      result->Success(EncodableValue(true));
+      return;
+    }
     if (method == "create") {
       const int64_t player_id = CreatePlayer(method_call.arguments());
       OnFrameTimer();
