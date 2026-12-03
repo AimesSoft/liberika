@@ -75,7 +75,7 @@ const AVCODEC_SURFACE_VIDEO_FRAME_QUEUE_LIMIT: usize = 2;
 const SUBTITLE_FRAME_QUEUE_LIMIT: usize = 32;
 const EXTERNAL_SUBTITLE_LOOKAHEAD: Duration = Duration::from_secs(5);
 const DEFAULT_AUDIO_LEAD_TIME: Duration = Duration::from_millis(120);
-const STREAMING_AUDIO_LEAD_TIME: Duration = Duration::from_millis(1500);
+const STREAMING_AUDIO_LEAD_TIME: Duration = DEFAULT_AUDIO_LEAD_TIME;
 const DEFAULT_BUFFER_RECOVERY_AUDIO: Duration = Duration::from_millis(100);
 const STREAMING_BUFFER_RECOVERY_AUDIO: Duration = Duration::from_millis(250);
 // The worker polls Playing every 2 ms. Pace buffering drains so video cannot
