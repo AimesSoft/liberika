@@ -677,6 +677,15 @@ ErikaStatus erika_presenter_windows_flutter_texture_iunknown(ErikaPresenterHandl
 
 Windows 専用で、他の platform ではこの symbol は export されません。最新の完了済みで不変な SDR Flutter GPU frame を **AddRef 済みの `IUnknown*`** として返します。呼び出し側が参照を所有し、`Release` が必要です。frame の使用中は参照を保持してください。texture の内容はその寿命中に変更されません。出力ポインターが null なら `NullPointer`、有効な presenter に完了済み Flutter texture がなければ `PlayerError` を返して出力を null にします。frame を要求する前に描画を駆動してください。
 
+### Windows GPU アダプター
+
+```c
+char *erika_graphics_adapters_json(void);
+void erika_set_preferred_adapter_luid(uint64_t luid);
+```
+
+Windows のみ。他のプラットフォームではリストは `NULL`、設定関数は何もしません。既定では D3D11VA デコーダーと D3D11 レンダラーはシステム既定のアダプターを使い、内蔵 GPU と外部 GPU を持つマシンではしばしば内蔵 GPU になります。`erika_graphics_adapters_json` は DXGI 順の JSON 配列を返します：`name`、`luid`（10 進文字列）、`vendorId`、`deviceId`、`dedicatedVideoMemory`、`software`、`systemDefault`、`highPerformance`、`pciLocation`（16 進の `bus:device.function`、ソフトウェア・仮想アダプターは `null`）。`erika_string_free` で解放します。`erika_set_preferred_adapter_luid` は以後に作成されるデコーダーとレンダラーが使うアダプターをプロセス全体で指定し、超解像はレンダラーに従います。`0` でシステム既定に戻ります。メディアを開く前に設定してください。Flutter テクスチャで表示する映像は Flutter のアダプター上に置く必要があります。
+
 ### レンダーループとイベント
 
 ```c

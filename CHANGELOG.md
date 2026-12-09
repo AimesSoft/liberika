@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+### Windows
+
+- Hosts can choose the GPU: `erika_graphics_adapters_json` lists the adapters with their PCI location, and `erika_set_preferred_adapter_luid` makes the D3D11VA decoder and the D3D11 renderer, and with it super-resolution, use one. The Flutter plugin exposes them as `ErikaPlayer.graphicsAdapters()` and `ErikaPlayer.setPreferredGraphicsAdapter()`.
+- The debug HUD and the diagnostics snapshot name the GPU the renderer is on; the HUD also shows the upscaler mode, engine, frames and fallbacks.
+
 ### Browser
 
 - The Web runtime is published to npm as `@aimessoft/liberika-web`, and as `@aimessoft/liberika-web-nofont` without the fallback font; Vite bundles it without configuration.

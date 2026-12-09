@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+### Windows
+
+- ホストが GPU を選べるようになりました：`erika_graphics_adapters_json` がアダプターと PCI 位置を列挙し、`erika_set_preferred_adapter_luid` で D3D11VA デコーダーと D3D11 レンダラー（およびそれに従う超解像）が指定のアダプターを使います。Flutter プラグインは `ErikaPlayer.graphicsAdapters()` と `ErikaPlayer.setPreferredGraphicsAdapter()` を提供します。
+- デバッグ HUD と診断スナップショットにレンダラーの GPU を表示。HUD には超解像のモード、エンジン、フレーム数、フォールバック回数も表示します。
+
 ### ブラウザー
 
 - Web ランタイムを npm の `@aimessoft/liberika-web`、およびフォールバックフォントを含まない `@aimessoft/liberika-web-nofont` として公開。Vite は設定なしでバンドルできます。

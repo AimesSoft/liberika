@@ -587,6 +587,18 @@ void erika_string_free(char *value);
  * can pass them to it, so that the page needs no font of its own. */
 const uint8_t *erika_embedded_fallback_font(uintptr_t *out_length);
 
+/* GPU adapter choice (Windows; elsewhere the list is NULL and the setter does
+ * nothing). erika_graphics_adapters_json returns a JSON array in DXGI order of
+ * {name, luid (decimal string), vendorId, deviceId, dedicatedVideoMemory,
+ * software, systemDefault, highPerformance, pciLocation ("bus:device.function"
+ * in hex; null for software and virtual adapters)}; free it with
+ * erika_string_free.
+ * erika_set_preferred_adapter_luid names the adapter that decoders and
+ * renderers created afterwards use, process-wide; 0 restores the system
+ * default. */
+char *erika_graphics_adapters_json(void);
+void erika_set_preferred_adapter_luid(uint64_t luid);
+
 ErikaStatus erika_export_gif(
     const ErikaGifExportOptions *options,
     ErikaGifExportResult *out_result);

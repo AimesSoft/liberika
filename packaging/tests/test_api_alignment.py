@@ -274,14 +274,16 @@ class ApiAlignmentTests(unittest.TestCase):
         }
         texture_methods = {"createTexture", "resizeTexture", "releaseTexture"}
         overlay_methods = {"attachOverlay", "detachOverlay", "setOverlayFrame"}
+        # Adapter choice is Windows-only; Dart answers it without a channel call elsewhere.
+        adapter_methods = {"graphicsAdapters", "setPreferredGraphicsAdapter"}
         intentionally_unsupported = {
-            "macos": set(),
-            "ios": ffi_export_methods | texture_methods | {"openWithStartPosition"},
-            "tvos": ffi_export_methods | texture_methods | {"openWithStartPosition"},
+            "macos": adapter_methods,
+            "ios": ffi_export_methods | texture_methods | adapter_methods | {"openWithStartPosition"},
+            "tvos": ffi_export_methods | texture_methods | adapter_methods | {"openWithStartPosition"},
             "windows": ffi_export_methods,
-            "android": ffi_export_methods | texture_methods | {"openWithStartPosition"},
-            "linux": (ffi_export_methods - {"exportFrame", "exportGif"}) | {"openWithStartPosition"},
-            "ohos": ffi_export_methods | overlay_methods | {"openWithStartPosition"},
+            "android": ffi_export_methods | texture_methods | adapter_methods | {"openWithStartPosition"},
+            "linux": (ffi_export_methods - {"exportFrame", "exportGif"}) | adapter_methods | {"openWithStartPosition"},
+            "ohos": ffi_export_methods | overlay_methods | adapter_methods | {"openWithStartPosition"},
         }
 
         for platform, handled in platform_handlers.items():

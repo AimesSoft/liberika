@@ -1130,6 +1130,12 @@ pub trait RendererBackend {
         (None, None)
     }
 
+    /// The GPU the renderer's device is on, for the debug HUD and
+    /// diagnostics; None where the backend does not say.
+    fn gpu_adapter_label(&self) -> Option<String> {
+        None
+    }
+
     /// Installs the network run by `LumaUpscalerMode::Custom` (already
     /// validated and optimized); `None` clears it. Backends without a network
     /// engine ignore it.

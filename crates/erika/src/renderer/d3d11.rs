@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use ::windows::Win32::Foundation::{HMODULE, HWND};
 use ::windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use ::windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-    D3D_SRV_DIMENSION_TEXTURE2DARRAY, ID3DBlob,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0,
+    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2DARRAY, ID3DBlob,
 };
 use ::windows::Win32::Graphics::Direct3D11::{
     D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
@@ -1529,6 +1529,8 @@ pub struct D3d11Renderer {
     vsr: Option<std::result::Result<D3d11VideoSuperResolution, String>>,
     vsr_frames: u64,
     vsr_last_error: Option<String>,
+    /// The GPU the device is on, read when the device changes.
+    gpu_adapter_label: Option<String>,
     scene_upscaler_status: LumaUpscalerBackendStatus,
     next_frame_token: u64,
     hdr10_output_unavailable: bool,
@@ -1602,6 +1604,7 @@ impl D3d11Renderer {
             vsr: None,
             vsr_frames: 0,
             vsr_last_error: None,
+            gpu_adapter_label: None,
             scene_upscaler_status: LumaUpscalerBackendStatus::Off,
             next_frame_token: 0,
             hdr10_output_unavailable: false,
@@ -1948,6 +1951,7 @@ impl D3d11Renderer {
             }
         }
         let state = D3d11DeviceState::new(device, context)?;
+        self.gpu_adapter_label = crate::gpu_adapter::device_adapter_label(&state.device);
         self.vsr = None;
         self.fsr1.reset();
         self.post_process.reset_device();
@@ -3760,6 +3764,10 @@ impl RendererBackend for D3d11Renderer {
         }
     }
 
+    fn gpu_adapter_label(&self) -> Option<String> {
+        self.gpu_adapter_label.clone()
+    }
+
     fn upscaler_status_detail(&self) -> (Option<String>, Option<&'static str>) {
         match self.upscaler_mode.family() {
             UpscalerFamily::Off => (None, None),
@@ -4299,10 +4307,17 @@ fn create_default_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let mut device = None;
     let mut context = None;
     let mut selected = D3D_FEATURE_LEVEL(0);
+    // The host may name an adapter; otherwise the system default is used.
+    let adapter: Option<IDXGIAdapter> =
+        crate::gpu_adapter::preferred_adapter().and_then(|(adapter, _)| adapter.cast().ok());
     unsafe {
         D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            adapter.as_ref(),
+            if adapter.is_some() {
+                D3D_DRIVER_TYPE_UNKNOWN
+            } else {
+                D3D_DRIVER_TYPE_HARDWARE
+            },
             HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             Some(&feature_levels),

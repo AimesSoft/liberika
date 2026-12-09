@@ -1955,6 +1955,11 @@ impl Decoder {
         let device = match self.backend {
             DecoderBackend::Cuda => std::env::var("ERIKA_CUDA_DEVICE").ok(),
             DecoderBackend::Vaapi => std::env::var("ERIKA_VAAPI_DEVICE").ok(),
+            // FFmpeg's D3D11VA device string is a DXGI enumeration index.
+            #[cfg(target_os = "windows")]
+            DecoderBackend::D3d11va => {
+                crate::gpu_adapter::preferred_adapter().map(|(_, index)| index.to_string())
+            }
             _ => None,
         }
         .map(std::ffi::CString::new)

@@ -33,6 +33,8 @@ mod export_color;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ffmpeg;
 pub mod font;
+#[cfg(target_os = "windows")]
+pub mod gpu_adapter;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub mod linux;
 #[cfg(not(target_arch = "wasm32"))]
