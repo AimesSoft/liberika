@@ -10,6 +10,13 @@
 - A page can load the runtime from another origin, such as an npm CDN; `Player.create` takes `workerURL` for hosts that serve `worker.js` themselves.
 - `package.json` in the build output carries the Cargo workspace version (it had stayed at 0.1.8).
 
+### Subtitles and danmaku
+
+- wgpu (Linux, Android, OpenHarmony, Windows wgpu fallback): heavily styled ASS
+  subtitles no longer crash playback when a frame's subtitle bitmaps together are
+  wider than the GPU's largest texture; they are split across several textures
+  (#292, #293).
+
 ## 0.3.8 - 2026-11-20
 
 ### Windows

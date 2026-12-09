@@ -10,6 +10,10 @@
 - 页面可从其他源（如 npm CDN）加载运行时；`Player.create` 新增 `workerURL`，供自行托管 `worker.js` 的宿主使用。
 - 构建产物中的 `package.json` 版本与 Cargo workspace 一致（此前停在 0.1.8）。
 
+### 字幕与弹幕
+
+- wgpu（Linux、Android、OpenHarmony、Windows 的 wgpu 回退）：一帧的字幕 bitmap 总宽度超过 GPU 最大纹理尺寸时，特效较多的 ASS 字幕不再导致播放崩溃，改为拆到多张纹理（#292、#293）。
+
 ## 0.3.8 - 2026-11-20
 
 ### Windows

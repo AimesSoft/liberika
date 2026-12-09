@@ -3764,15 +3764,15 @@ impl WgpuRenderer {
     }
 
     /// Pack libass alpha coverage bitmaps into R8 atlases and add a mode-1 (coverage
-    /// tinted by the bitmap's color) draw per placement. Mirrors the Metal
-    /// `prepare_overlay_alpha_atlas` packing.
+    /// tinted by the bitmap's color) draw per placement.
     ///
-    /// The bitmaps of one frame do not fit one texture, so they are packed in pages,
-    /// each no wider than the device's `max_texture_dimension_2d`. Laying them all side
-    /// by side in one row made the atlas as wide as all of them together: a couple of
-    /// long ASS events (fill and outline are separate bitmaps) reach 19k+ texels, and
-    /// `create_texture` then fails, which panics the engine thread. Metal hit the same
-    /// thing at 21640 texels — see `OverlayAlphaAtlasPlan::pack`.
+    /// Bitmaps sit side by side in one row per page, and each page stays within the
+    /// device's `max_texture_dimension_2d`. One row for the whole frame grew as wide as
+    /// all bitmaps together: a couple of long ASS events (fill and outline are separate
+    /// bitmaps) reached 19k+ texels, and `create_texture` then failed and panicked the
+    /// engine thread (#292). Metal's `OverlayAlphaAtlasPlan::pack` solves the same
+    /// problem more fully (shelves, viewport cropping, tiles and gutters); this path
+    /// does none of that yet.
     fn append_alpha_atlas_draws(
         &self,
         frame: &OverlayFrame,
@@ -3798,12 +3798,17 @@ impl WgpuRenderer {
             }
         }
 
-        let widths: Vec<usize> = bitmaps
+        let sizes: Vec<(usize, usize)> = bitmaps
             .iter()
-            .map(|bitmap| bitmap.placement.width as usize)
+            .map(|bitmap| {
+                (
+                    bitmap.placement.width as usize,
+                    bitmap.placement.height as usize,
+                )
+            })
             .collect();
         let max_dimension = self.device.limits().max_texture_dimension_2d.max(1) as usize;
-        for page in alpha_atlas_pages(&widths, max_dimension) {
+        for page in alpha_atlas_pages(&sizes, max_dimension) {
             self.append_alpha_atlas_page(&page, bitmaps, viewport_w, viewport_h, output, draws);
         }
         Ok(())
@@ -6375,19 +6380,19 @@ fn add_retired_renderer_stats(target: &mut RendererRuntimeStats, retired: Render
         .saturating_add(retired.hdr10_output_failures);
 }
 
-/// Split a frame's bitmaps into atlas pages: consecutive bitmaps whose widths add up to
-/// at most `max_dimension`, in their draw order, so the overlay keeps painting them in
-/// the order libass laid them out. A zero width means the bitmap has nothing to draw;
-/// a bitmap wider than a whole page is dropped — a single subtitle line that wide cannot
-/// happen (it would span several screens), and losing one line beats panicking the
-/// engine thread.
-fn alpha_atlas_pages(widths: &[usize], max_dimension: usize) -> Vec<Vec<usize>> {
+/// Split a frame's bitmaps, given as `(width, height)`, into atlas pages: consecutive
+/// bitmaps whose widths add up to at most `max_dimension`, in their draw order, so the
+/// overlay keeps painting them in the order libass laid them out. An empty bitmap has
+/// nothing to draw; one wider or taller than a whole page is dropped — libass clips
+/// bitmaps to the frame, so that cannot happen in practice, and losing one line beats
+/// panicking the engine thread.
+fn alpha_atlas_pages(sizes: &[(usize, usize)], max_dimension: usize) -> Vec<Vec<usize>> {
     let max_dimension = max_dimension.max(1);
     let mut pages: Vec<Vec<usize>> = Vec::new();
     let mut page: Vec<usize> = Vec::new();
     let mut page_width = 0usize;
-    for (index, width) in widths.iter().copied().enumerate() {
-        if width == 0 || width > max_dimension {
+    for (index, (width, height)) in sizes.iter().copied().enumerate() {
+        if width == 0 || height == 0 || width > max_dimension || height > max_dimension {
             continue;
         }
         if !page.is_empty() && page_width + width > max_dimension {
@@ -6405,27 +6410,41 @@ fn alpha_atlas_pages(widths: &[usize], max_dimension: usize) -> Vec<Vec<usize>> 
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
-    /// 一帧的字幕 bitmap 按 atlas 宽度上限分页：顺序不能变（叠放次序），
-    /// 单张自己就超上限的丢掉，宽度为 0 的跳过。
+    /// Pages keep libass order (it is the stacking order), skip empty bitmaps and
+    /// drop any bitmap that alone exceeds the limit in either dimension.
     #[test]
     fn alpha_atlas_pages_split_at_the_device_limit() {
-        // 三条 6000 的 bitmap，上限 16384：前两条一页，第三条另起一页。
+        // Three 6000-wide bitmaps under a 16384 limit: two share a page, the third
+        // starts the next one.
         assert_eq!(
-            alpha_atlas_pages(&[6000, 6000, 6000], 16_384),
+            alpha_atlas_pages(&[(6000, 80), (6000, 80), (6000, 80)], 16_384),
             vec![vec![0, 1], vec![2]]
         );
-        // 全部装得下就是一页。
-        assert_eq!(alpha_atlas_pages(&[1000, 2000], 16_384), vec![vec![0, 1]]);
-        // 宽度 0 = 没有内容；超过上限 = 丢弃。两者都不占页。
+        // Everything that fits stays on one page.
         assert_eq!(
-            alpha_atlas_pages(&[0, 1000, 20_000, 2000], 16_384),
-            vec![vec![1, 3]]
+            alpha_atlas_pages(&[(1000, 80), (2000, 80)], 16_384),
+            vec![vec![0, 1]]
         );
-        // 空帧一页都没有。
+        // Empty bitmaps take no space; oversized ones, wide or tall, are dropped.
+        assert_eq!(
+            alpha_atlas_pages(
+                &[
+                    (0, 80),
+                    (1000, 80),
+                    (20_000, 80),
+                    (500, 0),
+                    (500, 20_000),
+                    (2000, 80),
+                ],
+                16_384
+            ),
+            vec![vec![1, 5]]
+        );
+        // An empty frame has no pages.
         assert!(alpha_atlas_pages(&[], 16_384).is_empty());
     }
-    use super::*;
 
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     #[test]
