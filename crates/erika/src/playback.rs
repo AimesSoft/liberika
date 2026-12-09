@@ -75,7 +75,6 @@ const AVCODEC_SURFACE_VIDEO_FRAME_QUEUE_LIMIT: usize = 2;
 const SUBTITLE_FRAME_QUEUE_LIMIT: usize = 32;
 const EXTERNAL_SUBTITLE_LOOKAHEAD: Duration = Duration::from_secs(5);
 const DEFAULT_AUDIO_LEAD_TIME: Duration = Duration::from_millis(120);
-const STREAMING_AUDIO_LEAD_TIME: Duration = Duration::from_millis(1500);
 const DEFAULT_BUFFER_RECOVERY_AUDIO: Duration = Duration::from_millis(100);
 const STREAMING_BUFFER_RECOVERY_AUDIO: Duration = Duration::from_millis(250);
 // The worker polls Playing every 2 ms. Pace buffering drains so video cannot
@@ -4933,7 +4932,7 @@ impl VideoPlaybackEngine {
         decoder_resources: PlaybackDecoderResources,
         cancellation: Option<crate::source::ColdOpenCancellation>,
     ) -> Result<Self> {
-        let timing = playback_timing_for_request(request, config.timing);
+        let timing = config.timing;
         Ok(Self::from_session_with_timing(
             PlaybackSession::open_with_cold_open_cancellation(
                 request,
@@ -6470,18 +6469,6 @@ fn seek_preroll_budget_exhausted(
     elapsed: Duration,
 ) -> bool {
     dropped_frames >= configured_frame_budget.max(1) || elapsed >= SEEK_PREROLL_DECODE_TIME_BUDGET
-}
-
-fn playback_timing_for_request(
-    request: &MediaRequest,
-    mut timing: PlaybackTimingConfig,
-) -> PlaybackTimingConfig {
-    if request_uses_http_source(request) {
-        if timing.audio_lead_time == DEFAULT_AUDIO_LEAD_TIME {
-            timing.audio_lead_time = STREAMING_AUDIO_LEAD_TIME;
-        }
-    }
-    timing
 }
 
 fn buffer_recovery_audio_for_request(request: &MediaRequest) -> Duration {
@@ -9423,41 +9410,18 @@ mod tests {
     }
 
     #[test]
-    fn http_playback_uses_deeper_audio_lead() {
-        let request = MediaRequest::new("https://example.invalid/video.mkv");
-        let timing = playback_timing_for_request(&request, PlaybackTimingConfig::default());
-
-        assert_eq!(timing.audio_lead_time, STREAMING_AUDIO_LEAD_TIME);
+    fn only_buffering_recovery_depends_on_the_source() {
+        // HTTP and local playback share one audio lead: a deeper lead made
+        // audio demand decode video ahead until the decoded queue was full,
+        // and frame delivery became uneven (#296).
+        let http = MediaRequest::new("https://example.invalid/video.mkv");
+        let local = MediaRequest::new("/tmp/video.mkv");
         assert_eq!(
-            buffer_recovery_audio_for_request(&request),
+            buffer_recovery_audio_for_request(&http),
             STREAMING_BUFFER_RECOVERY_AUDIO,
         );
-    }
-
-    #[test]
-    fn custom_audio_lead_is_preserved_for_http_playback() {
-        let request = MediaRequest::new("https://example.invalid/video.mkv");
-        let custom = PlaybackTimingConfig {
-            audio_lead_time: Duration::from_millis(750),
-            ..PlaybackTimingConfig::default()
-        };
-        let timing = playback_timing_for_request(&request, custom);
-
-        assert_eq!(timing.audio_lead_time, Duration::from_millis(750));
         assert_eq!(
-            buffer_recovery_audio_for_request(&request),
-            STREAMING_BUFFER_RECOVERY_AUDIO,
-        );
-    }
-
-    #[test]
-    fn local_playback_keeps_default_audio_lead() {
-        let request = MediaRequest::new("/tmp/video.mkv");
-        let timing = playback_timing_for_request(&request, PlaybackTimingConfig::default());
-
-        assert_eq!(timing.audio_lead_time, DEFAULT_AUDIO_LEAD_TIME);
-        assert_eq!(
-            buffer_recovery_audio_for_request(&request),
+            buffer_recovery_audio_for_request(&local),
             DEFAULT_BUFFER_RECOVERY_AUDIO,
         );
     }
