@@ -71,10 +71,10 @@ jobs:
         include:
           - arch: arm64
             target: aarch64-apple-darwin
-            runner: macos-26
+            runner: xcode-27
           - arch: x64
             target: x86_64-apple-darwin
-            runner: macos-26
+            runner: xcode-27
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -115,7 +115,7 @@ jobs:
   macos-universal:
     name: macOS universal
     needs: macos
-    runs-on: macos-26
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -145,7 +145,7 @@ jobs:
   ios-slices:
     name: iOS ${{ matrix.target }}
     needs: version
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -202,7 +202,7 @@ jobs:
   ios:
     name: iOS (XCFramework)
     needs: ios-slices
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -235,7 +235,7 @@ jobs:
   tvos-slices:
     name: tvOS ${{ matrix.target }}
     needs: version
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 240
     strategy:
       fail-fast: false
@@ -292,7 +292,7 @@ jobs:
   tvos:
     name: tvOS (XCFramework)
     needs: tvos-slices
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4

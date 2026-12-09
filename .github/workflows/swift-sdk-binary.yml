@@ -44,7 +44,7 @@ permissions:
 jobs:
   package:
     name: Assemble Apple XCFramework
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 45
     outputs:
       checksum: ${{ steps.binary.outputs.checksum }}

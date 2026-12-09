@@ -85,7 +85,7 @@ jobs:
 
   apple:
     name: ${{ matrix.name }} app from isolated package
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -123,7 +123,7 @@ jobs:
 
   tvos:
     name: tvOS runtime from isolated package
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
