@@ -21,6 +21,12 @@
   requests past the Int32 limit, such as the dandanplay remote media library:
   those reads use an open-ended Range from the same offset, as ffmpeg does (#291).
 
+### Playback
+
+- HTTP playback uses the same 120 ms audio lead as local files instead of 1.5 s.
+  The deeper lead made audio decode run far ahead and pull video decoding with
+  it, keeping the decoded-frame queue full and frame delivery uneven (#296, #297).
+
 ### Subtitles and danmaku
 
 - wgpu (Linux, Android, OpenHarmony, Windows wgpu fallback): heavily styled ASS
