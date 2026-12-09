@@ -1263,6 +1263,9 @@ fn open_stream_response_with_identity(
     identity: Option<Arc<str>>,
 ) -> Result<StreamOpened> {
     validate_resume_validator(validator.as_deref())?;
+    // Open-ended from the true anchor: origins that choke on bounded Range
+    // bounds (see HTTP_ORIGIN_INT32_LIMIT) still serve open-ended streams
+    // from any offset, and no body prefix ever needs skipping.
     let range = ByteRange {
         start: offset,
         length: None,
@@ -1997,6 +2000,17 @@ impl Default for HttpFetchTimeouts {
 /// requests or by the persistent stream worker.
 const HTTP_REQUEST_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Some origins parse the bounds of a *bounded* Range request as Int32 and
+/// answer 500 for any header carrying a number >= 2^31 (observed: the
+/// dandanplay Acplay streamer, `System.OverflowException` in
+/// `PartialContentResponse..ctor`). Verified against that origin: open-ended
+/// requests (`bytes=N-`) are served at full speed from *any* anchor,
+/// including past 2^31, while bounded requests fail once either bound
+/// crosses the limit. Matches what ffmpeg's http protocol does for seeks:
+/// drop the length and stream open-ended from the true anchor, reading only
+/// the wanted bytes off the body.
+const HTTP_ORIGIN_INT32_LIMIT: u64 = 2_147_483_647;
+
 /// How close to the end of the resource an empty read may fall and still
 /// count as reaching the end instead of a fetch failure (issue #163).
 ///
@@ -2377,6 +2391,25 @@ fn http_range_header(range: ByteRange) -> String {
     }
 }
 
+/// Some origins parse the bounds of a *bounded* Range request as Int32 and
+/// answer 500 once a bound crosses `HTTP_ORIGIN_INT32_LIMIT`. Those origins
+/// still serve open-ended ranges from any anchor, so drop the length there;
+/// the caller's `range.length` remains the authoritative byte count and the
+/// body loop stops once it has been read.
+fn int32_safe_header_range(range: ByteRange) -> ByteRange {
+    if range
+        .length
+        .is_some_and(|length| range.start.saturating_add(length) > HTTP_ORIGIN_INT32_LIMIT)
+    {
+        ByteRange {
+            start: range.start,
+            length: None,
+        }
+    } else {
+        range
+    }
+}
+
 #[cfg(test)]
 fn fetch_http_range(
     agent: &HttpIo,
@@ -2640,7 +2673,14 @@ async fn fetch_http_range_with_history_async(
             start: range.start.saturating_add(received),
             length: range.length.map(|length| length.saturating_sub(received)),
         };
-        let header = http_range_header(resume_range);
+        // A bounded request whose end crosses the origin's Int32 range
+        // parsing (see HTTP_ORIGIN_INT32_LIMIT) is answered 500; open-ended
+        // from the true anchor is served at full speed (verified on the
+        // dandanplay streamer, matching ffmpeg's http protocol seek shape).
+        // Drop the length and read the wanted bytes off the stream -- the
+        // body loop below stops once the requested range is covered.
+        let header_range = int32_safe_header_range(resume_range);
+        let header = http_range_header(header_range);
         let started = Instant::now();
         let mut request = client.get(uri).header("Range", &header);
         for (name, value) in http_headers {
@@ -2734,17 +2774,17 @@ async fn fetch_http_range_with_history_async(
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_string);
                 if let Some(start) = content_range.as_deref().and_then(parse_content_range_start) {
-                    if start != resume_range.start {
+                    if start != header_range.start {
                         http_trace_log(format!(
                             "{{\"event\":\"{}_error\",\"phase\":\"content_range\",\"attempt\":{},\"start\":{},\"served_start\":{}}}",
-                            event, attempt, resume_range.start, start,
+                            event, attempt, header_range.start, start,
                         ));
                         return Err(SourceError::HttpRangeVerification(format!(
                             "server served range from {start}, expected {}",
-                            resume_range.start
+                            header_range.start
                         )));
                     }
-                } else if resume_range.start > 0 {
+                } else if header_range.start > 0 {
                     // A 206 without Content-Range cannot be position-verified,
                     // and a spliced answer would be silent cache corruption;
                     // only offset 0 is unambiguous, so lenient servers keep
@@ -3453,6 +3493,48 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn int32_safe_header_range_keeps_wanted_length() {
+        let limit = HTTP_ORIGIN_INT32_LIMIT;
+        let safe = int32_safe_header_range(ByteRange {
+            start: 1000,
+            length: Some(4096),
+        });
+        assert_eq!(http_range_header(safe), "bytes=1000-5095");
+        assert_eq!(safe.length, Some(4096));
+
+        // Be conservative at the boundary: a bounded end at 2^31 is dropped
+        // too, rather than betting on the origin's exact integer conversion.
+        let wanted = ByteRange {
+            start: limit - 1,
+            length: Some(2),
+        };
+        let safe = int32_safe_header_range(wanted);
+        assert_eq!(http_range_header(safe), "bytes=2147483646-");
+        assert_eq!(safe.length, None);
+        assert_eq!(wanted.length, Some(2));
+
+        // Past the limit the header goes open-ended, but the caller's wanted
+        // length is untouched so the body loop still stops at the requested end.
+        let wanted = ByteRange {
+            start: limit,
+            length: Some(4096),
+        };
+        let safe = int32_safe_header_range(wanted);
+        assert_eq!(http_range_header(safe), "bytes=2147483647-");
+        assert_eq!(safe.length, None);
+        assert_eq!(wanted.length, Some(4096));
+
+        // A start already past the limit is served open-ended from the true
+        // anchor -- no clamping, no body prefix to skip.
+        let safe = int32_safe_header_range(ByteRange {
+            start: 2_300_000_000,
+            length: Some(4096),
+        });
+        assert_eq!(http_range_header(safe), "bytes=2300000000-");
+        assert_eq!(safe.length, None);
+    }
 
     #[test]
     fn http_retry_gate_fails_fast_when_no_bytes_arrive() {
