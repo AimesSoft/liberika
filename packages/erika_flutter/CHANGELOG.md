@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.9 - 2026-12-09
+
+- Windows hosts can list GPUs with `ErikaPlayer.graphicsAdapters()` and choose
+  the one Erika decodes and renders on with
+  `ErikaPlayer.setPreferredGraphicsAdapter()`, also before a player exists. The
+  Windows plugin also supports `invokeJson`, `getDiagnosticsSnapshot`, `getLogs`
+  and screenshots that include danmaku.
+- Chapters, container info, track selection, subtitle delay and `sendDanmaku`
+  are available on every platform.
+- Exiting or replacing media interrupts an HTTP open that is still pending on
+  Apple, Android, Linux and OpenHarmony, as on Windows and macOS.
+- The native runtime seeks past 2 GiB on origins that reject large bounded
+  Ranges, uses a 120 ms audio lead for HTTP, plays short-frame audio such as
+  TrueHD without underruns, recovers D3D11 after GPU device removal, keeps HDR10
+  mastering metadata, and no longer crashes on wide ASS subtitle frames under
+  wgpu.
+
 ## 0.3.8 - 2026-11-20
 
 - Windows supports frame capture through D3D11, with subtitles and optional
