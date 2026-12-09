@@ -10,6 +10,12 @@
 - A page can load the runtime from another origin, such as an npm CDN; `Player.create` takes `workerURL` for hosts that serve `worker.js` themselves.
 - `package.json` in the build output carries the Cargo workspace version (it had stayed at 0.1.8).
 
+### HTTP sources
+
+- Seeking or resuming past 2 GiB works on origins that fail bounded Range
+  requests past the Int32 limit, such as the dandanplay remote media library:
+  those reads use an open-ended Range from the same offset, as ffmpeg does (#291).
+
 ### Subtitles and danmaku
 
 - wgpu (Linux, Android, OpenHarmony, Windows wgpu fallback): heavily styled ASS

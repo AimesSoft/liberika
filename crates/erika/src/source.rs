@@ -2001,14 +2001,16 @@ impl Default for HttpFetchTimeouts {
 const HTTP_REQUEST_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Some origins parse the bounds of a *bounded* Range request as Int32 and
-/// answer 500 for any header carrying a number >= 2^31 (observed: the
-/// dandanplay Acplay streamer, `System.OverflowException` in
-/// `PartialContentResponse..ctor`). Verified against that origin: open-ended
-/// requests (`bytes=N-`) are served at full speed from *any* anchor,
-/// including past 2^31, while bounded requests fail once either bound
-/// crosses the limit. Matches what ffmpeg's http protocol does for seeks:
-/// drop the length and stream open-ended from the true anchor, reading only
-/// the wanted bytes off the body.
+/// answer 500 once its end reaches this value: the dandanplay remote media
+/// library streamer throws `System.OverflowException` in
+/// `PartialContentResponse..ctor` (kaedei/dandanplay#31), so every seek or
+/// resume past 2 GiB came back without data. The same origin serves
+/// open-ended requests (`bytes=N-`) from any offset at full speed, so reads
+/// that reach this limit go open-ended from the true anchor and keep only the
+/// wanted bytes, which is the shape ffmpeg's http protocol uses for every
+/// request. On other origins the cost is a connection that cannot be reused
+/// once the body is cut short, and only for reads that re-anchor past 2 GiB:
+/// sequential playback already streams open-ended.
 const HTTP_ORIGIN_INT32_LIMIT: u64 = 2_147_483_647;
 
 /// How close to the end of the resource an empty read may fall and still
@@ -2391,11 +2393,9 @@ fn http_range_header(range: ByteRange) -> String {
     }
 }
 
-/// Some origins parse the bounds of a *bounded* Range request as Int32 and
-/// answer 500 once a bound crosses `HTTP_ORIGIN_INT32_LIMIT`. Those origins
-/// still serve open-ended ranges from any anchor, so drop the length there;
-/// the caller's `range.length` remains the authoritative byte count and the
-/// body loop stops once it has been read.
+/// The range to put in the Range header for `range`: open-ended once its end
+/// reaches `HTTP_ORIGIN_INT32_LIMIT`, otherwise unchanged. The caller's
+/// `range.length` stays the number of bytes the body loop reads.
 fn int32_safe_header_range(range: ByteRange) -> ByteRange {
     if range
         .length
@@ -2673,12 +2673,8 @@ async fn fetch_http_range_with_history_async(
             start: range.start.saturating_add(received),
             length: range.length.map(|length| length.saturating_sub(received)),
         };
-        // A bounded request whose end crosses the origin's Int32 range
-        // parsing (see HTTP_ORIGIN_INT32_LIMIT) is answered 500; open-ended
-        // from the true anchor is served at full speed (verified on the
-        // dandanplay streamer, matching ffmpeg's http protocol seek shape).
-        // Drop the length and read the wanted bytes off the stream -- the
-        // body loop below stops once the requested range is covered.
+        // The header may ask for more than the read wants; the body loop
+        // below still stops at `range.length`.
         let header_range = int32_safe_header_range(resume_range);
         let header = http_range_header(header_range);
         let started = Instant::now();
@@ -3534,6 +3530,32 @@ mod tests {
         });
         assert_eq!(http_range_header(safe), "bytes=2300000000-");
         assert_eq!(safe.length, None);
+    }
+
+    #[test]
+    fn http_range_past_the_int32_limit_keeps_only_the_wanted_bytes() {
+        // The open-ended request is answered with everything up to the end of
+        // the resource; the read keeps the bytes it asked for.
+        let start = 2_300_000_000u64;
+        let body: Vec<u8> = (0..100).collect();
+        let total = start + body.len() as u64;
+        let (uri, requests) = spawn_mock_http_server(vec![MockResponse::immediate(
+            http_206_response(start, total, &body),
+        )]);
+        let response = fetch_http_range(
+            &HttpIo::new(),
+            &uri,
+            &[],
+            ByteRange {
+                start,
+                length: Some(10),
+            },
+            "test_range",
+        )
+        .unwrap();
+        assert!(recv_request_head(&requests).contains("range: bytes=2300000000-\r\n"));
+        assert_eq!(response.bytes, body[..10]);
+        assert_eq!(response.total_length, Some(total));
     }
 
     #[test]

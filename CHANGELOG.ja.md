@@ -10,6 +10,10 @@
 - ページは別オリジン（npm CDN など）からランタイムを読み込めます。`worker.js` を自分で配信するホスト向けに `Player.create` へ `workerURL` を追加。
 - ビルド出力の `package.json` のバージョンを Cargo workspace に合わせました（従来は 0.1.8 のまま）。
 
+### HTTP ソース
+
+- Int32 の上限を超える有界 Range リクエストでエラーになるオリジン（dandanplay のリモートメディアライブラリなど）でも、2 GiB を超える位置へのシークと再開ができるようになりました。こうした読み込みは同じオフセットからの終端なし Range を使います。ffmpeg と同じ方式です（#291）。
+
 ### 字幕と弾幕
 
 - wgpu（Linux、Android、OpenHarmony、Windows の wgpu fallback）：1 フレームの字幕 bitmap の合計幅が GPU の最大テクスチャサイズを超えても、エフェクトの多い ASS 字幕で再生がクラッシュしなくなりました。複数のテクスチャに分けて配置します（#292、#293）。

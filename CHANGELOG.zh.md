@@ -10,6 +10,10 @@
 - 页面可从其他源（如 npm CDN）加载运行时；`Player.create` 新增 `workerURL`，供自行托管 `worker.js` 的宿主使用。
 - 构建产物中的 `package.json` 版本与 Cargo workspace 一致（此前停在 0.1.8）。
 
+### HTTP 来源
+
+- 对超过 Int32 上限的有界 Range 请求会出错的源（如 dandanplay 远程媒体库），超过 2 GiB 的 seek 和续播现在可以正常进行：这类读取改为从同一偏移发起开放式 Range，与 ffmpeg 的做法一致（#291）。
+
 ### 字幕与弹幕
 
 - wgpu（Linux、Android、OpenHarmony、Windows 的 wgpu 回退）：一帧的字幕 bitmap 总宽度超过 GPU 最大纹理尺寸时，特效较多的 ASS 字幕不再导致播放崩溃，改为拆到多张纹理（#292、#293）。
