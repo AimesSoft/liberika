@@ -4239,6 +4239,13 @@ void ErikaFlutterPlugin::HandleMethodCall(
       }
       library->set_preferred_adapter_luid(
           luid.empty() ? 0 : std::stoull(luid));
+      // The preference lives in erika_capi.dll. With no player open, this
+      // handler holds the only reference, and releasing it would unload the
+      // DLL and forget the choice before the first player loads it again.
+      // Keep the library loaded for the rest of the process.
+      static auto* const preference_owner =
+          new std::shared_ptr<ErikaNativeLibrary>();
+      *preference_owner = library;
       result->Success(EncodableValue(true));
       return;
     }
