@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.9 - 2026-12-09
+
+- The ArkTS SDK covers playback, subtitles, danmaku, export and diagnostics,
+  aligned with the Flutter, Web and C ABI JSON surfaces; exports run off the
+  caller's thread (#281).
+- Align with the 0.3.9 native runtime: HTTP sources seek and resume past 2 GiB
+  on origins that reject large bounded Ranges, HTTP uses the local 120 ms audio
+  lead, and wide ASS subtitle frames no longer crash wgpu.
+
 ## 0.3.8 - 2026-11-20
 
 - Align with the 0.3.8 native runtime: HTTP sources resume stalled reads and
