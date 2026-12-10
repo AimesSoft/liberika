@@ -2,7 +2,7 @@
 
 > [中文](platform_matrix.zh.md) · [English](platform_matrix.md) · [日本語](platform_matrix.ja.md)
 
-以下平台以 0.3.8 为基线；浏览器后端已接入 Erika Web，以 npm 包和 Release 中的独立 Web 归档分发，
+以下平台以 0.3.9 为基线；浏览器后端已接入 Erika Web，以 npm 包和 Release 中的独立 Web 归档分发，
 并有[在线演示](https://liberika.aimes-soft.com/demo/)。Linux 功能仍为实验性；0.3.7 起 Release 提供 x64 / ARM64 × bundled / system 四种包，均以 Ubuntu 22.04 构建。
 
 | 平台 | 最低版本 | 解码 / 渲染 | 音频 | 分发与构建 |

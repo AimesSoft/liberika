@@ -2,7 +2,7 @@
 
 > [中文](platform_matrix.zh.md) · [English](platform_matrix.md) · [日本語](platform_matrix.ja.md)
 
-以下は 0.3.8 を基準としたプラットフォームです。ブラウザバックエンドは Erika Web に組み込まれ、npm パッケージと Release の独立した Web アーカイブで配布しており、[オンラインデモ](https://liberika.aimes-soft.com/demo/)もあります。Linux の機能は実験的ですが、0.3.7 以降の Release は Ubuntu 22.04 で構築した x64 / ARM64 × bundled / system の 4 種類を提供します。
+以下は 0.3.9 を基準としたプラットフォームです。ブラウザバックエンドは Erika Web に組み込まれ、npm パッケージと Release の独立した Web アーカイブで配布しており、[オンラインデモ](https://liberika.aimes-soft.com/demo/)もあります。Linux の機能は実験的ですが、0.3.7 以降の Release は Ubuntu 22.04 で構築した x64 / ARM64 × bundled / system の 4 種類を提供します。
 
 | プラットフォーム | 最低バージョン | デコード / 描画 | 音声 | 配布とビルド |
 |---|---|---|---|---|

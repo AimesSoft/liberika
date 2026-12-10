@@ -13,7 +13,7 @@
 
 宿主应用只需提供一个渲染表面并发送播放命令——解码、时序同步、音视频渲染、字幕、弹幕、音频输出均由 liberika 内部完成。原生视频层直接呈现；Flutter 纹理可交给宿主合成。
 
-当前版本：**0.3.8**。从 [文档目录](docs/README.md) 选择接入、构建或内核设计说明。
+当前版本：**0.3.9**。从 [文档目录](docs/README.md) 选择接入、构建或内核设计说明。
 
 **浏览器也能直接播放 MKV，并保留随片 ASS 字幕和字体附件。** [打开在线演示](https://liberika.aimes-soft.com/demo/)，
 或 `npm install @aimessoft/liberika-web`。当前源码提供
@@ -22,8 +22,9 @@ WASM 内的 libass 还原字幕字体、定位、描边与特效，Rust 弹幕�
 交给 WebGL2 合成。网站可以保留自己的界面，服务器提供原文件和 HTTP Range，
 无需先在服务端拆出字幕或烧录进画面。
 
-0.3.8 带来 Windows D3D11 截图、HTTP 来源的响应校验与停滞恢复、可取消的打开，
-以及软件解码上传和字幕图集的性能改进。0.3.5–0.3.7 带来彩色 Emoji 弹幕、可选内嵌字体、
+0.3.9 带来 Windows 上可选择解码和渲染所用的 GPU、Web 运行时的 npm 包与 WebGPU 超分、
+HTTP 超过 2 GiB 的 seek 修复，以及 Flutter、OHPM、Web 与 C ABI JSON 接口的对齐。
+0.3.8 带来 Windows D3D11 截图、HTTP 来源的响应校验与停滞恢复、可取消的打开。0.3.5–0.3.7 带来彩色 Emoji 弹幕、可选内嵌字体、
 Bilibili mode 7 高级弹幕、Linux 线性 dma-buf 输出，以及 Linux x64 / ARM64 的
 bundled、system 四种预编译包；详细变化与升级说明见 [更新日志](CHANGELOG.zh.md)。
 
@@ -40,16 +41,16 @@ bundled、system 四种预编译包；详细变化与升级说明见 [更新日�
 
 | 宿主 | 安装或入口 | 指南 |
 |---|---|---|
-| 浏览器 / JavaScript / TypeScript | `npm install @aimessoft/liberika-web`，或下载 `liberika-web-0.3.8.zip` | [Web 接入与部署](docs/web.zh.md) |
-| Flutter | `flutter pub add erika_flutter`，当前 0.3.8 | [插件使用指南](packages/erika_flutter/README.zh.md) |
-| Swift / Apple | Xcode 添加 `https://github.com/AimesSoft/liberika-swift`；SDK 最新公开版为 0.3.8（截至 2026-11-26） | [liberika-swift](https://github.com/AimesSoft/liberika-swift) |
+| 浏览器 / JavaScript / TypeScript | `npm install @aimessoft/liberika-web`，或下载 `liberika-web-0.3.9.zip` | [Web 接入与部署](docs/web.zh.md) |
+| Flutter | `flutter pub add erika_flutter`，当前 0.3.9 | [插件使用指南](packages/erika_flutter/README.zh.md) |
+| Swift / Apple | Xcode 添加 `https://github.com/AimesSoft/liberika-swift`；SDK 最新公开版为 0.3.9（截至 2026-12-10） | [liberika-swift](https://github.com/AimesSoft/liberika-swift) |
 | OpenHarmony / ArkTS | `ohpm install erika` | [ArkTS SDK](packages/erika_ohos/README.zh.md) |
 | C / C++ | 下载匹配版本的 C ABI 归档与 `erika.h` | [原生接入](docs/integration.zh.md) |
-| Rust | Git 依赖，固定 `tag = "v0.3.8"` | [构建与依赖](docs/building.zh.md) |
+| Rust | Git 依赖，固定 `tag = "v0.3.9"` | [构建与依赖](docs/building.zh.md) |
 | Linux | x64 / ARM64，bundled / system 双模式，glibc 2.35 基线 | [Linux 接入](docs/linux.zh.md) |
 
-截至 2026-11-26，OHPM 公开的最新版本为 0.3.8。原生二进制从
-[GitHub Releases](https://github.com/AimesSoft/liberika/releases/tag/v0.3.8) 下载。
+截至 2026-12-10，OHPM 公开的最新版本为 0.3.8，0.3.9 已上传、正在审核。原生二进制从
+[GitHub Releases](https://github.com/AimesSoft/liberika/releases/tag/v0.3.9) 下载。
 
 ### 浏览器
 
@@ -67,7 +68,7 @@ await player.play();
 
 先在[在线演示](https://liberika.aimes-soft.com/demo/)里试播，它直接从 npm CDN 加载同一个包。Vite 等打包器无需额外配置；
 `@aimessoft/liberika-web-nofont` 不含约 6 MB 的回退字体，由宿主提供字体。
-也可解压 Release 中的 `liberika-web-0.3.8.zip` 自行托管，或从源码构建：
+也可解压 Release 中的 `liberika-web-0.3.9.zip` 自行托管，或从源码构建：
 
 ```sh
 # 准备 Emscripten、wasm-bindgen 等依赖后，一次构建全部 WASM 与运行时资源。
@@ -98,7 +99,7 @@ Apple EDR、Windows HDR10 等直接呈现。平台差异和生命周期在插件
 
 ```toml
 [dependencies]
-erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.8" }
+erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.9" }
 ```
 
 ```rust

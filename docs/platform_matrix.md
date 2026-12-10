@@ -2,7 +2,7 @@
 
 > [中文](platform_matrix.zh.md) · [English](platform_matrix.md) · [日本語](platform_matrix.ja.md)
 
-These platforms use 0.3.8 as their baseline. The browser backend is integrated into Erika Web, ships as an npm package and as a separate Web archive in the Release, and has a [live demo](https://liberika.aimes-soft.com/demo/). Linux remains experimental; since 0.3.7 the Release includes x64 / ARM64 × bundled / system packages, all built on Ubuntu 22.04.
+These platforms use 0.3.9 as their baseline. The browser backend is integrated into Erika Web, ships as an npm package and as a separate Web archive in the Release, and has a [live demo](https://liberika.aimes-soft.com/demo/). Linux remains experimental; since 0.3.7 the Release includes x64 / ARM64 × bundled / system packages, all built on Ubuntu 22.04.
 
 | Platform | Minimum | Decode / render | Audio | Distribution and builds |
 |---|---|---|---|---|
