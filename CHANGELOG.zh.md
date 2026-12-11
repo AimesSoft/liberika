@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+### HTTP 来源
+
+- 单次打开可让 HTTP(S) 请求经 `http://host:port` 代理发出：`MediaRequest::with_http_proxy`、`ErikaOpenOptions.http_proxy`（占用最后一个保留位，清零的结构体行为不变）、JSON open 参数 `httpProxy`、Flutter 的 `ErikaPlayer.open(httpProxy:)` 与 ArkTS SDK 的 `ErikaOpenOptions.httpProxy`。不支持认证；`https` 源使用 `CONNECT`；回环地址从不走代理；其他协议会使打开失败。未设置时行为不变：沿用 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`，不读取系统代理设置。GIF 与帧导出、弹幕下载不使用该选项。浏览器运行时通过页面发起请求，无法使用代理。
+
 ## 0.3.9 - 2026-12-09
 
 ### Windows

@@ -19,6 +19,7 @@ use thiserror::Error;
 mod http;
 
 use http::HttpIo;
+pub use http::HttpProxy;
 pub use http::{ClaimedColdOpenCancellation, ColdOpenCancellation, SourceCancellation};
 
 use crate::core::MediaSourceHint;
@@ -541,7 +542,19 @@ impl HttpRangeSource {
         read_ahead: Option<u64>,
         back_buffer: Option<u64>,
     ) -> Self {
-        let agent = HttpIo::new();
+        Self::with_http_proxy(uri, http_headers, read_ahead, back_buffer, None)
+    }
+
+    /// `proxy`: send every request through this `http://host:port` proxy
+    /// instead of the environment's; `None` keeps the default client.
+    pub fn with_http_proxy(
+        uri: impl Into<String>,
+        http_headers: Vec<(String, String)>,
+        read_ahead: Option<u64>,
+        back_buffer: Option<u64>,
+        proxy: Option<&HttpProxy>,
+    ) -> Self {
+        let agent = HttpIo::with_proxy(proxy);
         Self {
             uri: uri.into(),
             agent,
@@ -3287,54 +3300,64 @@ pub fn source_from_uri_with_options(
     http_read_ahead_bytes: Option<u64>,
     http_back_buffer_bytes: Option<u64>,
 ) -> Result<Box<dyn MediaSource>> {
-    match source_hint {
-        MediaSourceHint::Auto => source_from_auto_uri(
-            uri,
-            http_headers,
-            http_read_ahead_bytes,
-            http_back_buffer_bytes,
-        ),
-        MediaSourceHint::LocalFile => source_from_local_uri(uri),
-        MediaSourceHint::Http => {
-            if uri.starts_with("http://") || uri.starts_with("https://") {
-                Ok(Box::new(HttpRangeSource::with_http_headers_and_window(
-                    uri,
-                    http_headers,
-                    http_read_ahead_bytes,
-                    http_back_buffer_bytes,
-                )))
-            } else {
-                Err(SourceError::Unsupported(uri.to_string()))
-            }
-        }
-    }
+    source_from_uri_with_proxy(
+        uri,
+        source_hint,
+        http_headers,
+        http_read_ahead_bytes,
+        http_back_buffer_bytes,
+        None,
+    )
 }
 
-fn source_from_auto_uri(
+/// [`source_from_uri_with_options`] plus an explicit `http://host:port` proxy
+/// for HTTP(S) sources (see [`HttpProxy`]). `None` or an empty string keeps the
+/// default client, which follows the proxy environment variables. A malformed
+/// proxy fails here even for a local file, so a bad setting is reported at open
+/// rather than at the first remote media.
+pub fn source_from_uri_with_proxy(
     uri: &str,
+    source_hint: MediaSourceHint,
     http_headers: Vec<(String, String)>,
     http_read_ahead_bytes: Option<u64>,
     http_back_buffer_bytes: Option<u64>,
+    http_proxy: Option<&str>,
 ) -> Result<Box<dyn MediaSource>> {
-    if uri.starts_with("fd://") {
-        return source_from_local_uri(uri);
-    }
-    if let Some(path) = uri.strip_prefix("file://") {
-        return Ok(Box::new(LocalFileSource::open(file_uri_path(path))?));
-    }
-    if uri.starts_with("http://") || uri.starts_with("https://") {
-        return Ok(Box::new(HttpRangeSource::with_http_headers_and_window(
+    let proxy = match http_proxy.map(str::trim).filter(|proxy| !proxy.is_empty()) {
+        Some(proxy) => Some(HttpProxy::parse(proxy)?),
+        None => None,
+    };
+    let http = |uri: &str| -> Box<dyn MediaSource> {
+        Box::new(HttpRangeSource::with_http_proxy(
             uri,
-            http_headers,
+            http_headers.clone(),
             http_read_ahead_bytes,
             http_back_buffer_bytes,
-        )));
+            proxy.as_ref(),
+        ))
+    };
+    let is_http = uri.starts_with("http://") || uri.starts_with("https://");
+    match source_hint {
+        MediaSourceHint::Auto => {
+            if uri.starts_with("fd://") {
+                return source_from_local_uri(uri);
+            }
+            if let Some(path) = uri.strip_prefix("file://") {
+                return Ok(Box::new(LocalFileSource::open(file_uri_path(path))?));
+            }
+            if is_http {
+                return Ok(http(uri));
+            }
+            let path = Path::new(uri);
+            if path.exists() {
+                return Ok(Box::new(LocalFileSource::open(path)?));
+            }
+            Err(SourceError::Unsupported(uri.to_string()))
+        }
+        MediaSourceHint::LocalFile => source_from_local_uri(uri),
+        MediaSourceHint::Http if is_http => Ok(http(uri)),
+        MediaSourceHint::Http => Err(SourceError::Unsupported(uri.to_string())),
     }
-    let path = Path::new(uri);
-    if path.exists() {
-        return Ok(Box::new(LocalFileSource::open(path)?));
-    }
-    Err(SourceError::Unsupported(uri.to_string()))
 }
 
 fn source_from_local_uri(uri: &str) -> Result<Box<dyn MediaSource>> {
@@ -6512,6 +6535,265 @@ mod tests {
         assert!(
             requests.try_recv().is_err(),
             "a complete bounded range needs no resume"
+        );
+    }
+
+    // --- explicit HTTP proxy ---------------------------------------------
+
+    const PROXY_TEST_ORIGIN: &str = "http://media.erika-proxy.test:8080/video.mkv";
+
+    /// The `http://host:port` of a mock server's URI, i.e. the proxy it plays.
+    fn proxy_of(mock_uri: &str) -> HttpProxy {
+        let authority = mock_uri
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap();
+        HttpProxy::parse(&format!("http://{authority}")).unwrap()
+    }
+
+    fn fetch_first_bytes(io: &HttpIo, uri: &str) -> Result<HttpRangeResponse> {
+        fetch_http_range(
+            io,
+            uri,
+            &[],
+            ByteRange {
+                start: 0,
+                length: Some(4),
+            },
+            "test_proxy",
+        )
+    }
+
+    #[test]
+    fn http_proxy_receives_plain_http_requests_in_absolute_form() {
+        let (proxy_uri, requests) = spawn_mock_http_server(vec![MockResponse::immediate(
+            http_206_response(0, 4, b"abcd"),
+        )]);
+        let io = HttpIo::with_proxy(Some(&proxy_of(&proxy_uri)));
+        let response = fetch_first_bytes(&io, PROXY_TEST_ORIGIN).unwrap();
+        assert_eq!(response.bytes, b"abcd");
+        let head = recv_request_head(&requests);
+        assert!(
+            head.starts_with(&format!("get {PROXY_TEST_ORIGIN} http/1.1\r\n")),
+            "the proxy must see the absolute-form request: {head}"
+        );
+        assert!(head.contains("range: bytes=0-3\r\n"), "{head}");
+        assert!(
+            head.contains("host: media.erika-proxy.test:8080\r\n"),
+            "{head}"
+        );
+    }
+
+    #[test]
+    fn http_proxy_tunnels_https_origins_with_connect() {
+        let (proxy_uri, requests) = spawn_mock_http_server(
+            (0..3)
+                .map(|_| MockResponse::immediate(http_simple_response("403 Forbidden", b"")))
+                .collect(),
+        );
+        let io = HttpIo::with_proxy(Some(&proxy_of(&proxy_uri)));
+        let result = fetch_first_bytes(&io, "https://secure.erika-proxy.test/video.mkv");
+        assert!(result.is_err(), "the proxy refuses the tunnel");
+        let head = recv_request_head(&requests);
+        assert!(
+            head.starts_with("connect secure.erika-proxy.test:443 http/1.1\r\n"),
+            "an https origin must be reached with CONNECT: {head}"
+        );
+    }
+
+    #[test]
+    fn http_proxy_never_carries_loopback_origins() {
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy_listener.set_nonblocking(true).unwrap();
+        let proxy =
+            HttpProxy::parse(&format!("http://{}", proxy_listener.local_addr().unwrap())).unwrap();
+        for host in ["127.0.0.1", "localhost"] {
+            let (origin_uri, requests) = spawn_mock_http_server(vec![MockResponse::immediate(
+                http_206_response(0, 4, b"abcd"),
+            )]);
+            let origin_uri = origin_uri.replace("127.0.0.1", host);
+            let io = HttpIo::with_proxy(Some(&proxy));
+            let response = fetch_first_bytes(&io, &origin_uri).unwrap();
+            assert_eq!(response.bytes, b"abcd", "{host}");
+            assert!(recv_request_head(&requests).starts_with("get /video.mkv"));
+        }
+        assert!(
+            matches!(
+                proxy_listener.accept(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "loopback origins must connect directly"
+        );
+    }
+
+    #[test]
+    fn source_from_uri_with_proxy_routes_the_open_through_the_proxy() {
+        for hint in [MediaSourceHint::Auto, MediaSourceHint::Http] {
+            let (proxy_uri, requests) = spawn_mock_http_server(
+                (0..3)
+                    .map(|_| MockResponse::immediate(http_206_response(0, 4, b"abcd")))
+                    .collect(),
+            );
+            let proxy = proxy_of(&proxy_uri);
+            let mut source = source_from_uri_with_proxy(
+                PROXY_TEST_ORIGIN,
+                hint,
+                Vec::new(),
+                Some(64 * 1024),
+                None,
+                Some(&format!(" {} ", proxy.as_str())),
+            )
+            .unwrap();
+            // The open probes the length first; whatever the mock answers, the
+            // first request on the wire must be addressed to the proxy.
+            let _ = source.read_range(ByteRange {
+                start: 0,
+                length: Some(4),
+            });
+            let head = recv_request_head(&requests);
+            assert!(
+                head.contains(&format!(" {PROXY_TEST_ORIGIN} http/1.1\r\n")),
+                "{hint:?}: {head}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_from_uri_with_proxy_rejects_a_bad_proxy_and_treats_blank_as_unset() {
+        for bad in [
+            "socks5://127.0.0.1:1080",
+            "https://p.example:443",
+            "p.example:80",
+        ] {
+            let error = source_from_uri_with_proxy(
+                PROXY_TEST_ORIGIN,
+                MediaSourceHint::Auto,
+                Vec::new(),
+                None,
+                None,
+                Some(bad),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{bad} must be rejected"));
+            assert!(error.to_string().contains("invalid HTTP proxy"), "{error}");
+        }
+        for unset in [None, Some(""), Some("   ")] {
+            assert!(
+                source_from_uri_with_proxy(
+                    PROXY_TEST_ORIGIN,
+                    MediaSourceHint::Auto,
+                    Vec::new(),
+                    None,
+                    None,
+                    unset,
+                )
+                .is_ok(),
+                "{unset:?}"
+            );
+        }
+    }
+
+    /// Runs one of these tests again as a child process with proxy variables
+    /// in its environment: the shared client reads them once, so they cannot
+    /// be set in-process. The child does the fetch; the caller checks which
+    /// mock server it reached.
+    fn spawn_proxy_env_child(
+        test: &str,
+        proxy_uri: &str,
+        env_vars: &[&str],
+        child_mode: &str,
+    ) -> bool {
+        let authority = proxy_uri
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", test, "--test-threads=1", "--nocapture"])
+            .env("ERIKA_TEST_PROXY_CHILD", child_mode)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
+        for name in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+        ] {
+            command.env_remove(name);
+        }
+        for name in env_vars {
+            command.env(name, format!("http://{authority}"));
+        }
+        command.status().unwrap().success()
+    }
+
+    #[test]
+    fn unset_proxy_option_keeps_following_the_proxy_environment_variables() {
+        if std::env::var("ERIKA_TEST_PROXY_CHILD").is_ok() {
+            let response = fetch_first_bytes(&HttpIo::new(), PROXY_TEST_ORIGIN).unwrap();
+            assert_eq!(response.bytes, b"abcd");
+            return;
+        }
+        for variable in ["HTTP_PROXY", "ALL_PROXY"] {
+            let (proxy_uri, requests) = spawn_mock_http_server(vec![MockResponse::immediate(
+                http_206_response(0, 4, b"abcd"),
+            )]);
+            assert!(spawn_proxy_env_child(
+                "source::tests::unset_proxy_option_keeps_following_the_proxy_environment_variables",
+                &proxy_uri,
+                &[variable],
+                "env",
+            ));
+            let head = recv_request_head(&requests);
+            assert!(
+                head.starts_with(&format!("get {PROXY_TEST_ORIGIN} ")),
+                "{variable}: {head}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_proxy_replaces_the_environment_proxy() {
+        if let Ok(mode) = std::env::var("ERIKA_TEST_PROXY_CHILD") {
+            let io = HttpIo::with_proxy(Some(&HttpProxy::parse(&mode).unwrap()));
+            let response = fetch_first_bytes(&io, PROXY_TEST_ORIGIN).unwrap();
+            assert_eq!(response.bytes, b"abcd");
+            return;
+        }
+        let (explicit_uri, explicit_requests) =
+            spawn_mock_http_server(vec![MockResponse::immediate(http_206_response(
+                0, 4, b"abcd",
+            ))]);
+        let env_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        env_listener.set_nonblocking(true).unwrap();
+        let env_uri = format!("http://{}/", env_listener.local_addr().unwrap());
+        let explicit = proxy_of(&explicit_uri);
+        let ok = {
+            let authority = env_uri.trim_start_matches("http://").trim_end_matches('/');
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "source::tests::explicit_proxy_replaces_the_environment_proxy",
+                    "--test-threads=1",
+                ])
+                .env("ERIKA_TEST_PROXY_CHILD", explicit.as_str())
+                .env("HTTP_PROXY", format!("http://{authority}"))
+                .env("ALL_PROXY", format!("http://{authority}"))
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(ok);
+        assert!(recv_request_head(&explicit_requests).starts_with("get http://media."));
+        assert!(
+            matches!(
+                env_listener.accept(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "the environment proxy must not be used when an explicit one is set"
         );
     }
 }

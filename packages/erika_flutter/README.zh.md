@@ -271,6 +271,24 @@ HTTP 请求头支持），带请求头的 `open` 会抛出异常，而不是静�
 
 请求头只作用于媒体 source——外挂字幕轨道和弹幕 sidecar 文件仍然不带这些请求头拉取。
 
+## HTTP 代理
+
+可通过 `httpProxy` 让单次打开的 HTTP(S) 请求经代理发出：
+
+```dart
+await player.open(
+  'https://example.com/video.mp4',
+  httpProxy: 'http://127.0.0.1:7890',
+);
+```
+
+取值为 `http://host:port`：不支持认证，`http` 与 `https` 媒体都会使用（`https` 通过
+`CONNECT`）。其他协议、带凭据或带路径的值会让 `open` 抛出 `ArgumentError`。回环地址
+（`localhost`、`127.0.0.0/8`、`::1`）从不走代理，本地文件忽略此参数。null 或空白保持默认：
+native 运行时沿用环境变量 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 和 `NO_PROXY`，不读取
+操作系统的代理设置。与请求头一样，代理只作用于媒体 source；GIF 与帧导出、外挂字幕轨道和
+弹幕文件不使用它。需要带有该选项的 native library：更旧的版本会静默忽略它。
+
 ## HTTP 预读窗口与回看预算
 
 可通过 `httpReadAheadBytes` 为单次 HTTP(S) 打开设置预读窗口：

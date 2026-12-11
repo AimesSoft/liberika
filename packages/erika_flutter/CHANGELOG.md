@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `ErikaPlayer.open(httpProxy: 'http://host:port')` sends that open's HTTP(S)
+  requests through a proxy (no authentication; `https` goes through `CONNECT`;
+  loopback hosts are never proxied; other schemes throw `ArgumentError`).
+  Without it the native runtime keeps following `HTTP_PROXY`, `HTTPS_PROXY`,
+  `ALL_PROXY` and `NO_PROXY`, and does not read the OS proxy settings. GIF and
+  frame export do not take it.
+
 ## 0.3.9 - 2026-12-09
 
 - Windows hosts can list GPUs with `ErikaPlayer.graphicsAdapters()` and choose

@@ -8,7 +8,8 @@ void main() {
       'windows/erika_flutter_plugin.cpp',
     ).readAsStringSync();
     final parseStart = plugin.indexOf('uint64_t OpenByteCountArg(');
-    final parseEnd = plugin.indexOf('std::optional<int64_t> Int64Value(', parseStart);
+    final parseEnd =
+        plugin.indexOf('std::optional<int64_t> Int64Value(', parseStart);
 
     expect(parseStart, greaterThanOrEqualTo(0));
     expect(parseEnd, greaterThan(parseStart));
@@ -61,4 +62,65 @@ void main() {
       );
     });
   }
+
+  test('Windows forwards httpProxy to every ErikaOpenOptions it builds', () {
+    final plugin = File(
+      'windows/erika_flutter_plugin.cpp',
+    ).readAsStringSync();
+
+    expect(plugin, contains('std::string OpenHttpProxy('));
+    expect(plugin, contains('OpenHttpProxy(args)'));
+    // Validation, the open itself, and the argument pre-check all read it.
+    expect(
+      RegExp(r'options\.http_proxy = http_proxy\.empty\(\)')
+          .allMatches(plugin)
+          .length,
+      2,
+    );
+    // An old native library must refuse the proxy instead of dropping it.
+    expect(
+        plugin, contains('httpBackBufferBytes / httpProxy cannot be applied'));
+  });
+
+  for (final platform in <String>['ios', 'macos', 'tvos']) {
+    test('$platform passes httpProxy through the C open options', () {
+      final plugin = File(
+        '$platform/Classes/ErikaFlutterPlugin.swift',
+      ).readAsStringSync();
+
+      // The proxy took the last reserved slot of the C struct.
+      expect(plugin, contains('var httpProxy: UnsafePointer<CChar>? = nil'));
+      expect(plugin, isNot(contains('var reserved: UInt64 = 0')));
+      expect(plugin, contains('args["httpProxy"] as? String'));
+      expect(plugin, contains('withOptionalProxyCString(httpProxy)'));
+      expect(plugin, contains('!httpProxy.isEmpty'));
+    });
+  }
+
+  test('the three erika.h copies agree on the proxy slot', () {
+    final headers = <String>[
+      '../../crates/erika_capi/include/erika.h',
+      'native/include/erika.h',
+      '../erika_ohos/src/main/cpp/include/erika.h',
+    ].map((String path) => File(path).readAsStringSync()).toList();
+
+    for (final header in headers) {
+      expect(header, contains('const char *http_proxy;\n} ErikaOpenOptions;'));
+      expect(header,
+          isNot(contains('uint64_t reserved[1];\n} ErikaOpenOptions;')));
+    }
+    expect(headers[1], headers[0]);
+    expect(headers[2], headers[0]);
+  });
+
+  test('the Windows and Linux plugins need no per-platform proxy plumbing', () {
+    // Linux and Android hand the Dart arguments to the JSON bridge unchanged.
+    final linux = File('linux/erika_flutter_plugin.cc').readAsStringSync();
+    expect(linux, contains('erika_presenter_open_json_cancellable'));
+    expect(linux, contains('fl_message_codec_encode_message'));
+    final android = File(
+      'android/src/main/kotlin/dev/aimesoft/erika_flutter/NativeJson.kt',
+    ).readAsStringSync();
+    expect(android, contains('arguments.forEach'));
+  });
 }

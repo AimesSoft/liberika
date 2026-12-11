@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+### HTTP ソース
+
+- 1 回の open で HTTP(S) リクエストを `http://host:port` プロキシ経由にできます：`MediaRequest::with_http_proxy`、`ErikaOpenOptions.http_proxy`（最後の予約スロットを使うため、ゼロ初期化した構造体の動作は変わりません）、JSON の open 引数 `httpProxy`、Flutter の `ErikaPlayer.open(httpProxy:)`、ArkTS SDK の `ErikaOpenOptions.httpProxy`。認証は非対応、`https` のオリジンは `CONNECT` を使い、ループバックは常に直接接続、他のスキームは open を失敗させます。未設定なら従来どおり `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` に従い、OS のプロキシ設定は読みません。GIF／フレーム書き出しと弾幕のダウンロードは対象外です。ブラウザランタイムはページ経由で取得するため使えません。
+
 ## 0.3.9 - 2026-12-09
 
 ### Windows

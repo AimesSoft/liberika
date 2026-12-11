@@ -588,6 +588,20 @@ std::vector<ErikaHttpHeader> OpenHeaders(const EncodableMap& args) {
   return native;
 }
 
+// The optional `httpProxy` open argument (`http://host:port`). Empty means
+// unset. The scheme and shape are validated by the native library at open;
+// only the type and embedded NULs are checked here. Callers keep the returned
+// string alive for as long as the `ErikaOpenOptions` that points at it.
+std::string OpenHttpProxy(const EncodableMap& args) {
+  const auto* raw = FindArg(args, "httpProxy");
+  if (raw == nullptr || std::holds_alternative<std::monostate>(*raw)) return {};
+  const auto* proxy = std::get_if<std::string>(raw);
+  if (!proxy) throw PluginError("httpProxy must be a string.");
+  if (proxy->find('\0') != std::string::npos)
+    throw PluginError("httpProxy must contain no embedded NUL.");
+  return *proxy;
+}
+
 std::string RequiredString(const EncodableMap& args, const char* name) {
   const auto value = StringValue(FindArg(args, name));
   if (!value) {
@@ -1946,6 +1960,8 @@ struct ErikaFlutterPlugin::PlayerHost {
     options.http_read_ahead_bytes = OpenByteCountArg(args, "httpReadAheadBytes");
     options.http_back_buffer_bytes = OpenByteCountArg(args, "httpBackBufferBytes");
     options.start_position_micros = OpenByteCountArg(args, "startPositionMicros");
+    const auto http_proxy = OpenHttpProxy(args);
+    options.http_proxy = http_proxy.empty() ? nullptr : http_proxy.c_str();
     // This pure ABI validates the exact open options without borrowing the
     // presenter. Read its error here on this same platform thread if it fails.
     const auto status = library->open_validate(uri.c_str(), &options);
@@ -2034,8 +2050,10 @@ struct ErikaFlutterPlugin::PlayerHost {
     const uint64_t read_ahead_bytes = OpenByteCountArg(args, "httpReadAheadBytes");
     const uint64_t back_buffer_bytes = OpenByteCountArg(args, "httpBackBufferBytes");
     const auto start_position = OpenByteCountArg(args, "startPositionMicros");
+    const auto http_proxy = OpenHttpProxy(args);
     const bool wants_headers = !native_headers.empty();
-    if (!ticket && start_position == 0 && !wants_headers && read_ahead_bytes == 0 && back_buffer_bytes == 0) {
+    if (!ticket && start_position == 0 && !wants_headers && read_ahead_bytes == 0 &&
+        back_buffer_bytes == 0 && http_proxy.empty()) {
       const auto status = library->open(handle, uri.c_str());
       CheckNative(status, "open");
       return;
@@ -2050,17 +2068,19 @@ struct ErikaFlutterPlugin::PlayerHost {
       options.http_read_ahead_bytes = read_ahead_bytes;
       options.http_back_buffer_bytes = back_buffer_bytes;
       options.start_position_micros = start_position;
+      options.http_proxy = http_proxy.empty() ? nullptr : http_proxy.c_str();
       const auto status = ticket
           ? library->cancellable_open(handle, uri.c_str(), &options, ticket->handle)
           : library->open_with_options(handle, uri.c_str(), &options);
       CheckNative(status, "open");
       return;
     }
-    if (start_position > 0 || read_ahead_bytes > 0 || back_buffer_bytes > 0) {
+    if (start_position > 0 || read_ahead_bytes > 0 || back_buffer_bytes > 0 ||
+        !http_proxy.empty()) {
       throw PluginError(
           "The loaded Erika native library does not export "
           "erika_presenter_open_with_options, so httpReadAheadBytes / "
-          "httpBackBufferBytes cannot be applied. Update the bundled "
+          "httpBackBufferBytes / httpProxy cannot be applied. Update the bundled "
           "erika_capi.dll (a prebuilt from 0.1.7 or earlier predates open "
           "options support).");
     }
@@ -4460,6 +4480,7 @@ void ErikaFlutterPlugin::HandleMethodCall(
         OpenByteCountArg(args, "httpReadAheadBytes");
         OpenByteCountArg(args, "httpBackBufferBytes");
         OpenByteCountArg(args, "startPositionMicros");
+        OpenHttpProxy(args);
         if (const auto* raw = FindArg(args, "metadata"); raw && !std::holds_alternative<std::monostate>(*raw)) {
           const auto* metadata = std::get_if<EncodableMap>(raw);
           if (!metadata) throw PluginError("metadata must be a map.");

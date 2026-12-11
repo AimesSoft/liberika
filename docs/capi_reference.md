@@ -321,9 +321,18 @@ much already-played data stays cached so a rewind inside it is served without
 a network request. `0` uses the 16 MiB default; hosts playing high-bitrate
 media should size it from the bitrate (~15 s × bitrate, e.g. a -10 s skip at
 71 Mbps covers ~89 MB).
-Non-zero values in `reserved` are rejected so future fields can be added
-without silently changing behavior for older hosts. Both knobs only affect
-HTTP(S) playback; local files ignore them.
+Both knobs only affect HTTP(S) playback; local files ignore them.
+
+`http_proxy` sends HTTP(S) media requests through an `http://host:port` proxy:
+no authentication, `https` origins use `CONNECT`, loopback hosts are never
+proxied. `NULL` or an empty string keeps the default, which follows the
+`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` environment variables
+(the OS proxy settings are not read). Any other scheme, credentials or a path
+fail the open (`erika_open_validate` too) with a message saying so. The field
+took the last `reserved` slot: a pointer is as wide as that slot on every
+supported target, so hosts that zero the struct are unaffected. The proxy
+applies to the media open only, not to GIF or frame export or to danmaku
+downloads.
 
 `start_position_micros` opens the media there instead of at its start: the
 engine seeks before presenting, so the first frame shown is the one at that
@@ -340,7 +349,7 @@ typedef struct ErikaOpenOptions {
   uint64_t http_read_ahead_bytes;   /* 0 = environment override, then 2 MiB */
   uint64_t http_back_buffer_bytes;  /* 0 = 16 MiB rewind budget */
   uint64_t start_position_micros;   /* 0 = open at the start */
-  uint64_t reserved[1];             /* must be zero */
+  const char *http_proxy;           /* NULL or "" = environment proxy; else http://host:port */
 } ErikaOpenOptions;
 ```
 

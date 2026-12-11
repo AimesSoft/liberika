@@ -404,6 +404,28 @@ than silently dropping them.
 Headers apply to the media source only — external subtitle tracks and danmaku
 sidecar files are still fetched without them.
 
+## HTTP proxy
+
+Use `httpProxy` to send one open's HTTP(S) requests through a proxy:
+
+```dart
+await player.open(
+  'https://example.com/video.mp4',
+  httpProxy: 'http://127.0.0.1:7890',
+);
+```
+
+The value is `http://host:port`: no authentication, and it is used for both
+`http` and `https` media (`https` goes through `CONNECT`). Any other scheme,
+credentials or a path make `open` throw an `ArgumentError`. Loopback hosts
+(`localhost`, `127.0.0.0/8`, `::1`) are never proxied, and local files ignore
+the option. Null or blank keeps the default: the native runtime follows
+`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` from the environment
+and does not read the operating system's proxy settings. Like headers, the
+proxy applies to the media source only; GIF and frame export, external
+subtitle tracks and danmaku files do not use it. It needs a native library that
+carries the option: an older one ignores it without an error.
+
 ## HTTP read-ahead and rewind budget
 
 Use `httpReadAheadBytes` to tune the HTTP(S) read-ahead window for one open:

@@ -96,13 +96,16 @@ unsafe fn open_json(
     };
     let uri = required_c_string(uri, "uri")?;
     let headers = HttpHeaders::from_json(args)?;
+    let http_proxy = optional_http_proxy(args)?;
     let options = ErikaOpenOptions {
         headers: headers.headers.as_ptr(),
         header_count: headers.headers.len(),
         http_read_ahead_bytes: optional_open_byte_count(args, "httpReadAheadBytes")?,
         http_back_buffer_bytes: optional_open_byte_count(args, "httpBackBufferBytes")?,
         start_position_micros: optional_open_byte_count(args, "startPositionMicros")?,
-        reserved: [0; 1],
+        http_proxy: http_proxy
+            .as_ref()
+            .map_or(ptr::null(), |proxy| proxy.as_ptr()),
     };
     call_status(unsafe {
         erika_presenter_open_with_options_cancellable(handle, uri.as_ptr(), &options, ticket)
@@ -231,6 +234,7 @@ pub(crate) static JSON_METHODS: &[JsonMethodSpec] = &[
             arg("httpHeaders", "object", false),
             arg("httpReadAheadBytes", "integer", false),
             arg("httpBackBufferBytes", "integer", false),
+            arg("httpProxy", "string", false),
             arg("startPositionMicros", "integer", false),
         ],
         "null",
@@ -1917,6 +1921,21 @@ fn optional_open_byte_count(args: &Map<String, Value>, name: &str) -> Result<u64
     }
 }
 
+/// Parses the optional `httpProxy` open argument (`http://host:port`). Missing,
+/// null or blank means "unset" (the environment's proxy variables apply); any
+/// other scheme, credentials or a path is rejected here so the error reaches the
+/// caller of `open`.
+pub(crate) fn optional_http_proxy(args: &Map<String, Value>) -> Result<Option<CString>, String> {
+    let proxy = match args.get("httpProxy") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(proxy)) => proxy,
+        Some(_) => return Err("httpProxy must be a string".to_string()),
+    };
+    crate::validated_http_proxy(proxy)?
+        .map(|proxy| required_c_string(&proxy, "httpProxy"))
+        .transpose()
+}
+
 fn required_u64_array(args: &Map<String, Value>, name: &str) -> Result<Vec<u64>, String> {
     args.get(name)
         .and_then(Value::as_array)
@@ -1996,6 +2015,38 @@ fn update_u32(args: &Map<String, Value>, name: &str, target: &mut u32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn open_http_proxy_argument_is_validated_and_blank_means_unset() {
+        let parse = |value: Value| {
+            let args = json!({ "httpProxy": value });
+            optional_http_proxy(args.as_object().unwrap())
+        };
+        assert_eq!(
+            optional_http_proxy(&Map::new()).unwrap(),
+            None,
+            "a missing proxy keeps the default"
+        );
+        assert_eq!(parse(Value::Null).unwrap(), None);
+        assert_eq!(parse(json!("  ")).unwrap(), None);
+        assert_eq!(
+            parse(json!(" http://127.0.0.1:7890 "))
+                .unwrap()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "http://127.0.0.1:7890"
+        );
+        for bad in [
+            "socks5://127.0.0.1:1080",
+            "https://p.example:443",
+            "p.example:80",
+        ] {
+            let error = parse(json!(bad)).unwrap_err();
+            assert!(error.contains("invalid HTTP proxy"), "{bad}: {error}");
+        }
+        assert!(parse(json!(8080)).unwrap_err().contains("must be a string"));
+    }
+
     use super::*;
 
     #[test]

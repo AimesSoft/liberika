@@ -392,6 +392,93 @@ void main() {
     await player.dispose();
   });
 
+  test('open forwards a trimmed HTTP proxy', () async {
+    final player = ErikaPlayer();
+
+    await player.open(
+      'https://example.test/proxied.mkv',
+      httpProxy: ' http://127.0.0.1:7890 ',
+    );
+
+    final call = playerCalls.singleWhere(
+      (MethodCall call) => call.method == 'open',
+    );
+    expect(call.arguments, <String, Object?>{
+      'playerId': 7,
+      'uri': 'https://example.test/proxied.mkv',
+      'httpProxy': 'http://127.0.0.1:7890',
+      'metadata': null,
+    });
+
+    await player.dispose();
+  });
+
+  test('open omits a null or blank HTTP proxy', () async {
+    final player = ErikaPlayer();
+
+    await player.open('https://example.test/a.mkv');
+    await player.open('https://example.test/b.mkv', httpProxy: '');
+    await player.open('https://example.test/c.mkv', httpProxy: '   ');
+
+    final calls = playerCalls.where((MethodCall call) => call.method == 'open');
+    expect(calls, hasLength(3));
+    for (final call in calls) {
+      expect(
+        (call.arguments as Map<Object?, Object?>).containsKey('httpProxy'),
+        isFalse,
+      );
+    }
+
+    await player.dispose();
+  });
+
+  test('open rejects a non-http proxy before channel calls', () async {
+    final player = ErikaPlayer();
+
+    for (final bad in <String>[
+      'socks5://127.0.0.1:1080',
+      'https://proxy.example:443',
+      '127.0.0.1:7890',
+      'http://user:pw@proxy.example:8080',
+      'http://proxy.example:8080/path',
+      'http://:8080',
+    ]) {
+      await expectLater(
+        player.open('https://example.test/bad.mkv', httpProxy: bad),
+        throwsArgumentError,
+        reason: bad,
+      );
+    }
+
+    expect(playerCalls, isEmpty);
+    await player.dispose();
+  });
+
+  test('open forwards the HTTP proxy with the other open options', () async {
+    final player = ErikaPlayer();
+
+    await player.open(
+      'https://example.test/all.mkv',
+      httpHeaders: <String, String>{'Referer': 'https://example.test/'},
+      httpReadAheadBytes: 32 * 1024 * 1024,
+      httpProxy: 'HTTP://Proxy.Example:3128',
+    );
+
+    final call = playerCalls.singleWhere(
+      (MethodCall call) => call.method == 'open',
+    );
+    expect(call.arguments, <String, Object?>{
+      'playerId': 7,
+      'uri': 'https://example.test/all.mkv',
+      'httpHeaders': <String, String>{'Referer': 'https://example.test/'},
+      'httpReadAheadBytes': 32 * 1024 * 1024,
+      'httpProxy': 'HTTP://Proxy.Example:3128',
+      'metadata': null,
+    });
+
+    await player.dispose();
+  });
+
   test('media metadata is forwarded for system now playing info', () async {
     final player = ErikaPlayer();
     final artwork = Uint8List.fromList(<int>[1, 2, 3, 4]);

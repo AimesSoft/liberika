@@ -289,6 +289,26 @@ header を捨てずに throw します。
 header が適用されるのは media source だけです。外部 subtitle track と danmaku sidecar は
 まだ header なしで取得されます。
 
+## HTTP プロキシ
+
+`httpProxy` で、1 回の open の HTTP(S) リクエストをプロキシ経由にできます：
+
+```dart
+await player.open(
+  'https://example.com/video.mp4',
+  httpProxy: 'http://127.0.0.1:7890',
+);
+```
+
+値は `http://host:port` です。認証は非対応で、`http` と `https` の両方のメディアに使われます
+（`https` は `CONNECT` 経由）。他のスキーム、認証情報、パスを含む値は `open` が
+`ArgumentError` で失敗します。ループバック（`localhost`、`127.0.0.0/8`、`::1`）は常に直接
+接続し、ローカルファイルではこの引数は無視されます。null または空白なら既定のまま：native
+ランタイムは環境変数 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` に従い、OS の
+プロキシ設定は読みません。ヘッダーと同様、プロキシはメディア source にのみ適用され、GIF／
+フレーム書き出し、外部字幕トラック、弾幕ファイルでは使われません。このオプションを含む
+native library が必要で、古いものはエラーなしに無視します。
+
 ## HTTP 先読みウィンドウと rewind budget
 
 `httpReadAheadBytes` で、1 回の HTTP(S) open に対する先読みウィンドウを調整できます：

@@ -177,7 +177,7 @@ pub unsafe extern "C" fn erika_open_validate(
         Err(status) => return status,
     };
     let _ = uri;
-    match c_open_options(options) {
+    match c_open_options(options).and_then(|_| c_open_http_proxy(options)) {
         Ok(_) => ErikaStatus::Ok,
         Err(status) => status,
     }
@@ -199,7 +199,12 @@ pub struct ErikaOpenOptions {
     /// one at this position. (Was the first reserved slot: older callers that
     /// zero it keep opening at the start.)
     pub start_position_micros: u64,
-    pub reserved: [u64; 1],
+    /// Explicit `http://host:port` proxy for HTTP(S) media, as a NUL-terminated
+    /// UTF-8 string; NULL or empty keeps the default (the environment's proxy
+    /// variables). Loopback hosts are never proxied. (Was the last reserved
+    /// slot: it is pointer-sized on every supported target, and older callers
+    /// that zero it keep the default.)
+    pub http_proxy: *const c_char,
 }
 
 /// Headless GIF export request. All time values are milliseconds. The call is
@@ -1478,10 +1483,15 @@ pub unsafe extern "C" fn erika_open_with_options(
             Ok(parsed) => parsed,
             Err(status) => return status,
         };
+        let http_proxy = match c_open_http_proxy(options) {
+            Ok(proxy) => proxy,
+            Err(status) => return status,
+        };
         let request = MediaRequest::new(uri)
             .with_http_headers(headers)
             .map_http_read_ahead_bytes(http_read_ahead_bytes)
             .map_http_back_buffer_bytes(http_back_buffer_bytes)
+            .map_http_proxy(http_proxy)
             .with_start_position(c_open_start_position(options));
         let status = status_from_player_result(handle.player.open(request));
         capi_trace(format!(
@@ -2612,10 +2622,15 @@ pub unsafe extern "C" fn erika_presenter_open_with_options_cancellable(
             Ok(parsed) => parsed,
             Err(status) => return status,
         };
+        let http_proxy = match c_open_http_proxy(options) {
+            Ok(proxy) => proxy,
+            Err(status) => return status,
+        };
         let request = MediaRequest::new(uri)
             .with_http_headers(headers)
             .map_http_read_ahead_bytes(http_read_ahead_bytes)
             .map_http_back_buffer_bytes(http_back_buffer_bytes)
+            .map_http_proxy(http_proxy)
             .with_start_position(
                 c_open_start_position(options).or(handle.pending_start_position.take()),
             );
@@ -5279,7 +5294,7 @@ fn open_options_raw(headers: *const ErikaHttpHeader, header_count: usize) -> Eri
         http_read_ahead_bytes: 0,
         http_back_buffer_bytes: 0,
         start_position_micros: 0,
-        reserved: [0; 1],
+        http_proxy: std::ptr::null(),
     }
 }
 
@@ -5294,17 +5309,41 @@ fn c_open_options(
         return Ok((Vec::new(), None, None));
     }
     let options = unsafe { &*options };
-    for field in options.reserved {
-        if field != 0 {
-            set_last_error("ErikaOpenOptions.reserved must be zero");
-            return Err(ErikaStatus::PlayerError);
-        }
-    }
     let headers = c_http_headers(options.headers, options.header_count)?;
     let read_ahead = (options.http_read_ahead_bytes > 0).then_some(options.http_read_ahead_bytes);
     let back_buffer =
         (options.http_back_buffer_bytes > 0).then_some(options.http_back_buffer_bytes);
     Ok((headers, read_ahead, back_buffer))
+}
+
+/// [`ErikaOpenOptions::http_proxy`], validated: `None` for NULL options, a NULL
+/// pointer or an empty string; an error naming the problem for anything but
+/// `http://host[:port]`, so a bad proxy fails at open rather than mid-playback.
+fn c_open_http_proxy(options: *const ErikaOpenOptions) -> Result<Option<String>, ErikaStatus> {
+    if options.is_null() {
+        return Ok(None);
+    }
+    let proxy = unsafe { (*options).http_proxy };
+    if proxy.is_null() {
+        return Ok(None);
+    }
+    let proxy = c_string(proxy)?;
+    validated_http_proxy(&proxy).map_err(|error| {
+        set_last_error(error);
+        ErikaStatus::PlayerError
+    })
+}
+
+/// Shared by the C and JSON surfaces: trims, treats blank as unset, and checks
+/// the value is an `http://host[:port]` proxy.
+pub(crate) fn validated_http_proxy(proxy: &str) -> Result<Option<String>, String> {
+    let proxy = proxy.trim();
+    if proxy.is_empty() {
+        return Ok(None);
+    }
+    erika::source::HttpProxy::parse(proxy)
+        .map(|_| Some(proxy.to_string()))
+        .map_err(|error| error.to_string())
 }
 
 /// [`ErikaOpenOptions::start_position_micros`]; `None` for NULL options or 0.
@@ -6176,7 +6215,7 @@ mod tests {
             http_read_ahead_bytes: 16 * 1024 * 1024,
             http_back_buffer_bytes: 0,
             start_position_micros: 0,
-            reserved: [0; 1],
+            http_proxy: std::ptr::null(),
         };
         assert_eq!(
             c_open_options(&options),
@@ -6193,7 +6232,7 @@ mod tests {
             http_read_ahead_bytes: 0,
             http_back_buffer_bytes: 0,
             start_position_micros: 0,
-            reserved: [0; 1],
+            http_proxy: std::ptr::null(),
         };
         assert_eq!(
             c_open_options(&default_read_ahead),
@@ -6202,22 +6241,62 @@ mod tests {
     }
 
     #[test]
-    fn c_open_options_rejects_nonzero_reserved() {
-        let options = ErikaOpenOptions {
-            headers: std::ptr::null(),
-            header_count: 0,
-            http_read_ahead_bytes: 0,
-            http_back_buffer_bytes: 0,
-            start_position_micros: 0,
-            reserved: [1],
+    fn c_open_http_proxy_is_unset_for_null_blank_and_missing_options() {
+        assert_eq!(c_open_http_proxy(std::ptr::null()), Ok(None));
+        let blank = CString::new("  ").unwrap();
+        for proxy in [std::ptr::null(), blank.as_ptr()] {
+            let options = ErikaOpenOptions {
+                headers: std::ptr::null(),
+                header_count: 0,
+                http_read_ahead_bytes: 0,
+                http_back_buffer_bytes: 0,
+                start_position_micros: 0,
+                http_proxy: proxy,
+            };
+            assert_eq!(c_open_http_proxy(&options), Ok(None));
+        }
+    }
+
+    #[test]
+    fn c_open_http_proxy_accepts_http_and_rejects_everything_else() {
+        let open_with = |proxy: &str| {
+            let proxy = CString::new(proxy).unwrap();
+            let options = ErikaOpenOptions {
+                headers: std::ptr::null(),
+                header_count: 0,
+                http_read_ahead_bytes: 0,
+                http_back_buffer_bytes: 0,
+                start_position_micros: 0,
+                http_proxy: proxy.as_ptr(),
+            };
+            let result = c_open_http_proxy(&options);
+            // erika_open_validate reports the same verdict for the same options.
+            let uri = CString::new("http://example.test/a.mkv").unwrap();
+            let status = unsafe { erika_open_validate(uri.as_ptr(), &options) };
+            (result, status)
         };
-        assert_eq!(c_open_options(&options), Err(ErikaStatus::PlayerError));
-        assert!(
-            LAST_ERROR
-                .with(|slot| slot.borrow().clone())
-                .unwrap_or_default()
-                .contains("reserved")
+        assert_eq!(
+            open_with(" http://127.0.0.1:7890 "),
+            (
+                Ok(Some("http://127.0.0.1:7890".to_string())),
+                ErikaStatus::Ok
+            )
         );
+        for bad in [
+            "socks5://127.0.0.1:1080",
+            "https://proxy.example:443",
+            "127.0.0.1:7890",
+            "http://user:pw@proxy.example:8080",
+            "http://proxy.example:8080/path",
+        ] {
+            let (result, status) = open_with(bad);
+            assert_eq!(result, Err(ErikaStatus::PlayerError), "{bad}");
+            assert_eq!(status, ErikaStatus::PlayerError, "{bad}");
+            let message = LAST_ERROR
+                .with(|slot| slot.borrow().clone())
+                .unwrap_or_default();
+            assert!(message.contains("invalid HTTP proxy"), "{bad}: {message}");
+        }
     }
 
     #[test]
@@ -6546,7 +6625,7 @@ mod tests {
         assert_eq!(options.http_read_ahead_bytes, 0);
         assert_eq!(options.http_back_buffer_bytes, 0);
         assert_eq!(options.start_position_micros, 0);
-        assert_eq!(options.reserved, [0; 1]);
+        assert!(options.http_proxy.is_null());
         assert_eq!(
             c_open_options(&options),
             Ok((

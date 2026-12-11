@@ -26,6 +26,8 @@ export interface ErikaOpenOptions {
   httpHeaders?: ESObject;
   httpReadAheadBytes?: number;
   httpBackBufferBytes?: number;
+  /** `http://host:port` proxy for this open's HTTP(S) requests; empty or omitted follows the environment. */
+  httpProxy?: string;
   startPositionMicros?: number;
 }
 
@@ -182,6 +184,7 @@ export class ErikaPlayer {
       httpHeaders: options.httpHeaders,
       httpReadAheadBytes: readAhead > 0 ? readAhead : undefined,
       httpBackBufferBytes: backBuffer > 0 ? backBuffer : undefined,
+      httpProxy: options.httpProxy !== undefined && options.httpProxy.trim().length > 0 ? options.httpProxy.trim() : undefined,
       startPositionMicros: startPosition > 0 ? startPosition : undefined,
     });
   }
