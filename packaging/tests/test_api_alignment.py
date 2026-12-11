@@ -30,20 +30,22 @@ class ApiAlignmentTests(unittest.TestCase):
     def test_open_options_mirrors_match_header(self):
         # Hosts that cannot include erika.h mirror ErikaOpenOptions; a mirror
         # or a write past the header's reserved slots corrupts the caller.
-        sizes = {"const ErikaHttpHeader *": 8, "uintptr_t": 8, "uint64_t": 8,
-                 "UnsafeRawPointer?": 8, "UInt": 8, "UInt64": 8}
+        sizes = {"const ErikaHttpHeader *": 8, "const char *": 8, "uintptr_t": 8, "uint64_t": 8,
+                 "UnsafeRawPointer?": 8, "UnsafePointer<CChar>?": 8, "UInt": 8, "UInt64": 8}
         header = read("crates/erika_capi/include/erika.h")
         body = re.search(r"typedef struct ErikaOpenOptions \{(.*?)\} ErikaOpenOptions;", header, re.S)[1]
         header_bytes = 0
-        for kind, name, count in re.findall(r"^\s*(const ErikaHttpHeader \*|\w+)\s*(\w+)(?:\[(\d+)\])?;", body, re.M):
+        for kind, name, count in re.findall(r"^\s*(const \w+ \*|\w+)\s*(\w+)(?:\[(\d+)\])?;", body, re.M):
             header_bytes += sizes[kind] * int(count or 1)
-        reserved = int(re.search(r"uint64_t reserved\[(\d+)\];", body)[1])
+        # Every slot may be taken; then no index of options.reserved is valid.
+        slots = re.search(r"uint64_t reserved\[(\d+)\];", body)
+        reserved = int(slots[1]) if slots else 0
         for platform in ["ios", "macos", "tvos"]:
             with self.subTest(platform=platform):
                 swift = read(f"packages/erika_flutter/{platform}/Classes/ErikaFlutterPlugin.swift")
                 mirror = re.search(r"private struct ErikaOpenOptions \{(.*?)\n\}", swift, re.S)[1]
                 mirror_bytes = 0
-                for kind in re.findall(r"var \w+: ([\w?]+|\([^)]*\))", mirror):
+                for kind in re.findall(r"var \w+: ([\w?<>]+|\([^)]*\))", mirror):
                     parts = [t.strip() for t in kind.strip("()").split(",")] if kind.startswith("(") else [kind]
                     mirror_bytes += sum(sizes[t] for t in parts)
                 self.assertEqual(header_bytes, mirror_bytes)
