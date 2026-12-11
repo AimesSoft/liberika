@@ -4,8 +4,8 @@
 
 Flutter plugin for the liberika media playback engine.
 
-The latest [pub.dev release](https://pub.dev/packages/erika_flutter) is **0.3.7**
-(verified 2026-11-16). Use the matching native runtime and rebuild the application.
+The latest [pub.dev release](https://pub.dev/packages/erika_flutter) is **0.3.9**
+(verified 2026-12-12). Use the matching native runtime and rebuild the application.
 
 Since 0.3.5, Windows native video stays below the transparent Flutter host so
 controls and menus remain visible; replacing the DLL alone does not update the
@@ -15,6 +15,16 @@ Version 0.3.6 adds color emoji danmaku and improves font fallback; subtitle emoj
 remain monochrome. Version 0.3.7 adds Bilibili mode 7 positioning, linear motion,
 duration and alpha fades, plus the Linux archives described below. Rotation,
 multiline mode 7 and modes 8 / 9 remain unsupported.
+
+Version 0.3.8 adds Windows D3D11 screenshots, cancels superseded HTTP opens on
+Windows and macOS, reports native playback and open errors on Apple platforms,
+and resumes stalled HTTP reads. Version 0.3.9 adds Windows GPU selection (see
+Windows Setup) and brings `invokeJson`, `getDiagnosticsSnapshot` and `getLogs`
+to Windows; `chapters()`, `containerInfo()`, `trackSelection()`,
+`getSubtitleDelay()`, `sendDanmaku()` and `screenshot(includeDanmaku: true)`
+work on every platform. Exiting or replacing media interrupts a pending HTTP
+open on every platform, and seeking past 2 GiB works on origins that reject
+large bounded Ranges.
 
 The plugin keeps Dart out of the hot path:
 
@@ -62,6 +72,7 @@ final currentText = await player.subtitleText();
 does not emit it. Positive subtitle delay shows text later and negative delay
 shows it earlier, clamped to ±10 minutes for embedded and external subtitles.
 `setSubtitleDelay` returns `false` when the native runtime cannot apply it.
+Since 0.3.9, `getSubtitleDelay()` reads the delay back (`null` if it cannot).
 `subtitleText()` returns currently displayed text with the delay applied; ASS
 override tags are removed. Bitmap subtitles have no text, and `null` means the
 native runtime cannot report text. Cancel the event subscription and dispose
@@ -100,7 +111,7 @@ vsync ticks.
 ## Linux Setup
 
 Download the matching Linux archive from the
-[0.3.7 Release](https://github.com/AimesSoft/liberika/releases/tag/v0.3.7): choose
+[0.3.9 Release](https://github.com/AimesSoft/liberika/releases/tag/v0.3.9): choose
 x64 or ARM64, then `bundled` (embedded FFmpeg/font libraries) or `system`
 (ABI-compatible FFmpeg 8 shared libraries and system font libraries). All four
 use an Ubuntu 22.04 / glibc 2.35 baseline. Bundled still needs system audio and
@@ -310,6 +321,31 @@ timeline through System Media Transport Controls (SMTC), and handles system
 play, pause, and seek commands. A Windows SDK with C++/WinRT is required; the
 plugin links the required WinRT system libraries automatically.
 
+By default Erika decodes, upscales and renders on the system default adapter,
+which on a machine with integrated and discrete GPUs is often the integrated
+one. Since 0.3.9, `ErikaPlayer.graphicsAdapters()` lists the adapters as
+`ErikaGraphicsAdapter` values (`name`, `luid`, `vendorId`, `deviceId`,
+`dedicatedVideoMemory`, `software`, `systemDefault`, `highPerformance`,
+`pciLocation`), and `ErikaPlayer.setPreferredGraphicsAdapter(luid)` chooses one
+process-wide; `null` restores the system default. Both are static and work
+before a player exists; set the adapter before opening media.
+
+```dart
+final adapters = await ErikaPlayer.graphicsAdapters();
+final preferred =
+    adapters.where((a) => a.highPerformance && !a.software).firstOrNull;
+if (preferred != null) {
+  await ErikaPlayer.setPreferredGraphicsAdapter(preferred.luid);
+}
+```
+
+On other platforms, or with a runtime that lacks these calls, the list is empty
+and `setPreferredGraphicsAdapter` returns `false`. A `luid` is stable only until
+the next reboot or driver reload; `pciLocation` stays the same and tells two
+GPUs of one model apart. Video in an `ErikaTextureVideoView` must stay on
+Flutter's adapter, so choose another GPU only with `ErikaWindowOverlayVideoView`,
+which `ErikaVideoView` uses on Windows.
+
 Each presenter runs on its own native worker thread on Windows (create, commands, surface
 attach/resize/detach, render ticks, capture and destroy), and frame requests coalesce. Method results,
 `EventSink` events, SMTC updates, texture registration and HWND/DirectComposition operations stay on the
@@ -513,9 +549,10 @@ changes; duplicate listener notifications are ignored.
 | 8 | `legacyAppleEdrUnsupported` | `legacy_apple_edr_unsupported` |
 
 `player.screenshot()` returns raw SDR RGBA8 for the current composited frame
-(video + subtitle + danmaku), even when the display is Apple EDR or Android
-extended-linear. Metal, Android/wgpu, and Windows D3D11 (since 0.3.8, encoded
-as SDR PNG with video and subtitles) implement capture.
+(video + subtitle; since 0.3.9, `includeDanmaku: true` adds danmaku on every
+platform), even when the display is Apple EDR or Android extended-linear.
+Metal, Android/wgpu, and Windows D3D11 (since 0.3.8, encoded as SDR PNG)
+implement capture.
 
 Non-HDR emulator/device coverage verifies the explicit SDR fallback and its
 reason. Active extended-linear output is not yet claimed as device-validated;

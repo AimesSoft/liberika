@@ -4,8 +4,8 @@
 
 liberika メディア再生エンジン向けの Flutter plugin です。
 
-[pub.dev](https://pub.dev/packages/erika_flutter) の最新公開版は **0.3.7** です
-（2026-11-16 確認）。対応するネイティブランタイムと組み合わせ、アプリを再ビルドしてください。
+[pub.dev](https://pub.dev/packages/erika_flutter) の最新公開版は **0.3.9** です
+（2026-12-12 確認）。対応するネイティブランタイムと組み合わせ、アプリを再ビルドしてください。
 
 0.3.5 以降、Windows のネイティブ映像は透明な Flutter ホストの下に配置され、操作 UI や
 メニューを隠しません。DLL だけの交換ではプラグインのウィンドウ順修正は反映されません。
@@ -13,6 +13,15 @@ liberika メディア再生エンジン向けの Flutter plugin です。
 開いた動画を止めません。0.3.6 はカラー Emoji 弾幕とフォントのフォールバックを改善し、
 字幕 Emoji は単色のままです。0.3.7 は Bilibili mode 7 の位置、直線移動、時間、alpha 変化と
 下記の Linux 配布物を追加しました。mode 7 の回転・複数行、mode 8 / 9 は非対応です。
+
+0.3.8 は Windows D3D11 のスクリーンショットを追加し、Windows と macOS では置き換えられた
+HTTP オープンをキャンセルし、Apple platform ではネイティブの再生・オープンエラーを報告し、
+停止した HTTP 読み込みを再開します。0.3.9 は Windows の GPU 選択（Windows Setup 参照）を追加し、
+Windows でも `invokeJson`、`getDiagnosticsSnapshot`、`getLogs` を使えるようにしました。
+`chapters()`、`containerInfo()`、`trackSelection()`、`getSubtitleDelay()`、`sendDanmaku()`、
+`screenshot(includeDanmaku: true)` はすべての platform で使えます。メディアの終了や差し替えでは
+すべての platform で完了していない HTTP オープンを中断し、大きな有界 Range を拒否する HTTP
+オリジンでも 2 GiB を超える位置へシークできます。
 
 この plugin は Dart を hot path から外します。
 
@@ -54,7 +63,8 @@ final currentText = await player.subtitleText();
 `ended` は自然再生終了による `stopped` 状態の後に送られ、明示的な停止では送られません。
 字幕ディレイが正なら遅く、負なら早く表示します。埋め込み・外部字幕の両方に適用され、
 範囲は ±10 分です。ネイティブランタイムが適用できない場合、`setSubtitleDelay` は
-`false` を返します。`subtitleText()` はディレイ適用後に表示中のテキストを返し、ASS の
+`false` を返します。0.3.9 以降、`getSubtitleDelay()` で現在のディレイを読み戻せます
+（取得できない場合は `null`）。`subtitleText()` はディレイ適用後に表示中のテキストを返し、ASS の
 オーバーライドタグを除きます。ビットマップ字幕にはテキストがなく、ランタイムが
 テキストを取得できない場合は `null` です。使用後はイベント購読を解除し、プレイヤーを
 解放してください。
@@ -71,7 +81,7 @@ Windows の `ErikaVideoView` も native swapchain を使い、HDR10 を維持し
 
 ## Linux Setup
 
-[0.3.7 Release](https://github.com/AimesSoft/liberika/releases/tag/v0.3.7) から Linux x64 または
+[0.3.9 Release](https://github.com/AimesSoft/liberika/releases/tag/v0.3.9) から Linux x64 または
 ARM64 を選び、`bundled`（FFmpeg とフォントスタックを内蔵）か `system`
 （ABI 互換の FFmpeg 8 共有ライブラリとシステムフォントライブラリ）をダウンロードします。
 4 種とも Ubuntu 22.04 / glibc 2.35 を基準とし、bundled もシステム音声・グラフィックスライブラリと
@@ -222,6 +232,19 @@ Windows plugin は CMake build で検証済み `erika_capi.dll` を download し
 `ERIKA_FORCE_SOURCE_BUILD=1` の場合は対応する MSVC target の Rust toolchain と `xtask` で build した native dependency が必要です。ローカル checkout の開発では `ERIKA_REPO_ROOT` も設定できます。
 
 Windows plugin は System Media Transport Controls（SMTC）を通じてタイトル、アーティスト、アルバム、artwork、再生状態、timeline を公開し、system の再生、一時停止、seek を処理します。C++/WinRT を含む Windows SDK が必要で、必要な WinRT system library は plugin が自動的に link します。
+
+Erika は既定でシステム既定のアダプターでデコード、超解像、描画を行い、内蔵 GPU と外部 GPU を持つマシンではしばしば内蔵 GPU になります。0.3.9 以降、`ErikaPlayer.graphicsAdapters()` はアダプターを `ErikaGraphicsAdapter`（`name`、`luid`、`vendorId`、`deviceId`、`dedicatedVideoMemory`、`software`、`systemDefault`、`highPerformance`、`pciLocation`）として列挙し、`ErikaPlayer.setPreferredGraphicsAdapter(luid)` でそのひとつをプロセス全体で指定します。`null` でシステム既定に戻ります。どちらも static method で、player の作成前から呼べます。メディアを開く前に設定してください。
+
+```dart
+final adapters = await ErikaPlayer.graphicsAdapters();
+final preferred =
+    adapters.where((a) => a.highPerformance && !a.software).firstOrNull;
+if (preferred != null) {
+  await ErikaPlayer.setPreferredGraphicsAdapter(preferred.luid);
+}
+```
+
+他の platform やこれらの関数を持たない runtime では空のリストを返し、`setPreferredGraphicsAdapter` は `false` を返します。`luid` が変わらないのは次の再起動またはドライバーの再読み込みまでです。`pciLocation` は再起動後も同じで、同じ型番の 2 枚の GPU を区別できます。`ErikaTextureVideoView` で表示する映像は Flutter のアダプター上に置く必要があるため、別の GPU を選ぶのは `ErikaWindowOverlayVideoView`（Windows の `ErikaVideoView` もこれを使います）の場合だけにしてください。
 
 Windows では各 presenter が専用のネイティブ worker thread で動きます（create、コマンド、surface の attach/resize/detach、render tick、capture、destroy）。フレーム要求は集約されます。メソッドの結果、`EventSink` event、SMTC 更新、texture 登録、HWND/DirectComposition の操作は platform thread に残ります。`ERIKA_FLUTTER_FRAME_TRACE=1` を設定すると presenter ごとに 1 回 `presenter_worker` を、worker 上で計測した遅い tick を `frame_tick ... work_ms=` として log に出します。
 
@@ -391,9 +414,10 @@ ratio、`activeHeadroomKnown` は true です。ratio unavailable の場合、�
 | 7 | `surfaceConfigureFailed` | `surface_configure_failed` |
 | 8 | `legacyAppleEdrUnsupported` | `legacy_apple_edr_unsupported` |
 
-`player.screenshot()` は current composited frame（video + subtitle + danmaku）の raw SDR
+`player.screenshot()` は current composited frame（video + subtitle。0.3.9 以降はすべての
+platform で `includeDanmaku: true` を指定すると danmaku も含みます）の raw SDR
 RGBA8 を返し、display が Apple EDR / Android extended-linear の場合も SDR のままです。
-Metal、Android/wgpu、Windows D3D11（0.3.8 以降、映像と字幕を含む SDR PNG バイト）で
+Metal、Android/wgpu、Windows D3D11（0.3.8 以降、SDR PNG バイト）で
 capture を実装しています。
 
 non-HDR emulator/device coverage は明示的 SDR fallback と reason を検証します。Active

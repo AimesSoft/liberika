@@ -4,14 +4,21 @@
 
 liberika 媒体播放引擎的 Flutter plugin。
 
-[pub.dev](https://pub.dev/packages/erika_flutter) 当前公开版为 **0.3.7**（核验日期：
-2026-11-16）。请使用配套的原生运行库并重新构建应用。
+[pub.dev](https://pub.dev/packages/erika_flutter) 当前公开版为 **0.3.9**（核验日期：
+2026-12-12）。请使用配套的原生运行库并重新构建应用。
 
 自 0.3.5 起，Windows 原生视频位于透明 Flutter 宿主下方，控件和菜单可正常显示；
 仅替换 DLL 无法应用插件的窗口层级修复。`addExternalSubtitle` 失败仍由该调用返回错误，
 但不再发出全局播放错误或中断已打开的视频。0.3.6 新增彩色 Emoji 弹幕和字体回退改进，
 字幕 Emoji 仍为单色。0.3.7 新增 Bilibili mode 7 的定位、直线运动、时长及透明度渐变，
 并提供下述 Linux 预编译包；mode 7 旋转、多行及 mode 8 / 9 尚不支持。
+
+0.3.8 新增 Windows D3D11 截图；Windows 与 macOS 会取消已被取代的 HTTP 打开，Apple 平台
+会上报原生播放与打开错误，HTTP 读取停滞后可以恢复。0.3.9 新增 Windows GPU 选择（见
+Windows Setup），Windows 也支持 `invokeJson`、`getDiagnosticsSnapshot` 和 `getLogs`；
+`chapters()`、`containerInfo()`、`trackSelection()`、`getSubtitleDelay()`、`sendDanmaku()`
+与 `screenshot(includeDanmaku: true)` 在所有平台可用。退出或替换媒体时，各平台都会中断仍在
+进行中的 HTTP 打开；对拒绝大范围有界 Range 的源，seek 到 2 GiB 之后也能正常进行。
 
 插件让 Dart 不进入热路径：
 
@@ -51,6 +58,7 @@ final currentText = await player.subtitleText();
 `ended` 仅在自然播放结束引起的 `stopped` 状态之后发出，主动停止不会触发。
 字幕偏移为正数时延后显示、负数时提前显示；内嵌和外挂字幕均生效，范围限制为
 ±10 分钟。`setSubtitleDelay` 在原生运行库无法应用时返回 `false`。
+自 0.3.9 起，`getSubtitleDelay()` 可读回当前偏移，无法读取时返回 `null`。
 `subtitleText()` 获取应用偏移后当前显示的文本，并去除 ASS 覆盖标签；位图字幕没有
 文本，运行库无法提供文本时返回 `null`。不再使用时应取消事件订阅并释放播放器。
 
@@ -66,7 +74,7 @@ Windows 的 `ErikaVideoView` 同样使用原生 swapchain，支持 HDR10。需�
 
 ## Linux Setup
 
-从 [0.3.7 Release](https://github.com/AimesSoft/liberika/releases/tag/v0.3.7) 下载匹配架构的
+从 [0.3.9 Release](https://github.com/AimesSoft/liberika/releases/tag/v0.3.9) 下载匹配架构的
 Linux x64 或 ARM64 包，选择 `bundled`（内嵌 FFmpeg 与字体栈）或 `system`
 （依赖 ABI 兼容的 FFmpeg 8 共享库及系统字体库）。四个包均以 Ubuntu 22.04 / glibc 2.35
 为基线；bundled 仍需要系统音频、图形库及驱动，system 不能仅安装 `ffmpeg` 命令。
@@ -211,6 +219,19 @@ Windows 插件在 CMake 构建中下载经校验的 `erika_capi.dll`，按生成
 设置 `ERIKA_FORCE_SOURCE_BUILD=1` 时才需要对应 MSVC target 的 Rust 工具链，以及通过 `xtask` 构建的原生依赖。调试本地 checkout 可同时设置 `ERIKA_REPO_ROOT`。
 
 Windows 通过 System Media Transport Controls 发布标题、作者、专辑、封面、播放状态和时间线，并支持系统播放、暂停和进度调整。需要包含 C++/WinRT 的 Windows SDK；插件会自动链接所需的 WinRT 系统库。
+
+Erika 默认在系统默认适配器上解码、超分和渲染，在同时有核显和独显的机器上常常是核显。自 0.3.9 起，`ErikaPlayer.graphicsAdapters()` 以 `ErikaGraphicsAdapter` 列出适配器（`name`、`luid`、`vendorId`、`deviceId`、`dedicatedVideoMemory`、`software`、`systemDefault`、`highPerformance`、`pciLocation`），`ErikaPlayer.setPreferredGraphicsAdapter(luid)` 在进程范围内指定其中一个，传 `null` 恢复系统默认。两者都是静态方法，创建播放器前即可调用；请在打开媒体前设置。
+
+```dart
+final adapters = await ErikaPlayer.graphicsAdapters();
+final preferred =
+    adapters.where((a) => a.highPerformance && !a.software).firstOrNull;
+if (preferred != null) {
+  await ErikaPlayer.setPreferredGraphicsAdapter(preferred.luid);
+}
+```
+
+其他平台或缺少这些接口的运行库返回空列表，`setPreferredGraphicsAdapter` 返回 `false`。`luid` 只在下次重启或驱动重载前保持不变；`pciLocation` 跨重启不变，并能区分同型号的两块 GPU。经 `ErikaTextureVideoView` 显示的视频必须留在 Flutter 所用的适配器上，因此只有使用 `ErikaWindowOverlayVideoView`（Windows 上的 `ErikaVideoView` 也使用它）时才应选择其他 GPU。
 
 Windows 上每个 presenter 运行在自己的原生 worker 线程上（create、命令、surface attach/resize/detach、渲染 tick、截图和 destroy），帧请求会合并。方法结果、`EventSink` 事件、SMTC 更新、texture 注册和 HWND/DirectComposition 操作仍留在平台线程。设置 `ERIKA_FLUTTER_FRAME_TRACE=1` 会为每个 presenter 记录一次 `presenter_worker`，并记录在 worker 上测得的慢 tick（`frame_tick ... work_ms=`）。
 
@@ -371,9 +392,9 @@ API 34+ 上，Android 暴露有效 ratio 时，`activeHeadroom` 是当前显示�
 | 7 | `surfaceConfigureFailed` | `surface_configure_failed` |
 | 8 | `legacyAppleEdrUnsupported` | `legacy_apple_edr_unsupported` |
 
-`player.screenshot()` 返回当前合成帧（视频 + 字幕 + 弹幕）的原始 SDR RGBA8；即使显示为
-Apple EDR 或 Android extended-linear 也一样。Metal、Android/wgpu 与 Windows D3D11
-（自 0.3.8 起，返回含视频与字幕的 SDR PNG 字节）均已实现截图。
+`player.screenshot()` 返回当前合成帧（视频 + 字幕；自 0.3.9 起，各平台传 `includeDanmaku: true`
+可加入弹幕）的原始 SDR RGBA8；即使显示为 Apple EDR 或 Android extended-linear 也一样。
+Metal、Android/wgpu 与 Windows D3D11（自 0.3.8 起，返回 SDR PNG 字节）均已实现截图。
 
 非 HDR 模拟器/设备覆盖验证的是明确 SDR 回退及其 reason。Active extended-linear 尚不宣称
 已通过真机验证；仍需在 API 35 HDR 真机上验收 `Rgba16Float + SCRGB_LINEAR`、旋转/前后台
