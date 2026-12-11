@@ -97,20 +97,28 @@ void main() {
     });
   }
 
-  test('the three erika.h copies agree on the proxy slot', () {
+  test('the erika.h copies agree on the proxy slot', () {
+    // The package's own copy is always present; the monorepo copies are
+    // compared when the package is tested inside the repository.
     final headers = <String>[
-      '../../crates/erika_capi/include/erika.h',
       'native/include/erika.h',
+      '../../crates/erika_capi/include/erika.h',
       '../erika_ohos/src/main/cpp/include/erika.h',
-    ].map((String path) => File(path).readAsStringSync()).toList();
+    ]
+        .map(File.new)
+        .where((File file) => file.existsSync())
+        .map((File file) => file.readAsStringSync())
+        .toList();
 
+    expect(headers, isNotEmpty);
     for (final header in headers) {
       expect(header, contains('const char *http_proxy;\n} ErikaOpenOptions;'));
       expect(header,
           isNot(contains('uint64_t reserved[1];\n} ErikaOpenOptions;')));
     }
-    expect(headers[1], headers[0]);
-    expect(headers[2], headers[0]);
+    for (final header in headers.skip(1)) {
+      expect(header, headers.first);
+    }
   });
 
   test('the Windows and Linux plugins need no per-platform proxy plumbing', () {
