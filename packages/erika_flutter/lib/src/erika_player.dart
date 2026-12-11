@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 
 import 'erika_event.dart';
 import 'gif_export_native.dart';
+import 'platform/erika_transport.dart';
+import 'platform/erika_transport_factory.dart';
 
 enum ErikaGifExportQuality {
   normal(0),
@@ -1245,7 +1247,7 @@ class ErikaPlayer {
         'must be finite and in [1, 10000]; omit it for system-auto headroom',
       );
     }
-    _eventSubscription ??= _events.receiveBroadcastStream().listen(
+    _eventSubscription ??= _channel.receiveBroadcastStream().listen(
       _dispatchNativeEvent,
       onError: (Object error, StackTrace stackTrace) {
         debugPrint('ErikaPlayer event stream error: $error');
@@ -1253,8 +1255,7 @@ class ErikaPlayer {
     );
   }
 
-  static const MethodChannel _channel = MethodChannel('erika_flutter/player');
-  static const EventChannel _events = EventChannel('erika_flutter/events');
+  static final ErikaTransport _channel = createErikaTransport();
   static const int windowOverlayViewId = -1;
   static final Map<int, StreamController<ErikaPlayerEvent>> _controllers =
       <int, StreamController<ErikaPlayerEvent>>{};

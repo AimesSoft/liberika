@@ -353,6 +353,52 @@ to liberika, allowing wgpu to update subsequent frame targets and output status
 without reattaching the surface. On API 35 it also applies per-`SurfaceView`
 desired HDR headroom without changing the host window globally.
 
+## Web Setup
+
+On Web `ErikaPlayer` and `ErikaVideoView` run on liberika's browser runtime,
+[`@aimessoft/liberika-web`](https://www.npmjs.com/package/@aimessoft/liberika-web)
+(WebCodecs and WASM; no native library). `ErikaVideoView` hosts the player's
+`<canvas>` as a platform view; use it instead of the texture and overlay views.
+
+Requirements: a secure context (HTTPS or `localhost`) and a browser with
+WebCodecs `VideoDecoder` and `AudioDecoder`, `OffscreenCanvas` and WebGL2
+(WebGPU is used when present). Cross-origin isolation is not needed. Call
+`play()` from a user gesture so the browser allows audio.
+
+The runtime is imported on first use from jsDelivr, pinned to
+`@aimessoft/liberika-web@0.3.9`, the version matching this package. A
+Content-Security-Policy must allow that script and `worker-src blob:`. To
+self-host, copy the npm package directory (`index.js`, `worker.js`, both `.wasm`
+files and `licenses/`) into your `web/` folder and, before creating a player:
+
+```dart
+ErikaWebOptions.runtimeUrl = 'liberika/index.js';
+// Only if `worker-src blob:` is not allowed, or the runtime is cross-origin:
+ErikaWebOptions.workerUrl = 'liberika/worker.js';
+```
+
+`open` accepts an `http(s)` URL (the server must allow CORS; files over 8 MiB
+need byte-range responses with `Content-Range` exposed) or a `blob:` URL from
+`URL.createObjectURL`, which the runtime reads in chunks. `httpHeaders` and
+local file paths cannot be used.
+
+Supported: playback control, rate, volume and mute; state, position and
+duration events; audio and subtitle tracks, chapters and container info;
+embedded ASS/SSA with attached fonts and external ASS/SRT/WebVTT; subtitle
+scale and delay; danmaku from XML/JSON files, the common configuration options,
+global offset and `sendDanmaku` (scrolling); PNG `screenshot` (always includes
+subtitles and danmaku, sized by `width`); WebGPU upscalers (FSR 1, ArtCNN C4,
+Anime4K, custom models). Output is SDR.
+
+Not available, and reported with `UnsupportedError` (or `false` / `null` /
+empty where the Dart API already defines that): HDR and EDR output modes, packed
+alpha video, graphics adapter selection, output, resource and presenter status,
+diagnostics and logs, subtitle style and memory fonts, per-track danmaku
+removal, enabling and offsets, HTTP headers and start position on `open`, GIF
+and frame export, system media controls. Danmaku tuning options without a
+browser counterpart (outline, shadow, custom font, track spacing, stacking and
+quantity limits) are ignored.
+
 ## HarmonyOS Setup
 
 The HarmonyOS module requires DevEco Studio's OpenHarmony Native SDK. Its CMake
@@ -566,7 +612,9 @@ Platform notes:
 - Linux, Android and OpenHarmony (wgpu/Vulkan): every network mode including
   `custom`, and `fsr1`; `platformVideo` and `metalFxSpatial` are `inactive`. GLES
   3.0 keeps normal playback and reports an explicit `inactive` fallback.
-- Web: no upscaler.
+- Web (WebGPU compute): `fsr1`, ArtCNN C4, Anime4K and `custom`; `artCnnR8F64`,
+  `platformVideo` and `metalFxSpatial` throw `UnsupportedError`. WebGL2-only
+  browsers render at native resolution.
 
 See [docs/integration.md](https://github.com/AimesSoft/liberika/blob/main/docs/integration.md#upscaler) for the full matrix and
 measured timings.

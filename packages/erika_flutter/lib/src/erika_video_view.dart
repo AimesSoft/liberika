@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'erika_player.dart';
+import 'web/erika_web_view_stub.dart'
+    if (dart.library.js_interop) 'web/erika_web_view.dart';
 
 bool get _supportsWindowOverlayVideoView =>
     !kIsWeb &&
@@ -167,7 +169,10 @@ class _ErikaVideoViewState extends State<ErikaVideoView> {
   @override
   Widget build(BuildContext context) {
     if (kIsWeb) {
-      return const SizedBox.shrink();
+      return buildErikaWebVideoView(
+        player: widget.player,
+        onPlatformViewIdChanged: widget.onPlatformViewIdChanged,
+      );
     }
     final creationParams = <String, Object?>{
       if (widget.debugLabel case final label?) 'debugLabel': label,

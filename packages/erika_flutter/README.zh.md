@@ -230,6 +230,43 @@ Android 最低版本仍为 API 26。Extended-linear 还要求 native-window data
 重新 attach surface 就能更新后续帧 target 和输出状态。API 35 上插件还会按
 `SurfaceView` 设置 desired HDR headroom，不修改宿主的全局 Window。
 
+## Web Setup
+
+在 Web 上，`ErikaPlayer` 和 `ErikaVideoView` 运行在 liberika 的浏览器运行时
+[`@aimessoft/liberika-web`](https://www.npmjs.com/package/@aimessoft/liberika-web)
+之上（WebCodecs 与 WASM，不需要原生库）。`ErikaVideoView` 把播放器的 `<canvas>`
+作为 platform view 嵌入，请使用它，而不是 texture 与 overlay 视图。
+
+要求：安全上下文（HTTPS 或 `localhost`），浏览器需支持 WebCodecs 的
+`VideoDecoder` 与 `AudioDecoder`、`OffscreenCanvas` 和 WebGL2（有 WebGPU 时会使用）。
+不需要跨源隔离。请在用户手势中调用 `play()`，浏览器才会允许音频。
+
+运行时在首次使用时从 jsDelivr 导入，并固定为与本包版本一致的
+`@aimessoft/liberika-web@0.3.9`。Content-Security-Policy 需要允许该脚本以及
+`worker-src blob:`。如需自托管，把 npm 包目录（`index.js`、`worker.js`、两个
+`.wasm` 文件和 `licenses/`）复制到应用的 `web/` 目录，并在创建播放器之前设置：
+
+```dart
+ErikaWebOptions.runtimeUrl = 'liberika/index.js';
+// 仅在不允许 `worker-src blob:`，或运行时位于其他源时需要：
+ErikaWebOptions.workerUrl = 'liberika/worker.js';
+```
+
+`open` 接受 `http(s)` URL（服务器需允许 CORS；超过 8 MiB 的文件需要字节范围响应并暴露
+`Content-Range`），也接受由 `URL.createObjectURL` 生成的 `blob:` URL，运行时会分块读取。
+不能使用 `httpHeaders` 和本地文件路径。
+
+支持：播放控制、倍速、音量与静音；状态、位置、时长事件；音轨与字幕轨、章节与容器信息；
+内嵌 ASS/SSA（含附件字体）以及外挂 ASS/SRT/WebVTT；字幕缩放与延迟；XML/JSON 弹幕文件、
+常用弹幕配置、全局偏移和 `sendDanmaku`（滚动弹幕）；PNG `screenshot`（始终包含字幕和弹幕，
+仅按 `width` 缩放）；WebGPU 超分（FSR 1、ArtCNN C4、Anime4K、自定义模型）。输出为 SDR。
+
+不可用的功能会抛出 `UnsupportedError`（Dart API 已约定返回 `false` / `null` / 空列表的除外）：
+HDR 与 EDR 输出模式、打包 alpha 视频、显卡选择、输出/资源/presenter 状态、诊断与日志、
+字幕样式与内存字体、按轨道删除/启用/偏移弹幕、`open` 的 HTTP 头与起始位置、GIF 与帧导出、
+系统媒体控制。没有浏览器对应项的弹幕调节项（描边、阴影、自定义字体、轨道间距、堆叠与数量上限）
+会被忽略。
+
 ## HarmonyOS Setup
 
 HarmonyOS 模块需要 DevEco Studio 的 OpenHarmony Native SDK。CMake 默认下载并校验
@@ -399,6 +436,7 @@ await player.setUpscaler(ErikaUpscalerMode.anime4kM);
 - Windows（D3D11）：所有网络模式（含 `custom`）、`fsr1`，以及通过 NVIDIA RTX Video Super Resolution（需要 RTX GPU，在 NVIDIA App / 控制面板中启用，仅限 SDR 视频）或 Intel VSR 实现的 `platformVideo`。`metalFxSpatial` 为 `inactive`。
 - Apple（Metal）：所有网络模式（含 `custom`）、`fsr1`、`metalFxSpatial`，以及通过 VideoToolbox 的 `platformVideo`（仅 2x，8 位 4:2:0 片源，尺寸 96x96 到 960x960，macOS/iOS/tvOS 26+；否则为 `inactive`）。
 - Linux、Android 与 OpenHarmony（wgpu/Vulkan）：支持包括 `custom` 在内的全部网络模式以及 `fsr1`；`platformVideo` 与 `metalFxSpatial` 为 `inactive`。GLES 3.0 会保持普通播放，并明确报告 `inactive` 回退。
-- Web：无超分。
+- Web（WebGPU compute）：`fsr1`、ArtCNN C4、Anime4K 与 `custom`；`artCnnR8F64`、
+  `platformVideo` 和 `metalFxSpatial` 会抛出 `UnsupportedError`。仅有 WebGL2 的浏览器按原始分辨率渲染。
 
 完整矩阵与实测耗时见 [docs/integration.zh.md](https://github.com/AimesSoft/liberika/blob/main/docs/integration.zh.md#超分)。

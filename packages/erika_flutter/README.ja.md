@@ -242,6 +242,49 @@ change を liberika に publish します。wgpu は surface を reattach せず
 output status を更新します。API 35 では host の global Window を変更せず、`SurfaceView`
 ごとに desired HDR headroom も設定します。
 
+## Web Setup
+
+Web では `ErikaPlayer` と `ErikaVideoView` が、liberika のブラウザランタイム
+[`@aimessoft/liberika-web`](https://www.npmjs.com/package/@aimessoft/liberika-web)
+（WebCodecs と WASM。ネイティブライブラリ不要）上で動作します。`ErikaVideoView` は
+プレイヤーの `<canvas>` を platform view として配置します。texture / overlay ビューではなく
+こちらを使ってください。
+
+要件: セキュアコンテキスト（HTTPS または `localhost`）と、WebCodecs の `VideoDecoder` /
+`AudioDecoder`、`OffscreenCanvas`、WebGL2 に対応したブラウザ（WebGPU があれば使用）。
+クロスオリジン分離は不要です。ブラウザが音声を許可するよう、`play()` はユーザー操作の中で
+呼び出してください。
+
+ランタイムは初回利用時に jsDelivr からインポートされ、本パッケージと同じ版の
+`@aimessoft/liberika-web@0.3.9` に固定されます。Content-Security-Policy では、そのスクリプトと
+`worker-src blob:` を許可してください。セルフホストする場合は、npm パッケージのディレクトリ
+（`index.js`、`worker.js`、2 つの `.wasm`、`licenses/`）をアプリの `web/` にコピーし、
+プレイヤー作成前に次を設定します。
+
+```dart
+ErikaWebOptions.runtimeUrl = 'liberika/index.js';
+// `worker-src blob:` を許可できない場合、またはランタイムが別オリジンの場合のみ:
+ErikaWebOptions.workerUrl = 'liberika/worker.js';
+```
+
+`open` は `http(s)` URL（サーバーは CORS を許可する必要があります。8 MiB を超えるファイルは
+バイトレンジ応答と公開された `Content-Range` が必要）と、`URL.createObjectURL` で作った
+`blob:` URL（ランタイムが分割して読み込みます）を受け付けます。`httpHeaders` とローカル
+ファイルパスは使えません。
+
+対応: 再生制御、速度、音量、ミュート。状態・位置・長さのイベント。音声/字幕トラック、
+チャプター、コンテナ情報。埋め込み ASS/SSA（添付フォント込み）と外部 ASS/SRT/WebVTT。
+字幕のスケールと遅延。XML/JSON の弾幕ファイル、主要な弾幕設定、全体オフセット、
+`sendDanmaku`（スクロール）。PNG の `screenshot`（字幕と弾幕を常に含み、`width` のみでサイズ指定）。
+WebGPU アップスケーラ（FSR 1、ArtCNN C4、Anime4K、カスタムモデル）。出力は SDR です。
+
+利用できない機能は `UnsupportedError` になります（Dart API が `false` / `null` / 空リストを
+定めているものを除く）: HDR / EDR 出力モード、パックドアルファ動画、GPU アダプタ選択、
+出力・リソース・presenter の状態、診断とログ、字幕スタイルとメモリフォント、トラック単位の
+弾幕削除・有効化・オフセット、`open` の HTTP ヘッダーと開始位置、GIF とフレームのエクスポート、
+システムメディアコントロール。ブラウザに対応項目がない弾幕の調整項目（縁取り、影、
+カスタムフォント、トラック間隔、重なり、数の上限）は無視されます。
+
 ## HarmonyOS Setup
 
 HarmonyOS module には DevEco Studio の OpenHarmony Native SDK が必要です。CMake は
@@ -421,6 +464,7 @@ Platform ごとの注意:
 - Windows（D3D11）: `custom` を含むすべてのネットワークモード、`fsr1`、NVIDIA RTX Video Super Resolution（RTX GPU が必要で、NVIDIA App / コントロールパネルで有効化、SDR 映像のみ）または Intel VSR による `platformVideo`。`metalFxSpatial` は `inactive`。
 - Apple（Metal）: `custom` を含むすべてのネットワークモード、`fsr1`、`metalFxSpatial`、VideoToolbox 経由の `platformVideo`（2x のみ、8 ビット 4:2:0 で 96x96 から 960x960 のソース、macOS/iOS/tvOS 26+。それ以外は `inactive`）。
 - Linux、Android、OpenHarmony（wgpu/Vulkan）: `custom` を含むすべてのネットワークモードと `fsr1`。`platformVideo` と `metalFxSpatial` は `inactive`。GLES 3.0 は通常再生を維持し、明示的な `inactive` fallback を報告します。
-- Web: アップスケーラ無し。
+- Web（WebGPU compute）: `fsr1`、ArtCNN C4、Anime4K、`custom`。`artCnnR8F64`、
+  `platformVideo`、`metalFxSpatial` は `UnsupportedError`。WebGL2 のみのブラウザは元の解像度で描画します。
 
 完全なマトリクスと実測値は [docs/integration.ja.md](https://github.com/AimesSoft/liberika/blob/main/docs/integration.ja.md#アップスケーラ) を参照してください。

@@ -32,7 +32,10 @@ class _ErikaPlayerPageState extends State<ErikaPlayerPage> {
       'BigBuckBunny.mp4';
 
   final ErikaPlayer _player = ErikaPlayer();
-  final TextEditingController _url = TextEditingController(text: _sampleUrl);
+  final TextEditingController _url = TextEditingController(
+    // On Web, `?src=URL` preloads the media address.
+    text: Uri.base.queryParameters['src'] ?? _sampleUrl,
+  );
   String _status = 'Ready';
 
   Future<void> _run(String pending, Future<void> Function() action) async {

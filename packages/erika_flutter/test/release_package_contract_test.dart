@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:erika_flutter/erika_flutter.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -33,6 +34,16 @@ void main() {
     ]) {
       expect(File(path).readAsStringSync(), contains(version), reason: path);
     }
+  });
+
+  test('Web runtime version is pinned to the package version', () {
+    final pubspec = File('pubspec.yaml').readAsStringSync();
+    final version = RegExp(r'^version:\s*(\S+)', multiLine: true)
+        .firstMatch(pubspec)!
+        .group(1)!;
+
+    expect(ErikaWebOptions.runtimeVersion, version);
+    expect(pubspec, contains('fileName: erika_flutter_web.dart'));
   });
 
   test('published documentation does not link outside the package', () {

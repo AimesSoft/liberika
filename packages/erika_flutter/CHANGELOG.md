@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Add Web support. `ErikaPlayer` and `ErikaVideoView` run in the browser on
+  `@aimessoft/liberika-web` (WebCodecs and WASM), loaded from a pinned jsDelivr
+  URL or a self-hosted copy set through `ErikaWebOptions`. HDR, adapter
+  selection, diagnostics, per-track danmaku management and frame export are
+  unsupported on Web and throw `UnsupportedError`. See the README's Web Setup.
+
 ## 0.3.9 - 2026-12-09
 
 - Windows hosts can list GPUs with `ErikaPlayer.graphicsAdapters()` and choose
