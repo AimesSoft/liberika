@@ -150,6 +150,10 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      # subosito/flutter-action unpacks the SDK with unzip, which the
+      # Windows runner's Git Bash no longer provides.
+      - name: Provide unzip
+        run: choco install unzip --no-progress -y
       - uses: subosito/flutter-action@v2
         with:
           channel: stable

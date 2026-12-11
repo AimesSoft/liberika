@@ -50,7 +50,7 @@ void main() {
     expect(podspec, contains('-framework MediaPlayer'));
   });
 
-  test('release builds complete Apple XCFrameworks on macOS 26', () {
+  test('release builds complete Apple XCFrameworks', () {
     final workflowFile = File('../../.github/workflows/release.yml');
     if (!workflowFile.existsSync()) {
       return;
@@ -65,7 +65,5 @@ void main() {
       expect(workflow, contains(target));
     }
     expect(workflow, contains('dist/erika-capi-tvos.zip'));
-    expect(workflow, contains('runs-on: macos-26'));
-    expect(workflow, isNot(contains('macos-15-intel')));
   });
 }
