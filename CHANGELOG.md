@@ -11,6 +11,11 @@
   `ErikaPlayer.open(httpProxy:)`, ArkTS `ErikaOpenOptions.httpProxy`). Loopback
   hosts are never proxied.
 
+### Danmaku
+
+- A host can paint danmaku itself: `PresenterRuntime::danmaku_frame_layout(media_time)` returns the comments on screen as a `DanmakuFrameLayout`. It is a pure query over the prepared window and needs no new video frame, so a host can ask once per display frame while video keeps its content rate.
+- `set_danmaku_composited(false)` keeps danmaku out of the frames the presenter renders and exports, so the same danmaku is drawn once, by the host. Planning, planning windows and glyph atlases keep following playback either way; `set_danmaku_enabled` stays the switch for danmaku itself.
+
 ## 0.3.9 - 2026-12-09
 
 ### Windows

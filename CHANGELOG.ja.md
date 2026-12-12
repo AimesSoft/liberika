@@ -10,6 +10,11 @@
   （`ErikaOpenOptions.http_proxy`、JSON 引数 `httpProxy`、`ErikaPlayer.open(httpProxy:)`、
   ArkTS の `ErikaOpenOptions.httpProxy`）。ループバックのホストはプロキシを通りません。
 
+### 弾幕
+
+- ホストが弾幕を自分で描けるようになりました：`PresenterRuntime::danmaku_frame_layout(media_time)` が画面上のコメントを `DanmakuFrameLayout` として返します。用意済みのウィンドウへの純粋な問い合わせで、新しい映像フレームを必要としないため、映像は内容のフレームレートのまま、ホストは表示フレームごとに問い合わせられます。
+- `set_danmaku_composited(false)` は presenter が描画・書き出すフレームに弾幕を入れなくします。同じ弾幕はホストだけが一度描きます。計画・計画ウィンドウ・グリフアトラスはいずれの場合も再生に追随し、`set_danmaku_enabled` は弾幕そのもののスイッチのままです。
+
 ## 0.3.9 - 2026-12-09
 
 ### Windows
