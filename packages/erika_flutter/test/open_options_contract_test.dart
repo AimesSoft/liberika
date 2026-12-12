@@ -92,6 +92,7 @@ void main() {
       expect(plugin, contains('var httpProxy: UnsafePointer<CChar>? = nil'));
       expect(plugin, isNot(contains('var reserved: UInt64 = 0')));
       expect(plugin, contains('args["httpProxy"] as? String'));
+      expect(plugin, contains('httpProxy.utf8.contains(0)'));
       expect(plugin, contains('withOptionalProxyCString(httpProxy)'));
       expect(plugin, contains('!httpProxy.isEmpty'));
     });
@@ -112,7 +113,8 @@ void main() {
 
     expect(headers, isNotEmpty);
     for (final header in headers) {
-      expect(header, contains('const char *http_proxy;\n} ErikaOpenOptions;'));
+      expect(header, contains('const char *http_proxy;\n#if UINTPTR_MAX'));
+      expect(header, contains('uint32_t http_proxy_padding;'));
       expect(header,
           isNot(contains('uint64_t reserved[1];\n} ErikaOpenOptions;')));
     }

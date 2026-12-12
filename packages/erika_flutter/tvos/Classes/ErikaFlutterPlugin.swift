@@ -2365,6 +2365,9 @@ public final class ErikaFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHan
         let readAhead = try optionalReadAheadBytes(args["httpReadAheadBytes"])
         let backBuffer = try optionalBackBufferBytes(args["httpBackBufferBytes"])
         let httpProxy = (args["httpProxy"] as? String) ?? ""
+        guard !httpProxy.utf8.contains(0) else {
+          throw ErikaPluginError.invalidArguments("httpProxy cannot contain NUL.")
+        }
         if let metadata = args["metadata"] as? [String: Any] {
           try applyMediaMetadata(metadata, to: host)
         } else {

@@ -983,6 +983,8 @@ unsafe fn invoke_presenter(
                 http_proxy: http_proxy
                     .as_ref()
                     .map_or(ptr::null(), |proxy| proxy.as_ptr()),
+                #[cfg(target_pointer_width = "32")]
+                http_proxy_padding: 0,
             };
             let status = unsafe {
                 erika_presenter_open_with_options_cancellable(

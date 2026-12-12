@@ -329,8 +329,10 @@ proxied. `NULL` or an empty string keeps the default, which follows the
 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` environment variables
 (the OS proxy settings are not read). Any other scheme, credentials or a path
 fail the open (`erika_open_validate` too) with a message saying so. The field
-took the last `reserved` slot: a pointer is as wide as that slot on every
-supported target, so hosts that zero the struct are unaffected. The proxy
+took the last `reserved` slot and keeps its 8 bytes on every target (32-bit
+targets add a zero `http_proxy_padding`), so the struct size and offsets are
+unchanged and hosts that zero the struct are unaffected. Errors never repeat
+the proxy text, which may hold credentials. The proxy
 applies to the media open only, not to GIF or frame export or to danmaku
 downloads.
 

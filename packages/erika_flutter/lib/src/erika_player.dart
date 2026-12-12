@@ -1331,30 +1331,24 @@ class ErikaPlayer {
     if (value == null || value.isEmpty) {
       return null;
     }
-    final schemeEnd = value.indexOf('://');
-    if (schemeEnd < 0 ||
-        value.substring(0, schemeEnd).toLowerCase() != 'http') {
-      throw ArgumentError.value(
-        httpProxy,
+    // The raw text is matched, not a parsed Uri: a parser would rewrite
+    // `/a/..` or an empty `@` into something valid. The error carries only
+    // the parameter name and a fixed reason, never the value (it may hold
+    // credentials).
+    if (!_httpProxyPattern.hasMatch(value)) {
+      throw ArgumentError(
+        'must be an http://host:port proxy, without credentials, '
+        'path or any other scheme',
         'httpProxy',
-        'must be an http://host:port proxy (only the http scheme is supported)',
-      );
-    }
-    final uri = Uri.tryParse(value);
-    if (uri == null ||
-        uri.host.isEmpty ||
-        uri.userInfo.isNotEmpty ||
-        (uri.path.isNotEmpty && uri.path != '/') ||
-        uri.hasQuery ||
-        uri.hasFragment) {
-      throw ArgumentError.value(
-        httpProxy,
-        'httpProxy',
-        'must be an http://host:port proxy without credentials, path or query',
       );
     }
     return value;
   }
+
+  static final RegExp _httpProxyPattern = RegExp(
+    r'^http://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.-]+)(:[0-9]{1,5})?/?$',
+    caseSensitive: false,
+  );
 
   /// Opens [uri] for playback.
   ///

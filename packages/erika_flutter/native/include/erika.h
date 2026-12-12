@@ -71,8 +71,9 @@ typedef struct ErikaHttpHeader {
  * https origins use CONNECT; loopback hosts are never proxied); NULL or ""
  * keeps the default, which follows HTTP_PROXY / HTTPS_PROXY / ALL_PROXY /
  * NO_PROXY. Any other scheme fails the open with a message that says so. It
- * took the last reserved slot: a pointer is as wide as that slot on every
- * supported target, so callers that zero the struct keep the default. */
+ * took the last reserved slot and keeps its 8 bytes on every target (32-bit
+ * targets add 4 bytes of padding), so callers that zero the struct keep the
+ * default and the struct layout is unchanged. */
 typedef struct ErikaOpenOptions {
   const ErikaHttpHeader *headers;
   uintptr_t header_count;
@@ -80,6 +81,12 @@ typedef struct ErikaOpenOptions {
   uint64_t http_back_buffer_bytes;
   uint64_t start_position_micros;
   const char *http_proxy;
+#if UINTPTR_MAX == 0xffffffffu
+  /* Keeps the proxy slot 8 bytes (the size of the reserved slot it replaced)
+   * on 32-bit targets, so the struct size and offsets match older callers and
+   * libraries there too. Must be zero. */
+  uint32_t http_proxy_padding;
+#endif
 } ErikaOpenOptions;
 
 /* Headless GIF export. Times are milliseconds. The function is synchronous;

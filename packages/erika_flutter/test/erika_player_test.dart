@@ -440,14 +440,33 @@ void main() {
       'https://proxy.example:443',
       '127.0.0.1:7890',
       'http://user:pw@proxy.example:8080',
+      'http://@proxy.example:8080',
       'http://proxy.example:8080/path',
+      'http://proxy.example:8080/a/..',
+      'http://pro"xy.example:8080',
+      'http://proxy.example:99999x',
       'http://:8080',
+      'http://proxy.example\u0000.evil:8080',
     ]) {
       await expectLater(
         player.open('https://example.test/bad.mkv', httpProxy: bad),
         throwsArgumentError,
         reason: bad,
       );
+    }
+
+    // The error never carries the (possibly credentialed) value.
+    try {
+      await player.open(
+        'https://example.test/bad.mkv',
+        httpProxy: 'socks5://user:s3cret@proxy.example:1080',
+      );
+      fail('expected an ArgumentError');
+    } on ArgumentError catch (error) {
+      expect(error.name, 'httpProxy');
+      expect(error.invalidValue, isNull);
+      expect(error.toString(), isNot(contains('s3cret')));
+      expect(error.toString(), isNot(contains('user')));
     }
 
     expect(playerCalls, isEmpty);

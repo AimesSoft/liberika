@@ -3585,6 +3585,9 @@ public final class ErikaFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHan
         let backBuffer = try optionalBackBufferBytes(args["httpBackBufferBytes"])
         let startPositionMicros = UInt64(clamping: int64Value(args["startPositionMicros"]) ?? 0)
         let httpProxy = (args["httpProxy"] as? String) ?? ""
+        guard !httpProxy.utf8.contains(0) else {
+          throw ErikaPluginError.invalidArguments("httpProxy cannot contain NUL.")
+        }
         try host.validateOpenBeforeReplacement(uri: uri, headers: headers, readAhead: readAhead,
           backBuffer: backBuffer, startPositionMicros: startPositionMicros, httpProxy: httpProxy)
         if let metadata = args["metadata"] as? [String: Any] {

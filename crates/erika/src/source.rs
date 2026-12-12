@@ -6660,6 +6660,33 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_proxy_sends_no_request_to_the_origin() {
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let uri = format!("http://{}/video.mkv", origin.local_addr().unwrap());
+        for bad in [
+            "http://pro\"xy.local:80",
+            "http://proxy.example:8080/a/..",
+            "http://@proxy.example:8080",
+            "socks5://proxy.example:1080",
+        ] {
+            let result = source_from_uri_with_proxy(
+                &uri,
+                MediaSourceHint::Http,
+                Vec::new(),
+                None,
+                None,
+                Some(bad),
+            );
+            assert!(result.is_err(), "{bad}");
+        }
+        assert!(matches!(
+            origin.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[test]
     fn source_from_uri_with_proxy_rejects_a_bad_proxy_and_treats_blank_as_unset() {
         for bad in [
             "socks5://127.0.0.1:1080",

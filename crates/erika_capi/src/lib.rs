@@ -202,10 +202,27 @@ pub struct ErikaOpenOptions {
     /// Explicit `http://host:port` proxy for HTTP(S) media, as a NUL-terminated
     /// UTF-8 string; NULL or empty keeps the default (the environment's proxy
     /// variables). Loopback hosts are never proxied. (Was the last reserved
-    /// slot: it is pointer-sized on every supported target, and older callers
+    /// `u64` slot and still occupies 8 bytes on every target, so older callers
     /// that zero it keep the default.)
     pub http_proxy: *const c_char,
+    /// Keeps the slot 8 bytes on 32-bit targets; must be zero.
+    #[cfg(target_pointer_width = "32")]
+    pub http_proxy_padding: u32,
 }
+
+// The layout older callers were built against: five 8-byte-wide slots after
+// the header pointer and count, whatever the pointer width.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<ErikaOpenOptions>() == 48);
+    assert!(std::mem::offset_of!(ErikaOpenOptions, http_proxy) == 40);
+};
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(std::mem::size_of::<ErikaOpenOptions>() == 40);
+    assert!(std::mem::offset_of!(ErikaOpenOptions, http_proxy) == 32);
+    assert!(std::mem::offset_of!(ErikaOpenOptions, http_proxy_padding) == 36);
+};
 
 /// Headless GIF export request. All time values are milliseconds. The call is
 /// synchronous and must be dispatched to a worker thread by UI integrations.
@@ -5295,6 +5312,8 @@ fn open_options_raw(headers: *const ErikaHttpHeader, header_count: usize) -> Eri
         http_back_buffer_bytes: 0,
         start_position_micros: 0,
         http_proxy: std::ptr::null(),
+        #[cfg(target_pointer_width = "32")]
+        http_proxy_padding: 0,
     }
 }
 
@@ -5322,6 +5341,11 @@ fn c_open_options(
 fn c_open_http_proxy(options: *const ErikaOpenOptions) -> Result<Option<String>, ErikaStatus> {
     if options.is_null() {
         return Ok(None);
+    }
+    #[cfg(target_pointer_width = "32")]
+    if unsafe { (*options).http_proxy_padding } != 0 {
+        set_last_error("ErikaOpenOptions.http_proxy_padding must be zero");
+        return Err(ErikaStatus::PlayerError);
     }
     let proxy = unsafe { (*options).http_proxy };
     if proxy.is_null() {
@@ -6216,6 +6240,8 @@ mod tests {
             http_back_buffer_bytes: 0,
             start_position_micros: 0,
             http_proxy: std::ptr::null(),
+            #[cfg(target_pointer_width = "32")]
+            http_proxy_padding: 0,
         };
         assert_eq!(
             c_open_options(&options),
@@ -6233,6 +6259,8 @@ mod tests {
             http_back_buffer_bytes: 0,
             start_position_micros: 0,
             http_proxy: std::ptr::null(),
+            #[cfg(target_pointer_width = "32")]
+            http_proxy_padding: 0,
         };
         assert_eq!(
             c_open_options(&default_read_ahead),
@@ -6252,6 +6280,8 @@ mod tests {
                 http_back_buffer_bytes: 0,
                 start_position_micros: 0,
                 http_proxy: proxy,
+                #[cfg(target_pointer_width = "32")]
+                http_proxy_padding: 0,
             };
             assert_eq!(c_open_http_proxy(&options), Ok(None));
         }
@@ -6268,6 +6298,8 @@ mod tests {
                 http_back_buffer_bytes: 0,
                 start_position_micros: 0,
                 http_proxy: proxy.as_ptr(),
+                #[cfg(target_pointer_width = "32")]
+                http_proxy_padding: 0,
             };
             let result = c_open_http_proxy(&options);
             // erika_open_validate reports the same verdict for the same options.
@@ -6296,6 +6328,10 @@ mod tests {
                 .with(|slot| slot.borrow().clone())
                 .unwrap_or_default();
             assert!(message.contains("invalid HTTP proxy"), "{bad}: {message}");
+            assert!(
+                !message.contains("pw") && !message.contains("user"),
+                "{message}"
+            );
         }
     }
 

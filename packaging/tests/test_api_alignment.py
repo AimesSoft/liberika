@@ -34,6 +34,11 @@ class ApiAlignmentTests(unittest.TestCase):
                  "UnsafeRawPointer?": 8, "UnsafePointer<CChar>?": 8, "UInt": 8, "UInt64": 8}
         header = read("crates/erika_capi/include/erika.h")
         body = re.search(r"typedef struct ErikaOpenOptions \{(.*?)\} ErikaOpenOptions;", header, re.S)[1]
+        # The 32-bit-only padding keeps the proxy slot 8 bytes wide there.
+        padding = re.search(r"#if UINTPTR_MAX == 0xffffffffu\n(.*?)#endif", body, re.S)
+        self.assertIsNotNone(padding)
+        self.assertEqual(re.findall(r"uint32_t (\w+);", padding[1]), ["http_proxy_padding"])
+        body = body.replace(padding[0], "")
         header_bytes = 0
         for kind, name, count in re.findall(r"^\s*(const \w+ \*|\w+)\s*(\w+)(?:\[(\d+)\])?;", body, re.M):
             header_bytes += sizes[kind] * int(count or 1)
@@ -49,6 +54,32 @@ class ApiAlignmentTests(unittest.TestCase):
                     parts = [t.strip() for t in kind.strip("()").split(",")] if kind.startswith("(") else [kind]
                     mirror_bytes += sum(sizes[t] for t in parts)
                 self.assertEqual(header_bytes, mirror_bytes)
+        # Offsets and total size, per pointer width: the layout older callers
+        # were built against (the proxy replaced the last uint64_t slot).
+        def layout(pointer, pad):
+            fields = [("headers", pointer, pointer), ("header_count", pointer, pointer)]
+            fields += [(n, 8, 8) for n in ("http_read_ahead_bytes", "http_back_buffer_bytes",
+                                            "start_position_micros")]
+            fields += [("http_proxy", pointer, pointer)]
+            if pad:
+                fields += [("http_proxy_padding", 4, 4)]
+            offsets, offset, align = {}, 0, 1
+            for name, size, alignment in fields:
+                alignment = min(alignment, 8 if pointer == 8 else 4)  # i386 aligns u64 to 4
+                offset = -(-offset // alignment) * alignment
+                offsets[name] = offset
+                offset += size
+                align = max(align, alignment)
+            return offsets, -(-offset // align) * align
+        for pointer, pad, size in [(8, False, 48), (4, True, 40)]:
+            with self.subTest(pointer=pointer):
+                offsets, total = layout(pointer, pad)
+                self.assertEqual(total, size)
+                self.assertEqual(offsets["http_proxy"], size - 8)
+                self.assertEqual(offsets["http_proxy"] + 8 if not pad else offsets["http_proxy_padding"] + 4, size)
+        rust = read("crates/erika_capi/src/lib.rs")
+        self.assertIn("size_of::<ErikaOpenOptions>() == 48", rust)
+        self.assertIn("size_of::<ErikaOpenOptions>() == 40", rust)
         windows = read("packages/erika_flutter/windows/erika_flutter_plugin.cpp")
         for index in re.findall(r"options\.reserved\[(\d+)\]", windows):
             self.assertLess(int(index), reserved)

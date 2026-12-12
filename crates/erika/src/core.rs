@@ -205,7 +205,7 @@ impl std::fmt::Debug for MediaRequest {
             )
             .field("http_read_ahead_bytes", &self.http_read_ahead_bytes)
             .field("http_back_buffer_bytes", &self.http_back_buffer_bytes)
-            .field("http_proxy", &self.http_proxy)
+            .field("http_proxy", &self.http_proxy.as_ref().map(|_| "REDACTED"))
             .finish()
     }
 }
@@ -4067,6 +4067,15 @@ mod tests {
 
     #[test]
     fn media_request_normalizes_http_proxy() {
+        let debug = format!(
+            "{:?}",
+            MediaRequest::new("http://a/b").with_http_proxy("http://user:s3cret@proxy.local:80")
+        );
+        assert!(
+            !debug.contains("s3cret") && !debug.contains("proxy.local"),
+            "{debug}"
+        );
+        assert!(debug.contains("REDACTED"), "{debug}");
         assert_eq!(MediaRequest::new("http://a/b").http_proxy, None);
         assert_eq!(
             MediaRequest::new("http://a/b")
