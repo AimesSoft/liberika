@@ -16,8 +16,8 @@ liberika 媒体播放引擎的 Flutter plugin。
 0.3.8 新增 Windows D3D11 截图；Windows 与 macOS 会取消已被取代的 HTTP 打开，Apple 平台
 会上报原生播放与打开错误，HTTP 读取停滞后可以恢复。0.3.9 新增 Windows GPU 选择（见
 Windows Setup），Windows 也支持 `invokeJson`、`getDiagnosticsSnapshot` 和 `getLogs`；
-`chapters()`、`containerInfo()`、`trackSelection()`、`getSubtitleDelay()`、`sendDanmaku()`
-与 `screenshot(includeDanmaku: true)` 在所有平台可用。退出或替换媒体时，各平台都会中断仍在
+`chapters()`、`containerInfo()`、`trackSelection()`、`getSubtitleDelay()` 与 `sendDanmaku(text)`
+在所有平台可用，截图也可包含弹幕（见 Output Mode）。退出或替换媒体时，各平台都会中断仍在
 进行中的 HTTP 打开；对拒绝大范围有界 Range 的源，seek 到 2 GiB 之后也能正常进行。
 
 插件让 Dart 不进入热路径：
@@ -220,7 +220,7 @@ Windows 插件在 CMake 构建中下载经校验的 `erika_capi.dll`，按生成
 
 Windows 通过 System Media Transport Controls 发布标题、作者、专辑、封面、播放状态和时间线，并支持系统播放、暂停和进度调整。需要包含 C++/WinRT 的 Windows SDK；插件会自动链接所需的 WinRT 系统库。
 
-Erika 默认在系统默认适配器上解码、超分和渲染，在同时有核显和独显的机器上常常是核显。自 0.3.9 起，`ErikaPlayer.graphicsAdapters()` 以 `ErikaGraphicsAdapter` 列出适配器（`name`、`luid`、`vendorId`、`deviceId`、`dedicatedVideoMemory`、`software`、`systemDefault`、`highPerformance`、`pciLocation`），`ErikaPlayer.setPreferredGraphicsAdapter(luid)` 在进程范围内指定其中一个，传 `null` 恢复系统默认。两者都是静态方法，创建播放器前即可调用；请在打开媒体前设置。
+Erika 默认在系统默认适配器上解码、超分和渲染，在同时有核显和独显的机器上常常是核显。自 0.3.9 起，`ErikaPlayer.graphicsAdapters()` 以 `ErikaGraphicsAdapter` 列出适配器（`name`、`luid`、`vendorId`、`deviceId`、`dedicatedVideoMemory`、`software`、`systemDefault`、`highPerformance`、`pciLocation`），`ErikaPlayer.setPreferredGraphicsAdapter(luid)` 在进程范围内指定其中一个，传 `null` 恢复系统默认。两者都是静态方法，创建播放器前即可调用。请在挂载视频视图和打开媒体之前设置，例如在应用启动时：渲染器在视图 attach 时创建 D3D11 设备，之后再更改不会迁移已有的设备。
 
 ```dart
 final adapters = await ErikaPlayer.graphicsAdapters();
@@ -231,7 +231,7 @@ if (preferred != null) {
 }
 ```
 
-其他平台或缺少这些接口的运行库返回空列表，`setPreferredGraphicsAdapter` 返回 `false`。`luid` 只在下次重启或驱动重载前保持不变；`pciLocation` 跨重启不变，并能区分同型号的两块 GPU。经 `ErikaTextureVideoView` 显示的视频必须留在 Flutter 所用的适配器上，因此只有使用 `ErikaWindowOverlayVideoView`（Windows 上的 `ErikaVideoView` 也使用它）时才应选择其他 GPU。
+其他平台或缺少这些接口的运行库返回空列表，`setPreferredGraphicsAdapter` 返回 `false`。`luid` 只在下次重启或驱动重载前保持不变；`pciLocation` 存在时跨重启不变，并能区分同型号的两块 GPU；软件与虚拟适配器或驱动未报告时为 `null`，因此 `null` 不能用来识别适配器。经 `ErikaTextureVideoView` 显示的视频必须留在 Flutter 所用的适配器上，因此只有使用 `ErikaWindowOverlayVideoView`（Windows 上的 `ErikaVideoView` 也使用它）时才应选择其他 GPU。
 
 Windows 上每个 presenter 运行在自己的原生 worker 线程上（create、命令、surface attach/resize/detach、渲染 tick、截图和 destroy），帧请求会合并。方法结果、`EventSink` 事件、SMTC 更新、texture 注册和 HWND/DirectComposition 操作仍留在平台线程。设置 `ERIKA_FLUTTER_FRAME_TRACE=1` 会为每个 presenter 记录一次 `presenter_worker`，并记录在 worker 上测得的慢 tick（`frame_tick ... work_ms=`）。
 
@@ -392,9 +392,25 @@ API 34+ 上，Android 暴露有效 ratio 时，`activeHeadroom` 是当前显示�
 | 7 | `surfaceConfigureFailed` | `surface_configure_failed` |
 | 8 | `legacyAppleEdrUnsupported` | `legacy_apple_edr_unsupported` |
 
-`player.screenshot()` 返回当前合成帧（视频 + 字幕；自 0.3.9 起，各平台传 `includeDanmaku: true`
-可加入弹幕）的原始 SDR RGBA8；即使显示为 Apple EDR 或 Android extended-linear 也一样。
-Metal、Android/wgpu 与 Windows D3D11（自 0.3.8 起，返回 SDR PNG 字节）均已实现截图。
+`player.screenshot()` 以原生方式截取当前合成帧（视频 + 字幕），结果为 SDR；即使显示为
+Apple EDR 或 Android extended-linear 也一样。返回内容因平台而异：
+
+- Apple（Metal）：同时传入 `width` 和 `height` 时返回原始 RGBA8；否则，或原生截图没有返回
+  数据时，回退为视频视图的 PNG 快照，该快照忽略 `includeDanmaku`（没有视图时返回 `null`）。
+- Android 与 OpenHarmony（wgpu）：原始 RGBA8；省略 `width` / `height` 时使用已 attach 的 surface 尺寸。
+- Linux：原始 RGBA8，未指定尺寸时为 1280x720。
+- Windows D3D11（自 0.3.8 起）：SDR PNG，默认使用已 attach 的 surface 尺寸。
+
+自 0.3.9 起，各平台传 `includeDanmaku: true` 可在原生截图中加入弹幕；需要配套的原生运行库，
+旧版运行库返回的截图不含弹幕。传入尺寸可让 Apple 平台走原生路径：
+
+```dart
+final bytes = await player.screenshot(
+  width: 1920,
+  height: 1080,
+  includeDanmaku: true,
+);
+```
 
 非 HDR 模拟器/设备覆盖验证的是明确 SDR 回退及其 reason。Active extended-linear 尚不宣称
 已通过真机验证；仍需在 API 35 HDR 真机上验收 `Rgba16Float + SCRGB_LINEAR`、旋转/前后台

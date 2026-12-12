@@ -18,8 +18,8 @@ liberika メディア再生エンジン向けの Flutter plugin です。
 HTTP オープンをキャンセルし、Apple platform ではネイティブの再生・オープンエラーを報告し、
 停止した HTTP 読み込みを再開します。0.3.9 は Windows の GPU 選択（Windows Setup 参照）を追加し、
 Windows でも `invokeJson`、`getDiagnosticsSnapshot`、`getLogs` を使えるようにしました。
-`chapters()`、`containerInfo()`、`trackSelection()`、`getSubtitleDelay()`、`sendDanmaku()`、
-`screenshot(includeDanmaku: true)` はすべての platform で使えます。メディアの終了や差し替えでは
+`chapters()`、`containerInfo()`、`trackSelection()`、`getSubtitleDelay()`、`sendDanmaku(text)`
+はすべての platform で使え、スクリーンショットに弾幕も含められます（Output Mode 参照）。メディアの終了や差し替えでは
 すべての platform で完了していない HTTP オープンを中断し、大きな有界 Range を拒否する HTTP
 オリジンでも 2 GiB を超える位置へシークできます。
 
@@ -233,7 +233,7 @@ Windows plugin は CMake build で検証済み `erika_capi.dll` を download し
 
 Windows plugin は System Media Transport Controls（SMTC）を通じてタイトル、アーティスト、アルバム、artwork、再生状態、timeline を公開し、system の再生、一時停止、seek を処理します。C++/WinRT を含む Windows SDK が必要で、必要な WinRT system library は plugin が自動的に link します。
 
-Erika は既定でシステム既定のアダプターでデコード、超解像、描画を行い、内蔵 GPU と外部 GPU を持つマシンではしばしば内蔵 GPU になります。0.3.9 以降、`ErikaPlayer.graphicsAdapters()` はアダプターを `ErikaGraphicsAdapter`（`name`、`luid`、`vendorId`、`deviceId`、`dedicatedVideoMemory`、`software`、`systemDefault`、`highPerformance`、`pciLocation`）として列挙し、`ErikaPlayer.setPreferredGraphicsAdapter(luid)` でそのひとつをプロセス全体で指定します。`null` でシステム既定に戻ります。どちらも static method で、player の作成前から呼べます。メディアを開く前に設定してください。
+Erika は既定でシステム既定のアダプターでデコード、超解像、描画を行い、内蔵 GPU と外部 GPU を持つマシンではしばしば内蔵 GPU になります。0.3.9 以降、`ErikaPlayer.graphicsAdapters()` はアダプターを `ErikaGraphicsAdapter`（`name`、`luid`、`vendorId`、`deviceId`、`dedicatedVideoMemory`、`software`、`systemDefault`、`highPerformance`、`pciLocation`）として列挙し、`ErikaPlayer.setPreferredGraphicsAdapter(luid)` でそのひとつをプロセス全体で指定します。`null` でシステム既定に戻ります。どちらも static method で、player の作成前から呼べます。起動時など、video view を mount してメディアを開く前に設定してください。レンダラーは view の attach 時に D3D11 デバイスを作成し、後から変更しても既存のデバイスは移行しません。
 
 ```dart
 final adapters = await ErikaPlayer.graphicsAdapters();
@@ -244,7 +244,7 @@ if (preferred != null) {
 }
 ```
 
-他の platform やこれらの関数を持たない runtime では空のリストを返し、`setPreferredGraphicsAdapter` は `false` を返します。`luid` が変わらないのは次の再起動またはドライバーの再読み込みまでです。`pciLocation` は再起動後も同じで、同じ型番の 2 枚の GPU を区別できます。`ErikaTextureVideoView` で表示する映像は Flutter のアダプター上に置く必要があるため、別の GPU を選ぶのは `ErikaWindowOverlayVideoView`（Windows の `ErikaVideoView` もこれを使います）の場合だけにしてください。
+他の platform やこれらの関数を持たない runtime では空のリストを返し、`setPreferredGraphicsAdapter` は `false` を返します。`luid` が変わらないのは次の再起動またはドライバーの再読み込みまでです。`pciLocation` がある場合は再起動後も同じで、同じ型番の 2 枚の GPU を区別できます。ソフトウェア・仮想アダプターやドライバーが報告しない場合は `null` なので、`null` ではアダプターを識別できません。`ErikaTextureVideoView` で表示する映像は Flutter のアダプター上に置く必要があるため、別の GPU を選ぶのは `ErikaWindowOverlayVideoView`（Windows の `ErikaVideoView` もこれを使います）の場合だけにしてください。
 
 Windows では各 presenter が専用のネイティブ worker thread で動きます（create、コマンド、surface の attach/resize/detach、render tick、capture、destroy）。フレーム要求は集約されます。メソッドの結果、`EventSink` event、SMTC 更新、texture 登録、HWND/DirectComposition の操作は platform thread に残ります。`ERIKA_FLUTTER_FRAME_TRACE=1` を設定すると presenter ごとに 1 回 `presenter_worker` を、worker 上で計測した遅い tick を `frame_tick ... work_ms=` として log に出します。
 
@@ -414,11 +414,28 @@ ratio、`activeHeadroomKnown` は true です。ratio unavailable の場合、�
 | 7 | `surfaceConfigureFailed` | `surface_configure_failed` |
 | 8 | `legacyAppleEdrUnsupported` | `legacy_apple_edr_unsupported` |
 
-`player.screenshot()` は current composited frame（video + subtitle。0.3.9 以降はすべての
-platform で `includeDanmaku: true` を指定すると danmaku も含みます）の raw SDR
-RGBA8 を返し、display が Apple EDR / Android extended-linear の場合も SDR のままです。
-Metal、Android/wgpu、Windows D3D11（0.3.8 以降、SDR PNG バイト）で
-capture を実装しています。
+`player.screenshot()` は current composited frame（video + subtitle）を native に SDR で
+capture し、display が Apple EDR / Android extended-linear の場合も SDR のままです。
+戻り値は platform によって異なります。
+
+- Apple（Metal）: `width` と `height` を両方指定すると raw RGBA8 を返します。それ以外の場合や
+  native capture が何も返さない場合は video view の PNG snapshot に fallback し、これは
+  `includeDanmaku` を無視します（view がなければ `null`）。
+- Android と OpenHarmony（wgpu）: raw RGBA8。`width` / `height` を省略すると attach 済み surface のサイズです。
+- Linux: raw RGBA8。サイズ未指定時は 1280x720 です。
+- Windows D3D11（0.3.8 以降）: SDR PNG。既定は attach 済み surface のサイズです。
+
+0.3.9 以降、すべての platform で `includeDanmaku: true` を指定すると native capture に danmaku
+を含めます。対応する native runtime が必要で、古い runtime では danmaku なしの frame を返します。
+Apple platform で native path を通すにはサイズを指定してください。
+
+```dart
+final bytes = await player.screenshot(
+  width: 1920,
+  height: 1080,
+  includeDanmaku: true,
+);
+```
 
 non-HDR emulator/device coverage は明示的 SDR fallback と reason を検証します。Active
 extended-linear はまだ実機検証済みとは claim せず、API 35 HDR device で

@@ -21,10 +21,10 @@ Windows and macOS, reports native playback and open errors on Apple platforms,
 and resumes stalled HTTP reads. Version 0.3.9 adds Windows GPU selection (see
 Windows Setup) and brings `invokeJson`, `getDiagnosticsSnapshot` and `getLogs`
 to Windows; `chapters()`, `containerInfo()`, `trackSelection()`,
-`getSubtitleDelay()`, `sendDanmaku()` and `screenshot(includeDanmaku: true)`
-work on every platform. Exiting or replacing media interrupts a pending HTTP
-open on every platform, and seeking past 2 GiB works on origins that reject
-large bounded Ranges.
+`getSubtitleDelay()` and `sendDanmaku(text)` work on every platform, and
+screenshots can include danmaku (see Output Mode). Exiting or replacing media
+interrupts a pending HTTP open on every platform, and seeking past 2 GiB works
+on origins that reject large bounded Ranges.
 
 The plugin keeps Dart out of the hot path:
 
@@ -328,7 +328,10 @@ one. Since 0.3.9, `ErikaPlayer.graphicsAdapters()` lists the adapters as
 `dedicatedVideoMemory`, `software`, `systemDefault`, `highPerformance`,
 `pciLocation`), and `ErikaPlayer.setPreferredGraphicsAdapter(luid)` chooses one
 process-wide; `null` restores the system default. Both are static and work
-before a player exists; set the adapter before opening media.
+before a player exists. Set the adapter before mounting a video view and
+opening media, for example at startup: the renderer creates its D3D11 device
+when a view is attached, and a later change does not move a device that
+already exists.
 
 ```dart
 final adapters = await ErikaPlayer.graphicsAdapters();
@@ -341,8 +344,10 @@ if (preferred != null) {
 
 On other platforms, or with a runtime that lacks these calls, the list is empty
 and `setPreferredGraphicsAdapter` returns `false`. A `luid` is stable only until
-the next reboot or driver reload; `pciLocation` stays the same and tells two
-GPUs of one model apart. Video in an `ErikaTextureVideoView` must stay on
+the next reboot or driver reload. When present, `pciLocation` stays the same
+across reboots and tells two GPUs of one model apart; it is `null` for software
+and virtual adapters or when the driver does not report it, so `null` does not
+identify an adapter. Video in an `ErikaTextureVideoView` must stay on
 Flutter's adapter, so choose another GPU only with `ErikaWindowOverlayVideoView`,
 which `ErikaVideoView` uses on Windows.
 
@@ -548,11 +553,30 @@ changes; duplicate listener notifications are ignored.
 | 7 | `surfaceConfigureFailed` | `surface_configure_failed` |
 | 8 | `legacyAppleEdrUnsupported` | `legacy_apple_edr_unsupported` |
 
-`player.screenshot()` returns raw SDR RGBA8 for the current composited frame
-(video + subtitle; since 0.3.9, `includeDanmaku: true` adds danmaku on every
-platform), even when the display is Apple EDR or Android extended-linear.
-Metal, Android/wgpu, and Windows D3D11 (since 0.3.8, encoded as SDR PNG)
-implement capture.
+`player.screenshot()` captures the current composited frame (video + subtitle)
+natively in SDR, even when the display is Apple EDR or Android extended-linear.
+What it returns depends on the platform:
+
+- Apple (Metal): raw RGBA8 when both `width` and `height` are given. Otherwise,
+  or when native capture returns nothing, it falls back to a PNG snapshot of
+  the video view, which ignores `includeDanmaku` (`null` without a view).
+- Android and OpenHarmony (wgpu): raw RGBA8, at the attached surface's size
+  when `width` / `height` are omitted.
+- Linux: raw RGBA8, 1280x720 unless a size is given.
+- Windows D3D11 (since 0.3.8): SDR PNG, at the attached surface's size by
+  default.
+
+Since 0.3.9, `includeDanmaku: true` adds danmaku to the native capture on every
+platform. It needs the matching native runtime; an older one returns the frame
+without danmaku. Pass a size so Apple platforms take the native path:
+
+```dart
+final bytes = await player.screenshot(
+  width: 1920,
+  height: 1080,
+  includeDanmaku: true,
+);
+```
 
 Non-HDR emulator/device coverage verifies the explicit SDR fallback and its
 reason. Active extended-linear output is not yet claimed as device-validated;
