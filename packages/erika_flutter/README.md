@@ -4,7 +4,7 @@
 
 Flutter plugin for [liberika](https://github.com/AimesSoft/liberika), a Rust media
 engine with hardware decoding, HDR output, ASS subtitles, danmaku and real-time
-upscaling. Supports Android, iOS, macOS, Windows, Linux, tvOS and HarmonyOS.
+upscaling. Supports Android, iOS, macOS, Windows, Linux, tvOS, HarmonyOS and Web.
 
 See the [changelog](CHANGELOG.md) for what changed in each version.
 
@@ -16,7 +16,7 @@ dependencies:
 ```
 
 The native runtime is downloaded during the build on every platform except
-Linux (see [Linux](#linux)).
+Linux and Web (see [Linux](#linux) and [Web](#web)).
 
 ## Quick start
 
@@ -185,6 +185,25 @@ dependencies.
 ### HarmonyOS
 
 Requires DevEco Studio with the OpenHarmony Native SDK.
+
+### Web
+
+The player runs on
+[`@aimessoft/liberika-web`](https://www.npmjs.com/package/@aimessoft/liberika-web),
+loaded from jsDelivr when the first player is created. It needs HTTPS (or
+`localhost`) and a browser with WebCodecs; start playback from a user gesture so
+the browser allows sound. Use `ErikaVideoView`, and serve media with CORS
+enabled. HDR, GPU selection, HTTP headers and proxies, and frame export are not
+available.
+
+With a Content-Security-Policy, allow `https://cdn.jsdelivr.net` in `script-src`,
+the CDN and your media origins in `connect-src`, `'wasm-unsafe-eval'` in
+`script-src`, and `worker-src blob:`. To serve the runtime yourself, copy the npm
+package into your `web/` folder and set its URL before creating a player:
+
+```dart
+ErikaWebOptions.runtimeUrl = 'liberika/index.js';
+```
 
 ### Building the runtime from source
 

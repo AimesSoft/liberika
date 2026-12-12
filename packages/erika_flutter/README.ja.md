@@ -5,7 +5,7 @@
 [liberika](https://github.com/AimesSoft/liberika) の Flutter プラグインです。liberika は
 Rust で書かれたメディアエンジンで、ハードウェアデコード、HDR 出力、ASS 字幕、弾幕、
 リアルタイム超解像に対応しています。Android、iOS、macOS、Windows、Linux、tvOS、
-HarmonyOS で動作します。
+HarmonyOS、Web で動作します。
 
 各バージョンの変更点は [CHANGELOG](CHANGELOG.md) を参照してください。
 
@@ -16,8 +16,8 @@ dependencies:
   erika_flutter: ^0.3.9
 ```
 
-Linux 以外では、ビルド時にネイティブランタイムが自動でダウンロードされます（Linux は
-[Linux](#linux) を参照）。
+Linux と Web 以外では、ビルド時にネイティブランタイムが自動でダウンロードされます（
+[Linux](#linux) と [Web](#web) を参照）。
 
 ## クイックスタート
 
@@ -181,6 +181,25 @@ NVIDIA では NVDEC、Intel と AMD では VA-API を使います。依存関係
 ### HarmonyOS
 
 OpenHarmony Native SDK を含む DevEco Studio が必要です。
+
+### Web
+
+プレーヤーは
+[`@aimessoft/liberika-web`](https://www.npmjs.com/package/@aimessoft/liberika-web) 上で
+動作し、最初のプレーヤーを作成するときに jsDelivr から読み込まれます。HTTPS（または
+`localhost`）と WebCodecs に対応したブラウザが必要です。ブラウザが音声を許可するよう、
+再生はユーザー操作から開始してください。`ErikaVideoView` を使い、メディアは CORS を有効にして
+配信してください。HDR、GPU の選択、HTTP ヘッダーとプロキシ、フレーム書き出しは Web では
+使えません。
+
+Content-Security-Policy を設定している場合は、`script-src` に `https://cdn.jsdelivr.net`、
+`connect-src` にその CDN とメディアのオリジン、`script-src` に `'wasm-unsafe-eval'` を加え、
+`worker-src blob:` を許可してください。ランタイムを自分で配信するには、npm パッケージを `web/`
+フォルダーにコピーし、プレーヤーを作成する前に URL を設定します。
+
+```dart
+ErikaWebOptions.runtimeUrl = 'liberika/index.js';
+```
 
 ### ランタイムをソースからビルドする
 

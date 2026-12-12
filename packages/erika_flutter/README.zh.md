@@ -4,7 +4,7 @@
 
 [liberika](https://github.com/AimesSoft/liberika) 的 Flutter 插件。liberika 是用 Rust
 编写的媒体引擎，支持硬件解码、HDR 输出、ASS 字幕、弹幕和实时超分。支持 Android、iOS、
-macOS、Windows、Linux、tvOS 和 HarmonyOS。
+macOS、Windows、Linux、tvOS、HarmonyOS 和 Web。
 
 各版本的变化见 [CHANGELOG](CHANGELOG.md)。
 
@@ -15,7 +15,7 @@ dependencies:
   erika_flutter: ^0.3.9
 ```
 
-除 Linux 外，各平台都会在构建时自动下载原生运行库（Linux 见 [Linux](#linux)）。
+除 Linux 和 Web 外，各平台都会在构建时自动下载原生运行库（见 [Linux](#linux) 和 [Web](#web)）。
 
 ## 快速上手
 
@@ -170,6 +170,23 @@ if (gpu != null) await ErikaPlayer.setPreferredGraphicsAdapter(gpu.luid);
 ### HarmonyOS
 
 需要安装带 OpenHarmony Native SDK 的 DevEco Studio。
+
+### Web
+
+播放器运行在
+[`@aimessoft/liberika-web`](https://www.npmjs.com/package/@aimessoft/liberika-web) 上，
+创建第一个播放器时从 jsDelivr 加载。需要 HTTPS（或 `localhost`）和支持 WebCodecs 的浏览器；
+请在用户操作中开始播放，浏览器才会允许出声。使用 `ErikaVideoView`，媒体服务器需要开启 CORS。
+HDR、显卡选择、HTTP 请求头和代理、帧导出在 Web 上不可用。
+
+如果设置了 Content-Security-Policy，在 `script-src` 中允许 `https://cdn.jsdelivr.net`，
+在 `connect-src` 中允许该 CDN 和媒体所在的源，在 `script-src` 中加上 `'wasm-unsafe-eval'`，
+并允许 `worker-src blob:`。要自己托管运行库，把 npm 包复制到 `web/` 目录，并在创建播放器之前
+设置地址：
+
+```dart
+ErikaWebOptions.runtimeUrl = 'liberika/index.js';
+```
 
 ### 从源码构建运行库
 

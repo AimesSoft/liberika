@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'erika_player.dart';
+import 'web/erika_web_view_stub.dart'
+    if (dart.library.js_interop) 'web/erika_web_view.dart';
 
 bool get _supportsWindowOverlayVideoView =>
     !kIsWeb &&
@@ -47,6 +49,7 @@ class ErikaVideoView extends StatefulWidget {
     this.onPlatformViewIdChanged,
     this.blendMode = BlendMode.srcOver,
     this.opacity = 1.0,
+    this.errorBuilder,
   }) : assert(opacity >= 0.0 && opacity <= 1.0);
 
   final ErikaPlayer player;
@@ -54,6 +57,11 @@ class ErikaVideoView extends StatefulWidget {
   final ValueChanged<int?>? onPlatformViewIdChanged;
   final BlendMode blendMode;
   final double opacity;
+
+  /// Web only: builds what shows when the player cannot be created (an
+  /// unsupported browser, an unreachable runtime URL, a failed worker start).
+  /// Without it the error text is shown. Other platforms ignore it.
+  final Widget Function(BuildContext context, Object error)? errorBuilder;
 
   @override
   State<ErikaVideoView> createState() => _ErikaVideoViewState();
@@ -167,7 +175,11 @@ class _ErikaVideoViewState extends State<ErikaVideoView> {
   @override
   Widget build(BuildContext context) {
     if (kIsWeb) {
-      return const SizedBox.shrink();
+      return buildErikaWebVideoView(
+        player: widget.player,
+        onPlatformViewIdChanged: widget.onPlatformViewIdChanged,
+        errorBuilder: widget.errorBuilder,
+      );
     }
     final creationParams = <String, Object?>{
       if (widget.debugLabel case final label?) 'debugLabel': label,

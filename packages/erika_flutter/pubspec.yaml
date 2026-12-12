@@ -23,6 +23,9 @@ dependencies:
   flutter:
     sdk: flutter
   flutter_plugin_android_lifecycle: ^2.0.26
+  flutter_web_plugins:
+    sdk: flutter
+  web: ^1.1.0
 
 dev_dependencies:
   flutter_test:
@@ -46,3 +49,6 @@ flutter:
         pluginClass: ErikaFlutterPlugin
       ohos:
         pluginClass: ErikaFlutterPlugin
+      web:
+        pluginClass: ErikaFlutterWeb
+        fileName: erika_flutter_web.dart
