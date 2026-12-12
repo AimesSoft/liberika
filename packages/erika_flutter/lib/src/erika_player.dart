@@ -1320,21 +1320,15 @@ class ErikaPlayer {
     return _requireActiveAfter(player);
   }
 
-  /// Normalizes an `httpProxy` argument: null for null or blank, the trimmed
-  /// `http://host[:port]` otherwise. Throws [ArgumentError] for anything else
-  /// (`https://`, `socks5://`, no scheme, credentials, a path), so a bad
-  /// setting fails the same way on every platform before it reaches native
-  /// code, which validates it again.
+  /// The trimmed proxy, or null when blank. Throws [ArgumentError] unless it
+  /// looks like `http://host[:port]`; native code checks it in full.
   @visibleForTesting
   static String? validateHttpProxy(String? httpProxy) {
     final value = httpProxy?.trim();
     if (value == null || value.isEmpty) {
       return null;
     }
-    // The raw text is matched, not a parsed Uri: a parser would rewrite
-    // `/a/..` or an empty `@` into something valid. The error carries only
-    // the parameter name and a fixed reason, never the value (it may hold
-    // credentials).
+    // The error never includes the value: it may hold credentials.
     if (!_httpProxyPattern.hasMatch(value)) {
       throw ArgumentError(
         'must be an http://host:port proxy, without credentials, '
@@ -1363,13 +1357,8 @@ class ErikaPlayer {
   /// covers ~89 MB). Local files ignore the value.
   ///
   /// [httpProxy] sends this open's HTTP(S) requests through an
-  /// `http://host:port` proxy (no authentication; `https` origins use
-  /// `CONNECT`; loopback hosts are never proxied). Null or blank keeps the
-  /// default, which follows `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` /
-  /// `NO_PROXY` from the environment (the OS proxy settings are not read).
-  /// Any other scheme throws [ArgumentError]. Local files ignore the value.
-  /// Needs an erika_flutter release that carries the option; older native
-  /// libraries ignore the unknown argument without an error.
+  /// `http://host:port` proxy; loopback hosts are never proxied. Null or blank
+  /// uses the `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables.
   ///
   /// [startPosition] opens the media there instead of at its start: the
   /// engine seeks before presenting, so the first frame shown is the one at

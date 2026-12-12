@@ -352,6 +352,9 @@ typedef struct ErikaOpenOptions {
   uint64_t http_back_buffer_bytes;  /* 0 = 16 MiB rewind budget */
   uint64_t start_position_micros;   /* 0 = open at the start */
   const char *http_proxy;           /* NULL or "" = environment proxy; else http://host:port */
+#if UINTPTR_MAX == 0xffffffffu
+  uint32_t http_proxy_padding;      /* 32-bit targets only; must be zero */
+#endif
 } ErikaOpenOptions;
 ```
 

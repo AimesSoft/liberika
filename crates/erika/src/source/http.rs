@@ -389,9 +389,11 @@ impl HttpProxy {
             }
             Some(_) => return Err(invalid("the port is not valid")),
         };
-        Ok(Self {
-            url: format!("http://{host}:{port}"),
-        })
+        let url = format!("http://{host}:{port}");
+        // reqwest drops a proxy it can't convert on every request, which would
+        // send the media straight to the origin; check the same conversion now.
+        reqwest::Proxy::all(url.as_str()).map_err(|_| invalid("the host is not valid"))?;
+        Ok(Self { url })
     }
 
     /// The normalized `http://host:port` form.
@@ -557,6 +559,8 @@ mod tests {
             ("http://proxy.local:8o", "the port is not valid"),
             ("http://proxy.local:+80", "the port is not valid"),
             ("http://proxy.local\0:80", "the host is not valid"),
+            ("http://256.0.0.1:8080", "the host is not valid"),
+            ("http://1.2.3.999:8080", "the host is not valid"),
         ] {
             let message = HttpProxy::parse(input).unwrap_err().to_string();
             assert!(message.contains(reason), "{input:?}: {message}");

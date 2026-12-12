@@ -289,7 +289,11 @@ typedef struct ErikaOpenOptions {
   uintptr_t header_count;
   uint64_t http_read_ahead_bytes;   /* 0 = 环境变量，否则 2 MiB */
   uint64_t http_back_buffer_bytes;  /* 0 = 16 MiB 回看预算 */
-  uint64_t reserved[2];             /* 必须为零 */
+  uint64_t start_position_micros;   /* 0 = 从头打开 */
+  const char *http_proxy;           /* NULL 或 "" = 使用环境代理；否则 http://host:port */
+#if UINTPTR_MAX == 0xffffffffu
+  uint32_t http_proxy_padding;      /* 仅 32 位目标；必须为零 */
+#endif
 } ErikaOpenOptions;
 ```
 
