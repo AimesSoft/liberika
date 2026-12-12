@@ -6,7 +6,10 @@
 
 ### HTTP sources
 
-- An open can send its HTTP(S) requests through an `http://host:port` proxy: `MediaRequest::with_http_proxy`, `ErikaOpenOptions.http_proxy` (it took the last reserved slot, so zeroed structs behave as before), the `httpProxy` JSON open argument, `ErikaPlayer.open(httpProxy:)` in Flutter and `ErikaOpenOptions.httpProxy` in the ArkTS SDK. No authentication; `https` origins use `CONNECT`; loopback hosts are never proxied; any other scheme fails the open. Unset keeps the old behaviour, which follows `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` and ignores the OS proxy settings. GIF and frame export, and danmaku downloads, do not take it. The browser runtime fetches through the page and cannot.
+- An open can send its HTTP(S) requests through an `http://host:port` proxy
+  (`ErikaOpenOptions.http_proxy`, the `httpProxy` JSON argument,
+  `ErikaPlayer.open(httpProxy:)`, ArkTS `ErikaOpenOptions.httpProxy`). Loopback
+  hosts are never proxied.
 
 ## 0.3.9 - 2026-12-09
 

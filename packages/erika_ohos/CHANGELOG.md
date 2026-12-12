@@ -3,9 +3,7 @@
 ## Unreleased
 
 - `ErikaOpenOptions.httpProxy` (`'http://host:port'`) sends an open's HTTP(S)
-  requests through a proxy: no authentication, `https` through `CONNECT`,
-  loopback never proxied, other schemes fail the open. Unset keeps following
-  `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`.
+  requests through a proxy. Loopback hosts are never proxied.
 
 ## 0.3.9 - 2026-12-09
 
