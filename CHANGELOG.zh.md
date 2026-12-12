@@ -4,6 +4,13 @@
 
 ## Unreleased
 
+### 渲染
+
+- 视频着色器（wgpu、D3D11、Metal）在 `tone_map == 0`（SDR 内容进 SDR 目标时的恒等曲线）
+  时跳过 libplacebo 色调映射那一段：它此前对每个像素白跑 LMS / PQ 编解码 / IPT 往返。
+  在电视这类 GPU 上，这一段对 1920×800 一帧要 ~16ms，把渲染循环压在 ~52fps；
+  现在一帧 ~3ms，稳定 60fps。
+
 ### HTTP 来源
 
 - 单次打开的 HTTP(S) 请求可以经 `http://host:port` 代理发出（`ErikaOpenOptions.http_proxy`、

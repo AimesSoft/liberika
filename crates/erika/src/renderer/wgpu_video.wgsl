@@ -319,6 +319,15 @@ fn tone_map_nits(nits: vec3<f32>) -> vec3<f32> {
             vec3<f32>(10000.0)
         );
     }
+    // `tone_map == 0` is the identity curve (Clip): SDR content into an SDR
+    // target, and the case `VideoRenderPipeline::tone_map_uniform_code` reports
+    // for it. The libplacebo roundtrip below (LMS matrices, PQ encode/decode,
+    // IPT, inverse transforms) is then a no-op — a dozen `pow` calls per pixel
+    // that cancel out. On a TV-class GPU that is ~16 ms for a 1920x800 frame,
+    // which pins the render loop at ~52 fps.
+    if (uniforms.tone_map == 0u) {
+        return clamp(nits, vec3<f32>(0.0), vec3<f32>(10000.0));
+    }
     // libplacebo tone map: RGB in source primaries (absolute nits) to
     // HPE-LMS, PQ-encode, IPT, map the intensity axis and apply the
     // hue-preserving chroma rule, then decode back to RGB in the *source*
