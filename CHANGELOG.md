@@ -13,8 +13,8 @@
 
 ### Danmaku
 
-- A host can paint danmaku itself: `PresenterRuntime::danmaku_frame_layout(media_time)` returns the comments on screen as a `DanmakuFrameLayout`. It is a pure query over the prepared window and needs no new video frame, so a host can ask once per display frame while video keeps its content rate.
-- `set_danmaku_composited(false)` keeps danmaku out of the frames the presenter renders and exports, so the same danmaku is drawn once, by the host. Planning, planning windows and glyph atlases keep following playback either way; `set_danmaku_enabled` stays the switch for danmaku itself.
+- `set_danmaku_composited(false)` keeps danmaku out of the frames this presenter renders and exports, so one host paints them once; planning, the planning window and the glyph atlas keep following playback, and `set_danmaku_enabled` stays the danmaku switch itself.
+- `PresenterRuntime::danmaku_prepared()` hands over the current planned window itself (`Arc<DfmPreparedLayout>` with its generation, replaced only when the window changes): the host asks `DfmPreparedLayout::frame_layout(media_time, generation)` for the layout of the `media_time` **it read itself**, so nothing it paints is a frame behind, and no position travels through a cross-thread publish.
 
 ## 0.3.9 - 2026-12-09
 

@@ -12,8 +12,8 @@
 
 ### 弾幕
 
-- ホストが弾幕を自分で描けるようになりました：`PresenterRuntime::danmaku_frame_layout(media_time)` が画面上のコメントを `DanmakuFrameLayout` として返します。用意済みのウィンドウへの純粋な問い合わせで、新しい映像フレームを必要としないため、映像は内容のフレームレートのまま、ホストは表示フレームごとに問い合わせられます。
-- `set_danmaku_composited(false)` は presenter が描画・書き出すフレームに弾幕を入れなくします。同じ弾幕はホストだけが一度描きます。計画・計画ウィンドウ・グリフアトラスはいずれの場合も再生に追随し、`set_danmaku_enabled` は弾幕そのもののスイッチのままです。
+- `set_danmaku_composited(false)` は、この presenter が描画・書き出しするフレームから弾幕を外します（同じ弾幕をホストが一度だけ描くため）。計画・計画ウィンドウ・グリフアトラスは再生に追随し続け、`set_danmaku_enabled` は弾幕そのもののスイッチのままです。
+- `PresenterRuntime::danmaku_prepared()` は現在の計画ウィンドウそのもの（`Arc<DfmPreparedLayout>` とその世代、ウィンドウが変わるときだけ入れ替わる）を渡します：ホストは**自分が読んだ** `media_time` で `DfmPreparedLayout::frame_layout(media_time, generation)` を呼び、その瞬間のレイアウトを得ます。描くものが 1 フレーム遅れることはなく、位置がスレッド間の publish を通ることもありません。
 
 ## 0.3.9 - 2026-12-09
 
