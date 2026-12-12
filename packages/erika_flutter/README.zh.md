@@ -242,8 +242,12 @@ Android 最低版本仍为 API 26。Extended-linear 还要求 native-window data
 不需要跨源隔离。请在用户手势中调用 `play()`，浏览器才会允许音频。
 
 运行时在首次使用时从 jsDelivr 导入，并固定为与本包版本一致的
-`@aimessoft/liberika-web@0.3.9`。Content-Security-Policy 需要允许该脚本以及
-`worker-src blob:`。如需自托管，把 npm 包目录（`index.js`、`worker.js`、两个
+`@aimessoft/liberika-web@0.3.9`。在 Content-Security-Policy 下，页面需要在 `script-src`
+（模块及其启动的 worker）和 `connect-src`（worker 从该源获取两个 `.wasm` 文件）中允许 CDN 源，
+在 `script-src` 中加入 `'wasm-unsafe-eval'` 以编译 WASM，并允许 `worker-src blob:`
+（跨源运行时通过同源 blob 启动 worker）。媒体所在的源同样需要 `connect-src`（`blob:` URL 需加入 `blob:`）。
+运行时由自己的源提供时，只需 `script-src 'self' 'wasm-unsafe-eval'`、`connect-src 'self'` 和
+`worker-src 'self'`。如需自托管，把 npm 包目录（`index.js`、`worker.js`、两个
 `.wasm` 文件和 `licenses/`）复制到应用的 `web/` 目录，并在创建播放器之前设置：
 
 ```dart
@@ -263,8 +267,9 @@ ErikaWebOptions.workerUrl = 'liberika/worker.js';
 
 不可用的功能会抛出 `UnsupportedError`（Dart API 已约定返回 `false` / `null` / 空列表的除外）：
 HDR 与 EDR 输出模式、打包 alpha 视频、显卡选择、输出/资源/presenter 状态、诊断与日志、
-字幕样式与内存字体、按轨道删除/启用/偏移弹幕、`open` 的 HTTP 头与起始位置、GIF 与帧导出、
-系统媒体控制。没有浏览器对应项的弹幕调节项（描边、阴影、自定义字体、轨道间距、堆叠与数量上限）
+字幕样式与内存字体、按轨道删除/启用/偏移弹幕、`open` 的 HTTP 头、预读与回看缓冲大小、GIF 与帧导出、
+`setMediaMetadata` 与 `setSystemMediaNavigation`。起始位置会使 `open` 返回 `false`，请在之后 seek。
+无法创建播放器时（浏览器不支持、运行时无法访问），`ErikaVideoView` 会显示错误，或显示 `errorBuilder` 返回的内容。没有浏览器对应项的弹幕调节项（描边、阴影、自定义字体、轨道间距、堆叠与数量上限）
 会被忽略。
 
 ## HarmonyOS Setup

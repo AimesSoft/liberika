@@ -17,9 +17,19 @@ class _FakeHandle implements ErikaWebPlayerHandle {
     duration: 12.5,
     tracks: <ErikaWebTrack>[
       ErikaWebTrack(
-          id: 0, type: 'video', codec: 'h264', width: 1920, height: 1080),
+        id: 0,
+        type: 'video',
+        codec: 'h264',
+        width: 1920,
+        height: 1080,
+      ),
       ErikaWebTrack(
-          id: 1, type: 'audio', codec: 'aac', language: 'jpn', channels: 2),
+        id: 1,
+        type: 'audio',
+        codec: 'aac',
+        language: 'jpn',
+        channels: 2,
+      ),
       ErikaWebTrack(id: 2, type: 'audio', codec: 'opus', language: 'eng'),
       ErikaWebTrack(id: 3, type: 'subtitle', codec: 'ass', name: 'Signs'),
       ErikaWebTrack(id: 9, type: 'attachment', name: 'font.ttf'),
@@ -38,6 +48,7 @@ class _FakeHandle implements ErikaWebPlayerHandle {
   bool mutedValue = false;
   double delay = 0;
   Object? openError;
+  Object? addSubtitleError;
 
   @override
   Object get canvas => 'canvas';
@@ -81,7 +92,12 @@ class _FakeHandle implements ErikaWebPlayerHandle {
   @override
   Future<String> fetchText(String uri) async => texts[uri] ?? 'text of $uri';
   @override
-  Future<void> addSubtitle(String text) async => calls.add('addSubtitle $text');
+  Future<void> addSubtitle(String text) async {
+    calls.add('addSubtitle $text');
+    final error = addSubtitleError;
+    if (error != null) throw error;
+  }
+
   @override
   Future<void> setSubtitleDelay(double seconds) async => delay = seconds;
   @override
@@ -167,9 +183,9 @@ void main() {
     backend = ErikaWebBackend(runtime);
     events = <ErikaPlayerEvent>[];
     backend.receiveBroadcastStream().listen(
-          (dynamic raw) => events
-              .add(ErikaPlayerEvent.fromMap(raw as Map<dynamic, dynamic>)),
-        );
+      (dynamic raw) =>
+          events.add(ErikaPlayerEvent.fromMap(raw as Map<dynamic, dynamic>)),
+    );
     id = (await backend.invokeMethod<int>('create', <String, Object?>{}))!;
     handle = runtime.handles.single;
   });
@@ -177,8 +193,10 @@ void main() {
   test('create returns distinct positive ids and exposes the canvas', () async {
     expect(id, greaterThan(0));
     expect(backend.canvasOf(id), 'canvas');
-    final second =
-        await backend.invokeMethod<int>('create', <String, Object?>{});
+    final second = await backend.invokeMethod<int>(
+      'create',
+      <String, Object?>{},
+    );
     expect(second, isNot(id));
   });
 
@@ -225,36 +243,35 @@ void main() {
     );
   });
 
-  test('open reports opening, ready, duration, tracks and video size',
-      () async {
-    await call<void>('open', {'uri': 'https://example.test/a.mkv'});
-    expect(handle.calls, <String>['open https://example.test/a.mkv']);
-    expect(events.map((e) => e.kind), <ErikaEventKind>[
-      ErikaEventKind.stateChanged,
-      ErikaEventKind.stateChanged,
-      ErikaEventKind.durationChanged,
-      ErikaEventKind.tracksChanged,
-      ErikaEventKind.videoParamsChanged,
-    ]);
-    expect(events.first.state, ErikaPlaybackState.opening);
-    final ready = events.last;
-    expect(ready.state, ErikaPlaybackState.ready);
-    expect(ready.duration, const Duration(milliseconds: 12500));
-    expect(ready.video.width, 1920);
-    expect(ready.video.height, 1080);
-    expect(ready.tracks.audio, 2);
-    expect(ready.tracks.subtitle, 1);
-    expect(ready.trackSelection.audio, 1);
-    expect(ready.trackSelection.subtitle, 3);
-    expect(ready.playerId, id);
-  });
+  test(
+    'open reports opening, ready, duration, tracks and video size',
+    () async {
+      await call<void>('open', {'uri': 'https://example.test/a.mkv'});
+      expect(handle.calls, <String>['open https://example.test/a.mkv']);
+      expect(events.map((e) => e.kind), <ErikaEventKind>[
+        ErikaEventKind.stateChanged,
+        ErikaEventKind.stateChanged,
+        ErikaEventKind.durationChanged,
+        ErikaEventKind.tracksChanged,
+        ErikaEventKind.videoParamsChanged,
+      ]);
+      expect(events.first.state, ErikaPlaybackState.opening);
+      final ready = events.last;
+      expect(ready.state, ErikaPlaybackState.ready);
+      expect(ready.duration, const Duration(milliseconds: 12500));
+      expect(ready.video.width, 1920);
+      expect(ready.video.height, 1080);
+      expect(ready.tracks.audio, 2);
+      expect(ready.tracks.subtitle, 1);
+      expect(ready.trackSelection.audio, 1);
+      expect(ready.trackSelection.subtitle, 3);
+      expect(ready.playerId, id);
+    },
+  );
 
   test('open failure reports an error event and rethrows', () async {
     handle.openError = StateError('unsupported codec');
-    await expectLater(
-      call<void>('open', {'uri': 'x.mkv'}),
-      throwsStateError,
-    );
+    await expectLater(call<void>('open', {'uri': 'x.mkv'}), throwsStateError);
     await pumpEventQueue();
     expect(events.last.kind, ErikaEventKind.error);
     expect(events.last.state, ErikaPlaybackState.error);
@@ -299,41 +316,57 @@ void main() {
       expect(events[3].state, ErikaPlaybackState.paused);
     });
 
-    test('ended and error signals', () async {
+    test('ended follows the stopped state at the final position', () async {
       handle.controller.add(const ErikaWebSignal('ended'));
+      await pumpEventQueue();
+      expect(events.map((e) => e.kind), <ErikaEventKind>[
+        ErikaEventKind.stateChanged,
+        ErikaEventKind.ended,
+      ]);
+      expect(
+        events.map((e) => e.state),
+        everyElement(ErikaPlaybackState.stopped),
+      );
+      expect(events.last.position, const Duration(milliseconds: 12500));
+    });
+
+    test('error signals', () async {
       handle.controller.add(const ErikaWebSignal('error', message: 'boom'));
       await pumpEventQueue();
-      expect(events[0].kind, ErikaEventKind.ended);
-      expect(events[1].kind, ErikaEventKind.error);
-      expect(events[1].error, 'boom');
+      expect(events.single.kind, ErikaEventKind.error);
+      expect(events.single.error, 'boom');
     });
 
     test('transport commands reach the player', () async {
       await call<void>('play');
       await call<void>('pause');
+      handle.time = 2.5;
       await call<void>('seek', {'positionMicros': 2500000});
       await call<void>('setPlaybackRate', {'rate': 1.5});
       await call<void>('setVolume', {'volume': 0.25});
-      expect(handle.calls, <String>[
-        'play',
-        'pause',
-        'seek 2.5',
-        'rate 1.5',
-      ]);
+      expect(handle.calls, <String>['play', 'pause', 'seek 2.5', 'rate 1.5']);
       expect(handle.volumeValue, 0.25);
       expect(events.single.kind, ErikaEventKind.positionChanged);
       expect(events.single.position, const Duration(milliseconds: 2500));
     });
 
-    test('stop pauses, rewinds and reports stopped; close reports closed',
-        () async {
-      await call<void>('stop');
-      expect(handle.calls, <String>['pause', 'seek 0.0']);
-      expect(events.last.state, ErikaPlaybackState.stopped);
-      await call<void>('close');
-      expect(events.last.state, ErikaPlaybackState.closed);
-      expect(await call<List<dynamic>>('tracks'), isEmpty);
+    test('a seek past the end reports where the runtime landed', () async {
+      handle.time = 12.5;
+      await call<void>('seek', {'positionMicros': 99000000});
+      expect(events.single.position, const Duration(milliseconds: 12500));
     });
+
+    test(
+      'stop pauses, rewinds and reports stopped; close reports closed',
+      () async {
+        await call<void>('stop');
+        expect(handle.calls, <String>['pause', 'seek 0.0']);
+        expect(events.last.state, ErikaPlaybackState.stopped);
+        await call<void>('close');
+        expect(events.last.state, ErikaPlaybackState.closed);
+        expect(await call<List<dynamic>>('tracks'), isEmpty);
+      },
+    );
 
     test('tracks list embedded tracks with kinds and selection', () async {
       final tracks = (await call<List<dynamic>>('tracks'))!
@@ -389,6 +422,32 @@ void main() {
         throwsUnsupportedError,
       );
     });
+
+    test(
+      'a failing external subtitle leaves tracks and selection intact',
+      () async {
+        handle.addSubtitleError = StateError('bad script');
+        await expectLater(
+          call<int>('addExternalSubtitle', {
+            'uri': 'https://example.test/x.ass',
+          }),
+          throwsStateError,
+        );
+        final tracks = (await call<List<dynamic>>('tracks'))!
+            .map((raw) => ErikaTrackInfo.fromMap(raw as Map))
+            .toList();
+        expect(tracks.where((t) => t.isExternal), isEmpty);
+        expect(events, isEmpty);
+        // The previous embedded subtitle is selected again.
+        expect(handle.calls.last, 'subtitle 3');
+        expect(
+          (await call<Map<String, Object?>>('invokeJson', {
+            'method': 'trackSelection',
+          }))!['value'],
+          containsPair('subtitle', 3),
+        );
+      },
+    );
 
     test('danmaku files and JSON load, replace and report tracks', () async {
       await call<void>('loadDanmakuJson', {'json': '[]'});
@@ -457,49 +516,59 @@ void main() {
       ]);
     });
 
-    test('JSON method table: volume, subtitle delay, chapters, container',
-        () async {
-      Future<Map<String, Object?>> json(
-        String method, [
-        Map<String, Object?> arguments = const <String, Object?>{},
-      ]) async =>
-          (await call<Map<String, Object?>>('invokeJson', {
-            'method': method,
-            'arguments': arguments,
-          }))!;
+    test(
+      'JSON method table: volume, subtitle delay, chapters, container',
+      () async {
+        Future<Map<String, Object?>> json(
+          String method, [
+          Map<String, Object?> arguments = const <String, Object?>{},
+        ]) async => (await call<Map<String, Object?>>('invokeJson', {
+          'method': method,
+          'arguments': arguments,
+        }))!;
 
-      expect((await json('setMuted', {'muted': true}))['ok'], isTrue);
-      expect((await json('volume'))['value'], {'volume': 1.0, 'muted': true});
-      await json('setSubtitleDelay', {'delayMicros': -250000});
-      expect(handle.delay, -0.25);
-      expect((await json('subtitleDelay'))['value'], {'delayMicros': -250000});
-      expect((await json('trackSelection'))['value'], {
-        'video': 0,
-        'audio': 1,
-        'subtitle': 3,
-      });
-      expect((await json('chapters'))['value'], {
-        'chapters': [
-          {'index': 0, 'title': 'Intro', 'startMs': 0, 'endMs': 5000},
-          {'index': 1, 'title': 'Main', 'startMs': 5000},
-        ],
-      });
-      expect((await json('container'))['value'], {
-        'format': 'matroska',
-        'bitRate': 4000000,
-        'mediaOpen': true,
-      });
-      expect(
+        expect((await json('setMuted', {'muted': true}))['ok'], isTrue);
+        expect((await json('volume'))['value'], {'volume': 1.0, 'muted': true});
+        await json('setSubtitleDelay', {'delayMicros': -250000});
+        expect(handle.delay, -0.25);
+        expect((await json('subtitleDelay'))['value'], {
+          'delayMicros': -250000,
+        });
+        expect((await json('trackSelection'))['value'], {
+          'video': 0,
+          'audio': 1,
+          'subtitle': 3,
+        });
+        expect((await json('chapters'))['value'], {
+          'chapters': [
+            {'index': 0, 'title': 'Intro', 'startMs': 0, 'endMs': 5000},
+            {'index': 1, 'title': 'Main', 'startMs': 5000},
+          ],
+        });
+        expect((await json('container'))['value'], {
+          'format': 'matroska',
+          'bitRate': 4000000,
+          'mediaOpen': true,
+        });
+        expect(
           (await json('sendDanmaku', {'text': 'hi', 'color': 0xFF0000}))['ok'],
-          isTrue);
-      expect(handle.calls.last, 'sendDanmaku hi ff0000');
-      expect((await json('sendDanmaku', {'text': 'hi', 'mode': 'top'}))['ok'],
-          isFalse);
-      expect((await json('setOpenStartPosition'))['ok'], isFalse);
-      final unknown = await json('subtitleText');
-      expect(unknown['ok'], isFalse);
-      expect(unknown['code'], 'unknown_method');
-    });
+          isTrue,
+        );
+        expect(handle.calls.last, 'sendDanmaku hi ff0000');
+        expect(
+          (await json('sendDanmaku', {'text': 'hi', 'mode': 'top'}))['ok'],
+          isFalse,
+        );
+        expect((await json('setOpenStartPosition'))['ok'], isFalse);
+        final unknown = await json('subtitleText');
+        expect(unknown['ok'], isFalse);
+        expect(unknown['code'], 'unknown_method');
+        final bad = await json('setSubtitleDelay');
+        expect(bad['ok'], isFalse);
+        expect(bad['error'], contains('Invalid arguments'));
+        expect((await json('setMuted', {'muted': 'yes'}))['ok'], isFalse);
+      },
+    );
 
     test('upscaler maps modes, status and custom models', () async {
       await call<void>('setUpscaler', {
@@ -563,19 +632,56 @@ void main() {
     }
   });
 
-  test('metadata and view attachment are accepted no-ops', () async {
-    await call<void>('setMediaMetadata', {'metadata': <String, Object?>{}});
-    await call<void>('setSystemMediaNavigation', {
-      'previousEnabled': true,
-      'nextEnabled': true,
-    });
+  test('view attachment is an accepted no-op', () async {
     await call<void>('attachView', {'viewId': 1});
     await call<void>('detachView', {'viewId': 1});
+    await call<void>('detachOverlay');
+    expect(handle.calls, isEmpty);
+  });
+
+  test('media session configuration and textures are unsupported', () async {
+    for (final method in <String>[
+      'setMediaMetadata',
+      'setSystemMediaNavigation',
+    ]) {
+      await expectLater(call<void>(method), throwsUnsupportedError);
+    }
+    // Texture calls carry no playerId.
+    for (final method in <String>[
+      'createTexture',
+      'resizeTexture',
+      'releaseTexture',
+    ]) {
+      await expectLater(
+        backend.invokeMethod<int>(method, <String, Object?>{
+          'width': 1,
+          'height': 1,
+          'scale': 1.0,
+        }),
+        throwsUnsupportedError,
+        reason: method,
+      );
+    }
+  });
+
+  test('open rejects HTTP cache tuning instead of ignoring it', () async {
+    for (final key in <String>['httpReadAheadBytes', 'httpBackBufferBytes']) {
+      await expectLater(
+        backend.invokeMethod<void>('open', <String, Object?>{
+          'playerId': id,
+          'uri': 'a.mp4',
+          key: 1024,
+        }),
+        throwsUnsupportedError,
+        reason: key,
+      );
+    }
     expect(handle.calls, isEmpty);
   });
 
   test('dispose destroys the player and forgets the id', () async {
     await call<void>('dispose');
+    await pumpEventQueue();
     expect(handle.destroyed, isTrue);
     expect(backend.canvasOf(id), isNull);
     await expectLater(call<void>('play'), throwsStateError);

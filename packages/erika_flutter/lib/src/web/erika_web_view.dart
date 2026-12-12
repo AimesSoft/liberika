@@ -30,22 +30,25 @@ void registerErikaWebViewFactory() {
 Widget buildErikaWebVideoView({
   required ErikaPlayer player,
   ValueChanged<int?>? onPlatformViewIdChanged,
-}) =>
-    _ErikaWebVideoView(
-      key: ObjectKey(player),
-      player: player,
-      onPlatformViewIdChanged: onPlatformViewIdChanged,
-    );
+  Widget Function(BuildContext context, Object error)? errorBuilder,
+}) => _ErikaWebVideoView(
+  key: ObjectKey(player),
+  player: player,
+  onPlatformViewIdChanged: onPlatformViewIdChanged,
+  errorBuilder: errorBuilder,
+);
 
 class _ErikaWebVideoView extends StatefulWidget {
   const _ErikaWebVideoView({
     super.key,
     required this.player,
     this.onPlatformViewIdChanged,
+    this.errorBuilder,
   });
 
   final ErikaPlayer player;
   final ValueChanged<int?>? onPlatformViewIdChanged;
+  final Widget Function(BuildContext context, Object error)? errorBuilder;
 
   @override
   State<_ErikaWebVideoView> createState() => _ErikaWebVideoViewState();
@@ -66,6 +69,21 @@ class _ErikaWebVideoViewState extends State<_ErikaWebVideoView> {
     return FutureBuilder<int>(
       future: _playerId,
       builder: (BuildContext context, AsyncSnapshot<int> snapshot) {
+        final error = snapshot.error;
+        if (error != null) {
+          return widget.errorBuilder?.call(context, error) ??
+              Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Text(
+                    '$error',
+                    textAlign: TextAlign.center,
+                    textDirection: TextDirection.ltr,
+                    style: const TextStyle(color: Color(0xFFFFFFFF)),
+                  ),
+                ),
+              );
+        }
         final playerId = snapshot.data;
         if (playerId == null) {
           return const SizedBox.shrink();

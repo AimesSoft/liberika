@@ -176,17 +176,22 @@ class ErikaWebBackend implements ErikaTransport {
   }
 
   Future<Object?> _dispatch(String method, Map<String, Object?> args) async {
+    // Unsupported methods fail first: some (textures) carry no player id.
+    if (_unsupportedHint.containsKey(method)) {
+      throw UnsupportedError(
+        'Erika $method is not supported on Web. ${_unsupportedHint[method]}',
+      );
+    }
     switch (method) {
       case 'create':
         return _create(args);
       case 'dispose':
         return _void(_disposeSession(args));
-      // Web draws to a canvas the player owns; a view only hosts it.
+      // Web draws to a canvas the player owns; a view only hosts it, and the
+      // native window overlay has nothing to detach.
       case 'attachView':
       case 'detachView':
-      // Browsers show no system media transport for the player.
-      case 'setMediaMetadata':
-      case 'setSystemMediaNavigation':
+      case 'detachOverlay':
         return null;
     }
     final session = _session(args);
@@ -219,9 +224,9 @@ class ErikaWebBackend implements ErikaTransport {
       case 'removeSubtitleTrack':
         return _void(session.removeSubtitleTrack(args['trackId'] as int));
       case 'setSubtitleScale':
-        return _void(session.handle.configureSubtitles(
-          scale: _double(args['scale']),
-        ));
+        return _void(
+          session.handle.configureSubtitles(scale: _double(args['scale'])),
+        );
       case 'loadDanmakuFile':
         return session.loadDanmaku(
           await session.handle.fetchText(args['uri'] as String),
@@ -247,23 +252,29 @@ class ErikaWebBackend implements ErikaTransport {
       case 'clearDanmaku':
         return _void(session.clearDanmaku());
       case 'setDanmakuEnabled':
-        return _void(session.handle.configureDanmaku(<String, Object?>{
-          'enabled': args['enabled'],
-        }));
+        return _void(
+          session.handle.configureDanmaku(<String, Object?>{
+            'enabled': args['enabled'],
+          }),
+        );
       case 'setDanmakuConfig':
         return _void(session.handle.configureDanmaku(_danmakuOptions(args)));
       case 'setDanmakuGlobalOffset':
-        return _void(session.handle.configureDanmaku(<String, Object?>{
-          'delay': _micros(args['offsetMicros']).inMicroseconds / 1e6,
-        }));
+        return _void(
+          session.handle.configureDanmaku(<String, Object?>{
+            'delay': _micros(args['offsetMicros']).inMicroseconds / 1e6,
+          }),
+        );
       case 'setUpscaler':
         await session.handle.setUpscaler(_upscalerName(args['mode']));
         return null;
       case 'loadUpscalerModel':
-        return _void(session.handle.loadUpscalerModel(
-          args['name'] as String? ?? 'custom',
-          args['data'] as Uint8List,
-        ));
+        return _void(
+          session.handle.loadUpscalerModel(
+            args['name'] as String? ?? 'custom',
+            args['data'] as Uint8List,
+          ),
+        );
       case 'clearUpscalerModel':
         return _void(session.handle.clearUpscalerModel());
       case 'getUpscalerStatus':
@@ -279,11 +290,7 @@ class ErikaWebBackend implements ErikaTransport {
               const <String, Object?>{},
         );
     }
-    throw UnsupportedError(
-      'Erika $method is not supported on Web. '
-              '${_unsupportedHint[method] ?? ''}'
-          .trimRight(),
-    );
+    throw UnsupportedError('Erika $method is not supported on Web.');
   }
 
   static const Map<String, String> _unsupportedHint = <String, String>{
@@ -303,6 +310,14 @@ class ErikaWebBackend implements ErikaTransport {
     'setSubtitleStyle':
         'Subtitles keep the style of their ASS script; use setSubtitleScale.',
     'graphicsAdapters': 'The browser chooses the GPU.',
+    'setMediaMetadata': 'The browser runtime has no system media session.',
+    'setSystemMediaNavigation':
+        'The browser runtime has no system media session.',
+    'createTexture': 'Use ErikaVideoView, which hosts the player canvas.',
+    'resizeTexture': 'Use ErikaVideoView, which hosts the player canvas.',
+    'releaseTexture': 'Use ErikaVideoView, which hosts the player canvas.',
+    'attachOverlay': 'Use ErikaVideoView, which hosts the player canvas.',
+    'setOverlayFrame': 'Use ErikaVideoView, which hosts the player canvas.',
   };
 
   Future<int> _create(Map<String, Object?> args) async {
@@ -481,9 +496,19 @@ class _Session {
   int _nextDanmakuTrack = 1;
   int _openGeneration = 0;
 
+  /// Detaches the session at once and releases the player in the background.
+  ///
+  /// The runtime's `destroy()` queues behind a media request that the worker
+  /// has not answered, so awaiting it could hang the caller; it frees the
+  /// worker, decoders and audio as soon as the worker responds.
   Future<void> dispose() async {
+    _openGeneration++;
     await _subscription.cancel();
-    await handle.destroy();
+    unawaited(
+      handle.destroy().catchError((Object error) {
+        debugPrint('Erika Web player destroy failed: $error');
+      }),
+    );
   }
 
   // ---- state and events ----
@@ -512,7 +537,10 @@ class _Session {
           _setState(ErikaPlaybackState.paused, ErikaEventKind.stateChanged);
         }
       case 'ended':
-        _state = ErikaPlaybackState.paused.index;
+        // Native contract: the final position, then `stopped`, then `ended`.
+        _position = Duration(microseconds: (_duration * 1e6).round());
+        _state = ErikaPlaybackState.stopped.index;
+        _emit(ErikaEventKind.stateChanged);
         _emit(ErikaEventKind.ended);
       case 'error':
         _state = ErikaPlaybackState.error.index;
@@ -560,10 +588,10 @@ class _Session {
       _info?.tracks.where((track) => track.type == type).length ?? 0;
 
   Map<String, Object?> _selectionMap() => <String, Object?>{
-        'video': _videoTrack ?? -1,
-        'audio': _audioTrack ?? -1,
-        'subtitle': _subtitleTrack ?? -1,
-      };
+    'video': _videoTrack ?? -1,
+    'audio': _audioTrack ?? -1,
+    'subtitle': _subtitleTrack ?? -1,
+  };
 
   List<Map<String, Object?>> trackMaps() {
     final maps = <Map<String, Object?>>[];
@@ -620,6 +648,15 @@ class _Session {
         'cannot attach them to its requests. Use a URL that authenticates '
         'itself (for example a signed URL) or a blob: URL.',
       );
+    }
+    for (final key in <String>['httpReadAheadBytes', 'httpBackBufferBytes']) {
+      final value = args[key];
+      if (value is num && value > 0) {
+        throw UnsupportedError(
+          '$key is not available on Web: the browser runtime manages its own '
+          'HTTP range cache.',
+        );
+      }
     }
     final uri = args['uri'] as String;
     final generation = ++_openGeneration;
@@ -680,7 +717,8 @@ class _Session {
 
   Future<void> seek(Duration position) async {
     await handle.seek(position.inMicroseconds / 1e6);
-    _position = position;
+    // The runtime clamps a seek past the end; report where it landed.
+    _position = Duration(microseconds: (handle.currentTime * 1e6).round());
     _emit(ErikaEventKind.positionChanged);
   }
 
@@ -690,13 +728,26 @@ class _Session {
     _emit(ErikaEventKind.trackSelectionChanged);
   }
 
-  Future<void> selectSubtitle(int? trackId) async {
+  Future<void> _activateSubtitle(int? trackId) async {
     final external = trackId == null ? null : _externalSubtitles[trackId];
     if (external != null) {
       await handle.selectSubtitle(null);
       await handle.addSubtitle(external.text);
     } else {
       await handle.selectSubtitle(trackId);
+    }
+  }
+
+  Future<void> selectSubtitle(int? trackId) async {
+    final previous = _subtitleTrack;
+    try {
+      await _activateSubtitle(trackId);
+    } catch (_) {
+      // Put the previous subtitle back, best effort, and report the failure.
+      try {
+        await _activateSubtitle(previous);
+      } catch (_) {}
+      rethrow;
     }
     _subtitleTrack = trackId;
     _emit(ErikaEventKind.trackSelectionChanged);
@@ -710,8 +761,14 @@ class _Session {
     final trackId = _nextExternalTrack++;
     final name = Uri.tryParse(uri)?.pathSegments.lastOrNull ?? uri;
     _externalSubtitles[trackId] = (name: name, text: text);
+    try {
+      // Applies the script; announces the track only once it worked.
+      await selectSubtitle(trackId);
+    } catch (_) {
+      _externalSubtitles.remove(trackId);
+      rethrow;
+    }
     _emit(ErikaEventKind.tracksChanged);
-    await selectSubtitle(trackId);
     return trackId;
   }
 
@@ -765,14 +822,32 @@ class _Session {
     String method,
     Map<String, Object?> arguments,
   ) async {
+    try {
+      return await _invokeJson(method, arguments);
+    } catch (error) {
+      // Command failures are reported in the envelope, as natively.
+      return <String, Object?>{
+        'ok': false,
+        'status': 3,
+        'error': error is TypeError
+            ? 'Invalid arguments for $method.'
+            : '$error',
+      };
+    }
+  }
+
+  Future<Map<String, Object?>> _invokeJson(
+    String method,
+    Map<String, Object?> arguments,
+  ) async {
     Map<String, Object?> ok([Object? value]) => <String, Object?>{
-          'ok': true,
-          'status': 0,
-          'value': value,
-        };
+      'ok': true,
+      'status': 0,
+      'value': value,
+    };
     switch (method) {
       case 'setMuted':
-        handle.setMuted(arguments['muted'] == true);
+        handle.setMuted(arguments['muted'] as bool);
         return ok();
       case 'volume':
         final volume = handle.volume;

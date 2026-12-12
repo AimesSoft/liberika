@@ -65,6 +65,9 @@ jobs:
         run: |
           set -euo pipefail
           sed -i -E "s/^version: .*/version: ${VERSION}/" packages/erika_flutter/pubspec.yaml
+          # The Web runtime (@aimessoft/liberika-web) is published at the same version.
+          sed -i -E "s/(static const String runtimeVersion = ')[^']+/\1${VERSION}/" \
+            packages/erika_flutter/lib/src/web/erika_web_options.dart
           for platform in ios macos tvos; do
             sed -i -E "s/(s\.version[[:space:]]*=[[:space:]]*')[^']+/\1${VERSION}/" \
               "packages/erika_flutter/$platform/erika_flutter.podspec"
@@ -119,6 +122,7 @@ jobs:
           else
             git add \
               packages/erika_flutter/pubspec.yaml \
+              packages/erika_flutter/lib/src/web/erika_web_options.dart \
               packages/erika_flutter/ios/erika_flutter.podspec \
               packages/erika_flutter/macos/erika_flutter.podspec \
               packages/erika_flutter/tvos/erika_flutter.podspec \

@@ -6,5 +6,5 @@ import '../erika_player.dart';
 Widget buildErikaWebVideoView({
   required ErikaPlayer player,
   ValueChanged<int?>? onPlatformViewIdChanged,
-}) =>
-    const SizedBox.shrink();
+  Widget Function(BuildContext context, Object error)? errorBuilder,
+}) => const SizedBox.shrink();

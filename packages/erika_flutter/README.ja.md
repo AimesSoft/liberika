@@ -256,8 +256,13 @@ Web では `ErikaPlayer` と `ErikaVideoView` が、liberika のブラウザラ�
 呼び出してください。
 
 ランタイムは初回利用時に jsDelivr からインポートされ、本パッケージと同じ版の
-`@aimessoft/liberika-web@0.3.9` に固定されます。Content-Security-Policy では、そのスクリプトと
-`worker-src blob:` を許可してください。セルフホストする場合は、npm パッケージのディレクトリ
+`@aimessoft/liberika-web@0.3.9` に固定されます。Content-Security-Policy がある場合、ページには
+`script-src`（モジュールと、それが起動する worker）と `connect-src`（worker が 2 つの `.wasm` を
+取得）に CDN オリジンを、WASM をコンパイルするための `script-src` の `'wasm-unsafe-eval'` を、
+そして `worker-src blob:`（クロスオリジンのランタイムは同一オリジンの blob で worker を起動）を
+許可してください。メディアのオリジンにも `connect-src` が必要です（`blob:` URL には `blob:` も）。
+ランタイムを自分のオリジンから配信する場合は `script-src 'self' 'wasm-unsafe-eval'`、
+`connect-src 'self'`、`worker-src 'self'` で足ります。セルフホストする場合は、npm パッケージのディレクトリ
 （`index.js`、`worker.js`、2 つの `.wasm`、`licenses/`）をアプリの `web/` にコピーし、
 プレイヤー作成前に次を設定します。
 
@@ -281,8 +286,10 @@ WebGPU アップスケーラ（FSR 1、ArtCNN C4、Anime4K、カスタムモデ�
 利用できない機能は `UnsupportedError` になります（Dart API が `false` / `null` / 空リストを
 定めているものを除く）: HDR / EDR 出力モード、パックドアルファ動画、GPU アダプタ選択、
 出力・リソース・presenter の状態、診断とログ、字幕スタイルとメモリフォント、トラック単位の
-弾幕削除・有効化・オフセット、`open` の HTTP ヘッダーと開始位置、GIF とフレームのエクスポート、
-システムメディアコントロール。ブラウザに対応項目がない弾幕の調整項目（縁取り、影、
+弾幕削除・有効化・オフセット、`open` の HTTP ヘッダー、先読み・rewind バッファサイズ、GIF とフレームのエクスポート、
+`setMediaMetadata` と `setSystemMediaNavigation`。開始位置を指定すると `open` は `false` を返すので、
+後から seek してください。プレイヤーを作成できない場合（非対応ブラウザ、ランタイムに到達不可）、
+`ErikaVideoView` はエラー、または `errorBuilder` の返す Widget を表示します。ブラウザに対応項目がない弾幕の調整項目（縁取り、影、
 カスタムフォント、トラック間隔、重なり、数の上限）は無視されます。
 
 ## HarmonyOS Setup

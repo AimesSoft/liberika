@@ -366,9 +366,15 @@ WebCodecs `VideoDecoder` and `AudioDecoder`, `OffscreenCanvas` and WebGL2
 `play()` from a user gesture so the browser allows audio.
 
 The runtime is imported on first use from jsDelivr, pinned to
-`@aimessoft/liberika-web@0.3.9`, the version matching this package. A
-Content-Security-Policy must allow that script and `worker-src blob:`. To
-self-host, copy the npm package directory (`index.js`, `worker.js`, both `.wasm`
+`@aimessoft/liberika-web@0.3.9`, the version matching this package. Behind a
+Content-Security-Policy, the page needs the CDN origin in `script-src` (the
+module and the worker it starts) and in `connect-src` (the worker fetches two
+`.wasm` files from there), `'wasm-unsafe-eval'` in `script-src` to compile them,
+and `worker-src blob:` (a cross-origin runtime starts its worker through a
+same-origin blob). Media origins also need `connect-src` (add `blob:` for
+`blob:` URLs). A runtime served from your own origin needs only
+`script-src 'self' 'wasm-unsafe-eval'`, `connect-src 'self'` and
+`worker-src 'self'`. To self-host, copy the npm package directory (`index.js`, `worker.js`, both `.wasm`
 files and `licenses/`) into your `web/` folder and, before creating a player:
 
 ```dart
@@ -394,8 +400,11 @@ Not available, and reported with `UnsupportedError` (or `false` / `null` /
 empty where the Dart API already defines that): HDR and EDR output modes, packed
 alpha video, graphics adapter selection, output, resource and presenter status,
 diagnostics and logs, subtitle style and memory fonts, per-track danmaku
-removal, enabling and offsets, HTTP headers and start position on `open`, GIF
-and frame export, system media controls. Danmaku tuning options without a
+removal, enabling and offsets, HTTP headers, read-ahead and back-buffer sizes on `open`, GIF
+and frame export, `setMediaMetadata` and `setSystemMediaNavigation`. A start
+position makes `open` return `false`, so seek afterwards. If the player cannot be
+created (unsupported browser, unreachable runtime), `ErikaVideoView` shows the
+error, or what its `errorBuilder` returns. Danmaku tuning options without a
 browser counterpart (outline, shadow, custom font, track spacing, stacking and
 quantity limits) are ignored.
 

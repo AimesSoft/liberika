@@ -41,6 +41,9 @@ extension type _JsPlayer._(JSObject _) implements web.EventTarget {
   external JSPromise<JSAny?> destroy();
 }
 
+/// Relative URLs resolve against the document's `<base href>`, not the page.
+Uri get _documentBase => Uri.parse(web.document.baseURI);
+
 /// Turns a JS rejection into a [StateError] with the browser's message.
 Never _rethrow(Object error) {
   var message = '$error';
@@ -111,7 +114,7 @@ final class ErikaJsRuntime implements ErikaWebRuntime {
   Future<_PlayerClass> _load() {
     return _module ??= () async {
       final configured = ErikaWebOptions.runtimeUrl;
-      final url = Uri.base
+      final url = _documentBase
           .resolve(configured ?? ErikaWebOptions.defaultRuntimeUrl)
           .toString();
       try {
@@ -162,8 +165,9 @@ final class ErikaJsRuntime implements ErikaWebRuntime {
             _object(<String, Object?>{
               'canvas': canvas,
               if (ErikaWebOptions.workerUrl != null)
-                'workerURL':
-                    Uri.base.resolve(ErikaWebOptions.workerUrl!).toString(),
+                'workerURL': _documentBase
+                    .resolve(ErikaWebOptions.workerUrl!)
+                    .toString(),
             }),
           )
           .toDart,
@@ -194,12 +198,17 @@ final class _JsPlayerHandle implements ErikaWebPlayerHandle {
   final _JsPlayer _player;
   late final StreamController<ErikaWebSignal> _signals;
 
+  /// Bumped by every open, close and destroy so an open that is still
+  /// converting a blob: URL does not reach the runtime afterwards.
+  int _openToken = 0;
+
   @override
   final web.HTMLCanvasElement canvas;
 
   ErikaWebSignal _signal(String type, web.Event event) {
-    final detail =
-        event.isA<web.CustomEvent>() ? (event as web.CustomEvent).detail : null;
+    final detail = event.isA<web.CustomEvent>()
+        ? (event as web.CustomEvent).detail
+        : null;
     switch (type) {
       case 'timeupdate':
         return ErikaWebSignal(type, time: (detail as JSNumber?)?.toDartDouble);
@@ -238,14 +247,19 @@ final class _JsPlayerHandle implements ErikaWebPlayerHandle {
 
   @override
   Future<ErikaWebMediaInfo> open(String uri) async {
-    final absolute =
-        Uri.parse(uri).hasScheme ? uri : Uri.base.resolve(uri).toString();
+    final token = ++_openToken;
+    final absolute = Uri.parse(uri).hasScheme
+        ? uri
+        : _documentBase.resolve(uri).toString();
     final JSAny source;
     if (absolute.startsWith('blob:')) {
       // A blob: URL names a File/Blob the page holds; hand the runtime the
       // Blob itself so it reads it in chunks instead of over HTTP.
       final response = await _guard(web.window.fetch(absolute.toJS).toDart);
       source = await _guard(response.blob().toDart);
+      if (token != _openToken) {
+        throw StateError('The open request was superseded.');
+      }
     } else {
       source = absolute.toJS;
     }
@@ -253,7 +267,10 @@ final class _JsPlayerHandle implements ErikaWebPlayerHandle {
   }
 
   @override
-  Future<void> close() => _guard(_player.close().toDart);
+  Future<void> close() {
+    _openToken++;
+    return _guard(_player.close().toDart);
+  }
 
   @override
   Future<void> play() => _guard(_player.play().toDart);
@@ -282,7 +299,7 @@ final class _JsPlayerHandle implements ErikaWebPlayerHandle {
 
   @override
   Future<String> fetchText(String uri) async {
-    final absolute = Uri.base.resolve(uri).toString();
+    final absolute = _documentBase.resolve(uri).toString();
     final response = await _guard(web.window.fetch(absolute.toJS).toDart);
     if (!response.ok) {
       throw StateError('HTTP ${response.status} while fetching $uri');
@@ -300,10 +317,10 @@ final class _JsPlayerHandle implements ErikaWebPlayerHandle {
 
   @override
   Future<void> configureSubtitles({double? scale}) => _guard(
-        _player
-            .configureSubtitles(_object(<String, Object?>{'scale': scale}))
-            .toDart,
-      );
+    _player
+        .configureSubtitles(_object(<String, Object?>{'scale': scale}))
+        .toDart,
+  );
 
   @override
   Future<int> addDanmaku(String text) async =>
@@ -345,6 +362,7 @@ final class _JsPlayerHandle implements ErikaWebPlayerHandle {
 
   @override
   Future<void> destroy() async {
+    _openToken++;
     try {
       await _guard(_player.destroy().toDart);
     } finally {
