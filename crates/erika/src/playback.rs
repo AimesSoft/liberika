@@ -20,7 +20,7 @@ use crate::ffmpeg::{
     DoviRejectReason, FfmpegError, Frame, OwnedCodecParameters, PcmAudioFrame, PcmFormat,
     StreamSelection, SubtitleDecoder,
 };
-use crate::source::{self, source_from_uri_with_hint, source_from_uri_with_options};
+use crate::source::{self, source_from_uri_with_hint, source_from_uri_with_proxy};
 use crate::subtitle::{
     DecodedSubtitleFrame, SubtitleFontAttachment, SubtitleTrackConfig, SubtitleTrackSource,
 };
@@ -1031,12 +1031,13 @@ impl PlaybackSession {
         cancellation: Option<crate::source::ColdOpenCancellation>,
     ) -> Result<Self> {
         let queue_limits = PlaybackQueueLimits::for_request(request);
-        let mut source = source_from_uri_with_options(
+        let mut source = source_from_uri_with_proxy(
             &request.uri,
             request.source_hint,
             request.http_headers.clone(),
             request.http_read_ahead_bytes,
             request.http_back_buffer_bytes,
+            request.http_proxy.as_deref(),
         )?;
         source.set_cold_open_cancellation(cancellation);
         let mut demuxer = Demuxer::open_source(source)?;
@@ -7198,6 +7199,7 @@ mod tests {
             http_headers: Vec::new(),
             http_read_ahead_bytes: None,
             http_back_buffer_bytes: None,
+            http_proxy: None,
             start_position: None,
         };
         let config = PlaybackSessionConfig {
@@ -9435,6 +9437,7 @@ mod tests {
             http_headers: Vec::new(),
             http_read_ahead_bytes: None,
             http_back_buffer_bytes: None,
+            http_proxy: None,
             start_position: None,
         };
         let config = PlaybackSessionConfig {

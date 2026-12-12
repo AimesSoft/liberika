@@ -1320,6 +1320,30 @@ class ErikaPlayer {
     return _requireActiveAfter(player);
   }
 
+  /// The trimmed proxy, or null when blank. Throws [ArgumentError] unless it
+  /// looks like `http://host[:port]`; native code checks it in full.
+  @visibleForTesting
+  static String? validateHttpProxy(String? httpProxy) {
+    final value = httpProxy?.trim();
+    if (value == null || value.isEmpty) {
+      return null;
+    }
+    // The error never includes the value: it may hold credentials.
+    if (!_httpProxyPattern.hasMatch(value)) {
+      throw ArgumentError(
+        'must be an http://host:port proxy, without credentials, '
+        'path or any other scheme',
+        'httpProxy',
+      );
+    }
+    return value;
+  }
+
+  static final RegExp _httpProxyPattern = RegExp(
+    r'^http://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.-]+)(:[0-9]{1,5})?/?$',
+    caseSensitive: false,
+  );
+
   /// Opens [uri] for playback.
   ///
   /// [httpReadAheadBytes] overrides the HTTP(S) read-ahead window for this
@@ -1331,6 +1355,11 @@ class ErikaPlayer {
   /// without a network request. Null or zero uses the native 16 MiB default.
   /// Size it from the bitrate for high-bitrate media (a -10 s skip at 71 Mbps
   /// covers ~89 MB). Local files ignore the value.
+  ///
+  /// [httpProxy] sends this open's HTTP(S) requests through an
+  /// `http://host:port` proxy; loopback hosts are never proxied. Null or blank
+  /// uses the `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables.
+  ///
   /// [startPosition] opens the media there instead of at its start: the
   /// engine seeks before presenting, so the first frame shown is the one at
   /// that position. Returns whether this native library takes it (false: the
@@ -1340,9 +1369,11 @@ class ErikaPlayer {
     Map<String, String>? httpHeaders,
     int? httpReadAheadBytes,
     int? httpBackBufferBytes,
+    String? httpProxy,
     ErikaMediaMetadata? metadata,
     Duration? startPosition,
   }) async {
+    final proxy = validateHttpProxy(httpProxy);
     if (httpReadAheadBytes != null && httpReadAheadBytes < 0) {
       throw ArgumentError.value(
         httpReadAheadBytes,
@@ -1367,6 +1398,7 @@ class ErikaPlayer {
         'httpReadAheadBytes': httpReadAheadBytes,
       if (httpBackBufferBytes != null && httpBackBufferBytes > 0)
         'httpBackBufferBytes': httpBackBufferBytes,
+      if (proxy != null) 'httpProxy': proxy,
       'metadata': metadata?.toMap(),
     };
     var startTaken = startPosition == null || startPosition <= Duration.zero;

@@ -66,6 +66,7 @@ await player.open(
   httpHeaders: {'Referer': 'https://example.com/'},
   httpReadAheadBytes: 16 << 20, // 先読みウィンドウ、既定 2 MiB
   httpBackBufferBytes: 64 << 20, // 巻き戻し用に残す再生済みデータ、既定 16 MiB
+  httpProxy: 'http://127.0.0.1:7890', // 任意。ローカルホストは通さない
 );
 ```
 

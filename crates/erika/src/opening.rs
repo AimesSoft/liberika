@@ -11,7 +11,7 @@ use erika_ffmpeg_sys as sys;
 
 use crate::core::{MediaRequest, TrackKind};
 use crate::ffmpeg::{DecoderOutputFrame, Demuxer, Frame, StreamSelection};
-use crate::source::source_from_uri_with_options;
+use crate::source::source_from_uri_with_proxy;
 
 /// Frames are measured at this size, which is plenty for averages.
 const WIDTH: i32 = 64;
@@ -53,7 +53,8 @@ pub fn opening_profile(
 /// second. Returns an error if `seconds` or `per_second` is non-finite.
 ///
 /// Honors `request.uri`, `request.source_hint`, `request.http_headers`,
-/// `request.http_read_ahead_bytes`, and `request.http_back_buffer_bytes`
+/// `request.http_read_ahead_bytes`, `request.http_back_buffer_bytes`, and
+/// `request.http_proxy`
 /// (`http_*` fields only apply to HTTP(S) sources and are ignored for non-HTTP
 /// sources). Always samples from the beginning of the video
 /// (`request.start_position` is ignored).
@@ -70,12 +71,13 @@ pub fn opening_profile_with_request(
     }
     let seconds = seconds.clamp(0.5, 60.0);
     let interval = 1.0 / per_second.clamp(0.5, 30.0);
-    let source = source_from_uri_with_options(
+    let source = source_from_uri_with_proxy(
         &request.uri,
         request.source_hint,
         request.http_headers.clone(),
         request.http_read_ahead_bytes,
         request.http_back_buffer_bytes,
+        request.http_proxy.as_deref(),
     )
     .map_err(|error| error.to_string())?;
     let mut demuxer = Demuxer::open_source(source).map_err(|error| error.to_string())?;

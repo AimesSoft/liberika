@@ -64,6 +64,7 @@ await player.open(
   httpHeaders: {'Referer': 'https://example.com/'},
   httpReadAheadBytes: 16 << 20, // 预读窗口，默认 2 MiB
   httpBackBufferBytes: 64 << 20, // 为回退保留的已播放数据，默认 16 MiB
+  httpProxy: 'http://127.0.0.1:7890', // 可选；本机地址不走代理
 );
 ```
 

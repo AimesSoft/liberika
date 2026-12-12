@@ -4,6 +4,13 @@
 
 ## Unreleased
 
+### HTTP sources
+
+- An open can send its HTTP(S) requests through an `http://host:port` proxy
+  (`ErikaOpenOptions.http_proxy`, the `httpProxy` JSON argument,
+  `ErikaPlayer.open(httpProxy:)`, ArkTS `ErikaOpenOptions.httpProxy`). Loopback
+  hosts are never proxied.
+
 ## 0.3.9 - 2026-12-09
 
 ### Windows

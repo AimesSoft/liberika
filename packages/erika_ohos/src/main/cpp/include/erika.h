@@ -66,14 +66,27 @@ typedef struct ErikaHttpHeader {
  * start_position_micros opens the media there instead of at its start: the
  * engine seeks before presenting, so the first frame shown is the one at that
  * position; 0 opens at the start (it was the first reserved slot, so callers
- * that zero the struct keep opening at the start). */
+ * that zero the struct keep opening at the start). http_proxy sends HTTP(S)
+ * media requests through an "http://host:port" proxy (no authentication;
+ * https origins use CONNECT; loopback hosts are never proxied); NULL or ""
+ * keeps the default, which follows HTTP_PROXY / HTTPS_PROXY / ALL_PROXY /
+ * NO_PROXY. Any other scheme fails the open with a message that says so. It
+ * took the last reserved slot and keeps its 8 bytes on every target (32-bit
+ * targets add 4 bytes of padding), so callers that zero the struct keep the
+ * default and the struct layout is unchanged. */
 typedef struct ErikaOpenOptions {
   const ErikaHttpHeader *headers;
   uintptr_t header_count;
   uint64_t http_read_ahead_bytes;
   uint64_t http_back_buffer_bytes;
   uint64_t start_position_micros;
-  uint64_t reserved[1];
+  const char *http_proxy;
+#if UINTPTR_MAX == 0xffffffffu
+  /* Keeps the proxy slot 8 bytes (the size of the reserved slot it replaced)
+   * on 32-bit targets, so the struct size and offsets match older callers and
+   * libraries there too. Must be zero. */
+  uint32_t http_proxy_padding;
+#endif
 } ErikaOpenOptions;
 
 /* Headless GIF export. Times are milliseconds. The function is synchronous;

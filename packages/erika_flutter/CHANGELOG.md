@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `ErikaPlayer.open(httpProxy: 'http://host:port')` sends that open's HTTP(S)
+  requests through a proxy. Loopback hosts are never proxied.
+
 ## 0.3.9 - 2026-12-09
 
 - Windows hosts can list GPUs with `ErikaPlayer.graphicsAdapters()` and choose

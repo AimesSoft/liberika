@@ -973,13 +973,18 @@ unsafe fn invoke_presenter(
             let uri_c = c_string(uri, "uri")?;
             arm_owned_fd_for_source(owned_fd, uri)?;
             let headers = c_http_headers(args)?;
+            let http_proxy = crate::presenter_json::optional_http_proxy(args)?;
             let options = ErikaOpenOptions {
                 headers: headers.as_ptr(),
                 header_count: headers.len(),
                 http_read_ahead_bytes: optional_open_byte_count(args, "httpReadAheadBytes")?,
                 http_back_buffer_bytes: optional_open_byte_count(args, "httpBackBufferBytes")?,
                 start_position_micros: optional_open_byte_count(args, "startPositionMicros")?,
-                reserved: [0; 1],
+                http_proxy: http_proxy
+                    .as_ref()
+                    .map_or(ptr::null(), |proxy| proxy.as_ptr()),
+                #[cfg(target_pointer_width = "32")]
+                http_proxy_padding: 0,
             };
             let status = unsafe {
                 erika_presenter_open_with_options_cancellable(

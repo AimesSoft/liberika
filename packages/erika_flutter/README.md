@@ -65,6 +65,7 @@ await player.open(
   httpHeaders: {'Referer': 'https://example.com/'},
   httpReadAheadBytes: 16 << 20, // read-ahead window, default 2 MiB
   httpBackBufferBytes: 64 << 20, // played data kept for rewinds, default 16 MiB
+  httpProxy: 'http://127.0.0.1:7890', // optional; loopback hosts skip it
 );
 ```
 

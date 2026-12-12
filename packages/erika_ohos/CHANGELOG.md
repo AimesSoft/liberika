@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `ErikaOpenOptions.httpProxy` (`'http://host:port'`) sends an open's HTTP(S)
+  requests through a proxy. Loopback hosts are never proxied.
+
 ## 0.3.9 - 2026-12-09
 
 - The ArkTS SDK covers playback, subtitles, danmaku, export and diagnostics,
