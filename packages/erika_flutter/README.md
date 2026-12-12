@@ -16,15 +16,7 @@ remain monochrome. Version 0.3.7 adds Bilibili mode 7 positioning, linear motion
 duration and alpha fades, plus the Linux archives described below. Rotation,
 multiline mode 7 and modes 8 / 9 remain unsupported.
 
-Version 0.3.8 adds Windows D3D11 screenshots, cancels superseded HTTP opens on
-Windows and macOS, reports native playback and open errors on Apple platforms,
-and resumes stalled HTTP reads. Version 0.3.9 adds Windows GPU selection (see
-Windows Setup) and brings `invokeJson`, `getDiagnosticsSnapshot` and `getLogs`
-to Windows; `chapters()`, `containerInfo()`, `trackSelection()`,
-`getSubtitleDelay()` and `sendDanmaku(text)` work on every platform, and
-screenshots can include danmaku (see Output Mode). Exiting or replacing media
-interrupts a pending HTTP open on every platform, and seeking past 2 GiB works
-on origins that reject large bounded Ranges.
+For the changes in 0.3.8 and 0.3.9, see the [changelog](CHANGELOG.md).
 
 The plugin keeps Dart out of the hot path:
 
@@ -566,9 +558,8 @@ What it returns depends on the platform:
 - Windows D3D11 (since 0.3.8): SDR PNG, at the attached surface's size by
   default.
 
-Since 0.3.9, `includeDanmaku: true` adds danmaku to the native capture on every
-platform. It needs the matching native runtime; an older one returns the frame
-without danmaku. Pass a size so Apple platforms take the native path:
+`includeDanmaku: true` adds danmaku to the native capture. Pass a size so Apple
+platforms take the native path:
 
 ```dart
 final bytes = await player.screenshot(

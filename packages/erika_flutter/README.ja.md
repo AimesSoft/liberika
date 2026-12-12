@@ -14,14 +14,7 @@ liberika メディア再生エンジン向けの Flutter plugin です。
 字幕 Emoji は単色のままです。0.3.7 は Bilibili mode 7 の位置、直線移動、時間、alpha 変化と
 下記の Linux 配布物を追加しました。mode 7 の回転・複数行、mode 8 / 9 は非対応です。
 
-0.3.8 は Windows D3D11 のスクリーンショットを追加し、Windows と macOS では置き換えられた
-HTTP オープンをキャンセルし、Apple platform ではネイティブの再生・オープンエラーを報告し、
-停止した HTTP 読み込みを再開します。0.3.9 は Windows の GPU 選択（Windows Setup 参照）を追加し、
-Windows でも `invokeJson`、`getDiagnosticsSnapshot`、`getLogs` を使えるようにしました。
-`chapters()`、`containerInfo()`、`trackSelection()`、`getSubtitleDelay()`、`sendDanmaku(text)`
-はすべての platform で使え、スクリーンショットに弾幕も含められます（Output Mode 参照）。メディアの終了や差し替えでは
-すべての platform で完了していない HTTP オープンを中断し、大きな有界 Range を拒否する HTTP
-オリジンでも 2 GiB を超える位置へシークできます。
+0.3.8 と 0.3.9 の変更点は [CHANGELOG](CHANGELOG.md)（英語）を参照してください。
 
 この plugin は Dart を hot path から外します。
 
@@ -425,8 +418,7 @@ capture し、display が Apple EDR / Android extended-linear の場合も SDR �
 - Linux: raw RGBA8。サイズ未指定時は 1280x720 です。
 - Windows D3D11（0.3.8 以降）: SDR PNG。既定は attach 済み surface のサイズです。
 
-0.3.9 以降、すべての platform で `includeDanmaku: true` を指定すると native capture に danmaku
-を含めます。対応する native runtime が必要で、古い runtime では danmaku なしの frame を返します。
+`includeDanmaku: true` を指定すると native capture に danmaku を含めます。
 Apple platform で native path を通すにはサイズを指定してください。
 
 ```dart

@@ -13,12 +13,7 @@ liberika 媒体播放引擎的 Flutter plugin。
 字幕 Emoji 仍为单色。0.3.7 新增 Bilibili mode 7 的定位、直线运动、时长及透明度渐变，
 并提供下述 Linux 预编译包；mode 7 旋转、多行及 mode 8 / 9 尚不支持。
 
-0.3.8 新增 Windows D3D11 截图；Windows 与 macOS 会取消已被取代的 HTTP 打开，Apple 平台
-会上报原生播放与打开错误，HTTP 读取停滞后可以恢复。0.3.9 新增 Windows GPU 选择（见
-Windows Setup），Windows 也支持 `invokeJson`、`getDiagnosticsSnapshot` 和 `getLogs`；
-`chapters()`、`containerInfo()`、`trackSelection()`、`getSubtitleDelay()` 与 `sendDanmaku(text)`
-在所有平台可用，截图也可包含弹幕（见 Output Mode）。退出或替换媒体时，各平台都会中断仍在
-进行中的 HTTP 打开；对拒绝大范围有界 Range 的源，seek 到 2 GiB 之后也能正常进行。
+0.3.8 与 0.3.9 的变化见 [CHANGELOG](CHANGELOG.md)（英文）。
 
 插件让 Dart 不进入热路径：
 
@@ -401,8 +396,7 @@ Apple EDR 或 Android extended-linear 也一样。返回内容因平台而异：
 - Linux：原始 RGBA8，未指定尺寸时为 1280x720。
 - Windows D3D11（自 0.3.8 起）：SDR PNG，默认使用已 attach 的 surface 尺寸。
 
-自 0.3.9 起，各平台传 `includeDanmaku: true` 可在原生截图中加入弹幕；需要配套的原生运行库，
-旧版运行库返回的截图不含弹幕。传入尺寸可让 Apple 平台走原生路径：
+传 `includeDanmaku: true` 可在原生截图中加入弹幕。传入尺寸可让 Apple 平台走原生路径：
 
 ```dart
 final bytes = await player.screenshot(
