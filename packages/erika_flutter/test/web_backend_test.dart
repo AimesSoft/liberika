@@ -718,6 +718,18 @@ void main() {
     expect(handle.calls, isEmpty);
   });
 
+  test('open rejects an HTTP proxy', () async {
+    await expectLater(
+      backend.invokeMethod<void>('open', <String, Object?>{
+        'playerId': id,
+        'uri': 'a.mp4',
+        'httpProxy': 'http://127.0.0.1:7890',
+      }),
+      throwsUnsupportedError,
+    );
+    expect(handle.calls, isEmpty);
+  });
+
   test('dispose destroys the player and forgets the id', () async {
     await call<void>('dispose');
     await pumpEventQueue();

@@ -648,6 +648,11 @@ class _Session {
         'itself (for example a signed URL) or a blob: URL.',
       );
     }
+    if (args['httpProxy'] != null) {
+      throw UnsupportedError(
+        'httpProxy is not available on Web: requests go through the browser.',
+      );
+    }
     for (final key in <String>['httpReadAheadBytes', 'httpBackBufferBytes']) {
       final value = args[key];
       if (value is num && value > 0) {
