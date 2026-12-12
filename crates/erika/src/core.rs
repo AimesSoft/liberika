@@ -176,6 +176,11 @@ pub struct MediaRequest {
     /// retains behind the reader. `None` uses the 16 MiB engine default
     /// (`HTTP_CACHE_RETAIN_BYTES`).
     pub http_back_buffer_bytes: Option<u64>,
+    /// Explicit `http://host:port` proxy for HTTP(S) playback (`https` origins
+    /// go through `CONNECT`). `None` keeps the default: the environment's
+    /// `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`. Loopback hosts
+    /// are never proxied. Validated when the media is opened.
+    pub http_proxy: Option<String>,
     /// Where the media opens: the engine seeks there before its worker starts,
     /// so the first frame presented is the one at this position, not the
     /// media's first. `None` (or zero, or past the end) opens at the start.
@@ -200,6 +205,7 @@ impl std::fmt::Debug for MediaRequest {
             )
             .field("http_read_ahead_bytes", &self.http_read_ahead_bytes)
             .field("http_back_buffer_bytes", &self.http_back_buffer_bytes)
+            .field("http_proxy", &self.http_proxy.as_ref().map(|_| "REDACTED"))
             .finish()
     }
 }
@@ -212,6 +218,7 @@ impl MediaRequest {
             http_headers: Vec::new(),
             http_read_ahead_bytes: None,
             http_back_buffer_bytes: None,
+            http_proxy: None,
             start_position: None,
         }
     }
@@ -251,6 +258,23 @@ impl MediaRequest {
     /// default budget; `Some(0)` is normalized to `None`.
     pub fn map_http_back_buffer_bytes(mut self, back_buffer_bytes: Option<u64>) -> Self {
         self.http_back_buffer_bytes = back_buffer_bytes.filter(|bytes| *bytes > 0);
+        self
+    }
+
+    /// Sends HTTP(S) requests through an `http://host:port` proxy. Only
+    /// meaningful for HTTP(S) sources; other source kinds ignore it. An empty
+    /// (or blank) string is treated as `None`. The value is validated when the
+    /// media is opened, which fails for anything but an `http://` proxy.
+    pub fn with_http_proxy(self, proxy: impl Into<String>) -> Self {
+        self.map_http_proxy(Some(proxy.into()))
+    }
+
+    /// Same as [`Self::with_http_proxy`] but `None` keeps the default
+    /// (environment) proxy behaviour.
+    pub fn map_http_proxy(mut self, proxy: Option<String>) -> Self {
+        self.http_proxy = proxy
+            .map(|proxy| proxy.trim().to_string())
+            .filter(|proxy| !proxy.is_empty());
         self
     }
 }
@@ -4042,6 +4066,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn media_request_normalizes_http_proxy() {
+        let debug = format!(
+            "{:?}",
+            MediaRequest::new("http://a/b").with_http_proxy("http://user:s3cret@proxy.local:80")
+        );
+        assert!(
+            !debug.contains("s3cret") && !debug.contains("proxy.local"),
+            "{debug}"
+        );
+        assert!(debug.contains("REDACTED"), "{debug}");
+        assert_eq!(MediaRequest::new("http://a/b").http_proxy, None);
+        assert_eq!(
+            MediaRequest::new("http://a/b")
+                .with_http_proxy("  http://127.0.0.1:7890 ")
+                .http_proxy
+                .as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        for unset in [None, Some(String::new()), Some("   ".to_string())] {
+            assert_eq!(
+                MediaRequest::new("http://a/b")
+                    .with_http_proxy("http://127.0.0.1:7890")
+                    .map_http_proxy(unset)
+                    .http_proxy,
+                None
+            );
+        }
+    }
+
+    #[test]
     fn media_request_normalizes_http_read_ahead_defaults() {
         assert_eq!(
             MediaRequest::new("https://example.invalid/video.mp4")
@@ -5146,6 +5200,7 @@ mod tests {
             http_headers: Vec::new(),
             http_read_ahead_bytes: None,
             http_back_buffer_bytes: None,
+            http_proxy: None,
             start_position: None,
         };
         let mut engine = VideoPlaybackEngine::open(

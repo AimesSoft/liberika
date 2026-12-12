@@ -150,5 +150,10 @@ without a network request; size it from the bitrate for high-bitrate media (a
 -10 s skip at 71 Mbps covers ~89 MB). These options are ignored for local
 files.
 
+`httpProxy: 'http://127.0.0.1:7890'` sends that open's HTTP(S) requests through
+a proxy: no authentication, `https` through `CONNECT`, loopback hosts never
+proxied, any other scheme fails the open. Omitted or blank follows
+`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`.
+
 The package is licensed under MPL-2.0. See `THIRD_PARTY_NOTICES.md` for the
 licenses of the bundled native dependencies.

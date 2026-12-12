@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+### HTTP ソース
+
+- 1 回の open の HTTP(S) リクエストを `http://host:port` プロキシ経由にできます
+  （`ErikaOpenOptions.http_proxy`、JSON 引数 `httpProxy`、`ErikaPlayer.open(httpProxy:)`、
+  ArkTS の `ErikaOpenOptions.httpProxy`）。ループバックのホストはプロキシを通りません。
+
 ## 0.3.9 - 2026-12-09
 
 ### Windows

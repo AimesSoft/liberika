@@ -126,4 +126,6 @@ this.player.open('https://example.com/video.mp4', {
 
 ヘッダーは HEAD、Range GET、先読みリクエストに使われます。正の `httpReadAheadBytes` は `ERIKA_HTTP_READAHEAD_BYTES` を上書きし、ゼロまたは省略時は環境変数、未設定なら既定の 2 MiB を使います。正の `httpBackBufferBytes` は巻き戻し用キャッシュの既定値 16 MiB を上書きします。再生済みデータがキャッシュ内にあればネットワークを使わず巻き戻せます。高ビットレートのメディアではビットレートに応じて設定してください（71 Mbps で 10 秒戻すには約 89 MB）。ローカルファイルではこれらのオプションは無視されます。
 
+`httpProxy: 'http://127.0.0.1:7890'` を指定すると、その open の HTTP(S) リクエストをプロキシ経由にします。認証は非対応、`https` は `CONNECT` 経由、ループバックは常に直接接続、他のスキームは open を失敗させます。省略または空白なら `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` に従います。
+
 このパッケージは MPL-2.0 で提供されます。同梱のネイティブ依存関係のライセンスは `THIRD_PARTY_NOTICES.md` を参照してください。

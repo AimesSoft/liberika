@@ -278,7 +278,11 @@ typedef struct ErikaOpenOptions {
   uintptr_t header_count;
   uint64_t http_read_ahead_bytes;   /* 0 = 環境変数、なければ 2 MiB */
   uint64_t http_back_buffer_bytes;  /* 0 = 16 MiB のリワインドバジェット */
-  uint64_t reserved[2];             /* ゼロでなければなりません */
+  uint64_t start_position_micros;   /* 0 = 先頭から開く */
+  const char *http_proxy;           /* NULL または "" = 環境変数のプロキシ、それ以外は http://host:port */
+#if UINTPTR_MAX == 0xffffffffu
+  uint32_t http_proxy_padding;      /* 32 ビットのみ、ゼロでなければなりません */
+#endif
 } ErikaOpenOptions;
 ```
 

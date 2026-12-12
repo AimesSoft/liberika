@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+### HTTP 来源
+
+- 单次打开的 HTTP(S) 请求可以经 `http://host:port` 代理发出（`ErikaOpenOptions.http_proxy`、
+  JSON 参数 `httpProxy`、`ErikaPlayer.open(httpProxy:)`、ArkTS 的 `ErikaOpenOptions.httpProxy`）。
+  回环地址不走代理。
+
 ## 0.3.9 - 2026-12-09
 
 ### Windows

@@ -400,14 +400,24 @@ private struct ErikaHttpHeader {
 
 /// Mirrors the C `ErikaOpenOptions`: headers plus per-request tuning.
 /// `httpReadAheadBytes` of 0 uses the environment override, then 2 MiB;
-/// `httpBackBufferBytes` of 0 uses the 16 MiB rewind-budget default.
+/// `httpBackBufferBytes` of 0 uses the 16 MiB rewind-budget default;
+/// `httpProxy` nil keeps the environment's proxy.
 private struct ErikaOpenOptions {
   var headers: UnsafeRawPointer?
   var headerCount: UInt = 0
   var httpReadAheadBytes: UInt64 = 0
   var httpBackBufferBytes: UInt64 = 0
   var startPositionMicros: UInt64 = 0
-  var reserved: UInt64 = 0
+  /// `http://host:port` proxy for HTTP(S) media; nil keeps the environment's.
+  var httpProxy: UnsafePointer<CChar>? = nil
+}
+
+/// Runs `body` with `proxy` as a C string, or nil when it is empty (unset).
+private func withOptionalProxyCString<T>(
+  _ proxy: String, _ body: (UnsafePointer<CChar>?) throws -> T
+) rethrows -> T {
+  if proxy.isEmpty { return try body(nil) }
+  return try proxy.withCString { try body($0) }
 }
 
 private struct ErikaGifExportOptionsC {
@@ -636,7 +646,7 @@ private enum ErikaPluginError: Error, CustomStringConvertible {
     case .httpHeadersUnsupported:
       return "The loaded Erika native library does not export erika_presenter_open_with_headers, so httpHeaders cannot be applied. Update the bundled native library (a prebuilt from 0.1.3 or earlier predates HTTP header support)."
     case .openOptionsUnsupported:
-      return "The loaded Erika native library does not export erika_presenter_open_with_options, so httpReadAheadBytes / httpBackBufferBytes cannot be applied. Update the bundled native library (a prebuilt from 0.1.7 or earlier predates open options support)."
+      return "The loaded Erika native library does not export erika_presenter_open_with_options, so httpReadAheadBytes / httpBackBufferBytes / httpProxy cannot be applied. Update the bundled native library (a prebuilt from 0.1.7 or earlier predates open options support)."
     case .invalidArguments(let message):
       return message
     case .playerNotFound(let playerId):
@@ -987,17 +997,19 @@ private final class ErikaNativeLibrary {
 
   func withOpenOptions<T>(
     headers: [String: String], readAhead: UInt64, backBuffer: UInt64,
-    startPositionMicros: UInt64, body: (UnsafeRawPointer) throws -> T
+    startPositionMicros: UInt64, httpProxy: String = "", body: (UnsafeRawPointer) throws -> T
   ) rethrows -> T {
     let pairs = headers.map { (strdup($0.key), strdup($0.value)) }
     defer { pairs.forEach { free($0.0); free($0.1) } }
     let encoded = pairs.map { ErikaHttpHeader(name: $0.0, value: $0.1) }
     return try encoded.withUnsafeBufferPointer { buffer in
-      var options = ErikaOpenOptions(
-        headers: buffer.baseAddress.map(UnsafeRawPointer.init), headerCount: UInt(encoded.count),
-        httpReadAheadBytes: readAhead, httpBackBufferBytes: backBuffer,
-        startPositionMicros: startPositionMicros)
-      return try withUnsafePointer(to: &options) { try body(UnsafeRawPointer($0)) }
+      try withOptionalProxyCString(httpProxy) { proxyPtr in
+        var options = ErikaOpenOptions(
+          headers: buffer.baseAddress.map(UnsafeRawPointer.init), headerCount: UInt(encoded.count),
+          httpReadAheadBytes: readAhead, httpBackBufferBytes: backBuffer,
+          startPositionMicros: startPositionMicros, httpProxy: proxyPtr)
+        return try withUnsafePointer(to: &options) { try body(UnsafeRawPointer($0)) }
+      }
     }
   }
 
@@ -1487,7 +1499,7 @@ private final class ErikaPlayerHost {
   /// all accepted commands have drained. No join or main.sync is necessary.
   func validateOpenBeforeReplacement(
     uri: String, headers: [String: String], readAhead: UInt64, backBuffer: UInt64,
-    startPositionMicros: UInt64
+    startPositionMicros: UInt64, httpProxy: String = ""
   ) throws {
     precondition(Thread.isMainThread)
     guard !uri.utf8.contains(0), !headers.contains(where: { $0.key.utf8.contains(0) || $0.value.utf8.contains(0) }) else {
@@ -1496,7 +1508,7 @@ private final class ErikaPlayerHost {
     guard let library = ErikaNativeLibrary.shared, library.supportsColdOpen,
       let validate = library.validateOpen else { return }
     try library.withOpenOptions(headers: headers, readAhead: readAhead, backBuffer: backBuffer,
-        startPositionMicros: startPositionMicros) { optionsPtr in
+        startPositionMicros: startPositionMicros, httpProxy: httpProxy) { optionsPtr in
       let status = uri.withCString { validate($0, optionsPtr) }
       if status != 0 {
         throw ErikaPluginError.erikaStatus("open", status, library.currentEventMessage())
@@ -1651,6 +1663,7 @@ private final class ErikaPlayerHost {
     httpReadAheadBytes: UInt64 = 0,
     httpBackBufferBytes: UInt64 = 0,
     startPositionMicros: UInt64 = 0,
+    httpProxy: String = "",
     coldOpenTicket: ErikaColdOpenTicket? = nil
   ) throws {
     playbackState = 0
@@ -1664,7 +1677,7 @@ private final class ErikaPlayerHost {
     }
     try withNativeCall {
       try uri.withCString { cString in
-        guard startPositionMicros > 0 || coldOpenTicket != nil || !httpHeaders.isEmpty || httpReadAheadBytes > 0 || httpBackBufferBytes > 0 else {
+        guard startPositionMicros > 0 || coldOpenTicket != nil || !httpHeaders.isEmpty || httpReadAheadBytes > 0 || httpBackBufferBytes > 0 || !httpProxy.isEmpty else {
           try check(library.open(handle, cString), operation: "open", captureNativeDetail: true)
           return
         }
@@ -1673,7 +1686,8 @@ private final class ErikaPlayerHost {
         // into an opaque 403, and swallowing them hides a stale kernel.
         if let openWithOptions = library.openWithOptions {
           try library.withOpenOptions(headers: httpHeaders, readAhead: httpReadAheadBytes,
-              backBuffer: httpBackBufferBytes, startPositionMicros: startPositionMicros) { optionsPtr in
+              backBuffer: httpBackBufferBytes, startPositionMicros: startPositionMicros,
+              httpProxy: httpProxy) { optionsPtr in
             if let ticket = coldOpenTicket, let cancellableOpen = library.cancellableOpen {
               try check(cancellableOpen(handle, cString, optionsPtr, ticket.handle), operation: "open", captureNativeDetail: true)
             } else {
@@ -1682,7 +1696,7 @@ private final class ErikaPlayerHost {
           }
           return
         }
-        if httpReadAheadBytes > 0 || httpBackBufferBytes > 0 {
+        if httpReadAheadBytes > 0 || httpBackBufferBytes > 0 || !httpProxy.isEmpty {
           throw ErikaPluginError.openOptionsUnsupported
         }
         // Never fall back to the headerless entry point here: silently dropping
@@ -3570,8 +3584,12 @@ public final class ErikaFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHan
         let readAhead = try optionalReadAheadBytes(args["httpReadAheadBytes"])
         let backBuffer = try optionalBackBufferBytes(args["httpBackBufferBytes"])
         let startPositionMicros = UInt64(clamping: int64Value(args["startPositionMicros"]) ?? 0)
+        let httpProxy = (args["httpProxy"] as? String) ?? ""
+        guard !httpProxy.utf8.contains(0) else {
+          throw ErikaPluginError.invalidArguments("httpProxy cannot contain NUL.")
+        }
         try host.validateOpenBeforeReplacement(uri: uri, headers: headers, readAhead: readAhead,
-          backBuffer: backBuffer, startPositionMicros: startPositionMicros)
+          backBuffer: backBuffer, startPositionMicros: startPositionMicros, httpProxy: httpProxy)
         if let metadata = args["metadata"] as? [String: Any] {
           try applyMediaMetadata(metadata, to: host)
         } else {
@@ -3581,12 +3599,12 @@ public final class ErikaFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHan
         operations.append {
           [
             host, argument1 = uri, argument2 = headers, argument3 = readAhead,
-            argument4 = backBuffer, coldOpenTicket, startPositionMicros
+            argument4 = backBuffer, coldOpenTicket, startPositionMicros, httpProxy
           ] in
           try host.open(
             uri: argument1, httpHeaders: argument2, httpReadAheadBytes: argument3,
             httpBackBufferBytes: argument4, startPositionMicros: startPositionMicros,
-            coldOpenTicket: coldOpenTicket);
+            httpProxy: httpProxy, coldOpenTicket: coldOpenTicket);
           return call.method == "openWithStartPosition" ? true : nil
         }
         host.enqueue(operations: operations, result: result, label: call.method)
