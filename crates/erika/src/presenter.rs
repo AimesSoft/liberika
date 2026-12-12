@@ -37,10 +37,10 @@ use crate::core::{
 };
 use crate::danmaku::{
     DANMAKU_DEBUG_BUCKETS, DanmakuColor, DanmakuConfigChange, DanmakuDebugBucket,
-    DanmakuFontSelection, DanmakuItem, DanmakuLayoutConfig, DanmakuMode, DanmakuPreparedStats,
-    DanmakuRenderPlan, DanmakuSession, DanmakuTextRasterizer, DanmakuTimeline, DanmakuTrackInfo,
-    DanmakuTrackSource, DanmakuViewport, DfmLayoutEngine, DfmPreparedLayout,
-    scroll_duration_for_viewport,
+    DanmakuFontSelection, DanmakuFrameLayout, DanmakuItem, DanmakuLayoutConfig, DanmakuMode,
+    DanmakuPreparedStats, DanmakuRenderPlan, DanmakuSession, DanmakuTextRasterizer,
+    DanmakuTimeline, DanmakuTrackInfo, DanmakuTrackSource, DanmakuViewport, DfmLayoutEngine,
+    DfmPreparedLayout, scroll_duration_for_viewport,
 };
 use crate::debug_hud::{DebugHud, DebugHudSnapshot};
 use crate::ffmpeg::DecoderBackend;
@@ -352,6 +352,10 @@ pub struct PresenterRuntime {
     current_overlay: Option<CurrentOverlay>,
     debug_hud: DebugHud,
     current_danmaku: Option<DanmakuRenderPlan>,
+    /// Whether danmaku is composited into the frames this presenter renders and
+    /// exports. Off, a host paints [`PresenterRuntime::danmaku_frame_layout`]
+    /// itself; planning, glyph atlases and windows keep running either way.
+    danmaku_composited: bool,
     current_danmaku_prepared: Option<CurrentDanmakuPrepared>,
     capture_danmaku: Option<CaptureDanmakuState>,
     /// Danmaku viewport of the latest native texture export, used for
@@ -859,6 +863,7 @@ impl PresenterRuntime {
             current_overlay: None,
             debug_hud: DebugHud::new(),
             current_danmaku: None,
+            danmaku_composited: true,
             current_danmaku_prepared: None,
             capture_danmaku: None,
             export_danmaku_viewport: None,
@@ -1573,6 +1578,11 @@ impl PresenterRuntime {
         self.bump_danmaku_generation();
     }
 
+    /// Turns danmaku on or off. Off, the layout is emptied and planning stops.
+    ///
+    /// A host that paints danmaku itself (and needs the layout to keep
+    /// following playback) wants [`Self::set_danmaku_composited`]`(false)`
+    /// instead: same danmaku, still planned, just not painted into the frames.
     pub fn set_danmaku_enabled(&mut self, enabled: bool) {
         let mut config = self.danmaku.config().clone();
         config.enabled = enabled;
@@ -1640,6 +1650,49 @@ impl PresenterRuntime {
 
     pub fn danmaku_config(&self) -> Option<&DanmakuLayoutConfig> {
         Some(self.danmaku.config())
+    }
+
+    /// Whether danmaku is composited into the frames this presenter renders and
+    /// exports. Danmaku itself is [`Self::set_danmaku_enabled`]'s switch; this
+    /// one only decides who paints it.
+    pub fn danmaku_composited(&self) -> bool {
+        self.danmaku_composited
+    }
+
+    /// Composites danmaku into the rendered and exported frames, or stops doing
+    /// so because the host paints [`Self::danmaku_frame_layout`] itself
+    /// (otherwise it is painted twice).
+    ///
+    /// Off, the layout still follows playback: the presenter keeps preparing
+    /// windows and rasterizing glyphs as it renders video frames, so
+    /// [`Self::danmaku_frame_layout`] stays current at the host's own rate. Do
+    /// not reach for [`Self::set_danmaku_enabled`] instead — turning danmaku off
+    /// empties the layout and stops planning.
+    pub fn set_danmaku_composited(&mut self, composited: bool) {
+        self.danmaku_composited = composited;
+    }
+
+    /// The danmaku at `media_time`, for a host that paints it itself: one
+    /// entry per comment on screen, in the coordinates of
+    /// [`DanmakuFrameLayout::viewport`] (the render target's).
+    ///
+    /// A pure query over the prepared window — it needs no new video frame, so
+    /// a host can ask once per display frame (60 Hz) while video keeps its own
+    /// content rate. `None` before a window exists (no viewport yet); empty
+    /// while danmaku is off, and for a `media_time` outside the window (a seek
+    /// until the next window arrives).
+    ///
+    /// Painting into that viewport's rectangle (the picture's, inside the
+    /// letterbox) keeps the layout aligned whatever the host's own size: a
+    /// resize shows this window until the next one arrives, as the composed
+    /// frames do.
+    pub fn danmaku_frame_layout(&self, media_time: Duration) -> Option<DanmakuFrameLayout> {
+        let prepared = self.current_danmaku_prepared.as_ref()?;
+        Some(
+            prepared
+                .prepared
+                .frame_layout(media_time, self.current_generation),
+        )
     }
 
     /// Switches the neural luma upscaler at runtime. Backends without an
@@ -1898,9 +1951,11 @@ impl PresenterRuntime {
         } else {
             None
         };
+        let composited = self.danmaku_composited;
+        let danmaku = self.current_danmaku.as_ref().filter(|_| composited);
         let context = RenderFrameContext::new(self.current_media_time, self.current_generation)
             .overlay(render_overlay)
-            .danmaku(self.current_danmaku.as_ref())
+            .danmaku(danmaku)
             .output_size(
                 self.current_surface_metrics
                     .map_or(0, |metrics| metrics.physical_extent.width),
@@ -2442,7 +2497,8 @@ impl PresenterRuntime {
 
         let overlay = self.capture_overlay(width, height);
         let retargeted;
-        let danmaku = match self.current_danmaku.as_ref() {
+        let composited = self.danmaku_composited;
+        let danmaku = match self.current_danmaku.as_ref().filter(|_| composited) {
             Some(plan) if plan.viewport != viewport => {
                 let mut plan = plan.clone();
                 plan.retarget(viewport);
@@ -2533,7 +2589,8 @@ impl PresenterRuntime {
 
         let overlay = self.capture_overlay(width, height);
         let retargeted;
-        let danmaku = match self.current_danmaku.as_ref() {
+        let composited = self.danmaku_composited;
+        let danmaku = match self.current_danmaku.as_ref().filter(|_| composited) {
             Some(plan) if plan.viewport != viewport => {
                 let mut plan = plan.clone();
                 plan.retarget(viewport);
@@ -7121,6 +7178,42 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         assert!(
             presenter.danmaku_planner.last_requested.is_none(),
             "the hidden state must not enqueue empty replacement layouts"
+        );
+    }
+
+    /// A host that paints danmaku itself reads the same comments the composite
+    /// would, at its own rate, and takes them out of the rendered frame.
+    #[test]
+    #[cfg(any(target_os = "macos", feature = "wgpu"))]
+    fn a_host_reads_danmaku_the_engine_no_longer_paints() {
+        let mut presenter = live_danmaku_presenter();
+        let time = presenter.current_media_time;
+
+        let plan = presenter.current_danmaku.as_ref().unwrap().clone();
+        let frame = presenter.danmaku_frame_layout(time).unwrap();
+        let plan_ids: std::collections::BTreeSet<u64> =
+            plan.items.iter().map(|glyph| glyph.item_id).collect();
+        let frame_ids: std::collections::BTreeSet<u64> =
+            frame.items.iter().map(|item| item.item_id).collect();
+        assert!(!frame_ids.is_empty(), "the window holds comments at 1s");
+        assert_eq!(
+            frame_ids, plan_ids,
+            "plan and frame describe the same comments"
+        );
+        assert_eq!(frame.viewport, plan.viewport);
+
+        // Painting them in the host only takes them out of the frames it shows:
+        // what the host reads, and what planning keeps, are untouched.
+        assert!(presenter.danmaku_composited());
+        presenter.set_danmaku_composited(false);
+        assert!(
+            presenter.current_danmaku.is_some(),
+            "the plan stays for the next window to replace"
+        );
+        assert_eq!(
+            presenter.danmaku_frame_layout(time).unwrap().items.len(),
+            frame.items.len(),
+            "compositing off changes who paints, not what there is"
         );
     }
 

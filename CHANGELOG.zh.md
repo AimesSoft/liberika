@@ -10,6 +10,11 @@
   JSON 参数 `httpProxy`、`ErikaPlayer.open(httpProxy:)`、ArkTS 的 `ErikaOpenOptions.httpProxy`）。
   回环地址不走代理。
 
+### 弹幕
+
+- 宿主可以自己绘制弹幕：`PresenterRuntime::danmaku_frame_layout(media_time)` 按时间返回屏幕上的弹幕（`DanmakuFrameLayout`）。它是对已备窗口的纯查询、不需要新的视频帧，所以宿主可以每个显示帧查询一次，而视频保持自己的内容帧率。
+- `set_danmaku_composited(false)` 让弹幕不再画进 presenter 渲染和导出的帧里，于是同一批弹幕只由宿主画一次；规划、规划窗口和字形图集照旧跟随播放推进，`set_danmaku_enabled` 仍然是弹幕本身的总开关。
+
 ## 0.3.9 - 2026-12-09
 
 ### Windows
