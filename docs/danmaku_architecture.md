@@ -127,6 +127,12 @@ Flutter wrapper 已经对应暴露 `addDanmakuTrackFile`、`addDanmakuTrackJson`
 
 这已经补上了最关键的弹幕轨输入处理层和 DFM+ 字体/阴影输入。剩余需要继续对齐的是：远端弹幕源/缓存源的稳定 C ABI、更加结构化的屏蔽规则输入、配置持久化边界、NipaPlay 多内核选择抽象，以及 DFM+ adapter 中少数仍未完全透传的行为开关。
 
+### 由宿主绘制弹幕
+
+`presenter` 默认把弹幕合成进自己渲染和导出的每一帧，但绘制也可以交给宿主：`set_danmaku_composited(false)` 之后弹幕不再进入 `RenderFrameContext`，`danmaku_frame_layout(media_time)` 返回该时刻的 `DanmakuFrameLayout`（屏幕上每条弹幕的文本、位置、字号、颜色和描边宽度）。它是对已备窗口的纯查询，不需要新的视频帧，所以宿主可以按自己的显示帧率（例如 60Hz）查询，而视频仍按内容帧率出帧。坐标属于 `DanmakuFrameLayout::viewport`（渲染目标的像素空间），宿主按自己的目标尺寸等比缩放即可。
+
+它和 `set_danmaku_enabled(false)` 的分工要分清：后者会清空布局并停掉规划，前者只去掉“合成”这一步——规划、时间窗口和字形图集照旧跟随播放推进（它们由 presenter 渲染/导出视频帧时驱动）。C ABI 和 Flutter wrapper 目前仍走合成路径，没有新增入口。
+
 ## 时间同步契约
 
 弹幕时间同步由 liberika 播放核心负责，不由弹幕系统自己跑计时器。

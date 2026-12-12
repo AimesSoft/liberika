@@ -147,6 +147,12 @@ That means the player side can now push NipaPlay-style “danmaku file + user co
 
 The remaining work is to keep aligning remote/cache sources, structured block rules, config persistence, the NipaPlay multi-kernel selection abstraction, and a few behavior switches that are not fully forwarded yet in the DFM+ adapter.
 
+### Painting Danmaku in the Host
+
+The presenter composites danmaku into every frame it renders and exports by default, but the painting can move to the host: after `set_danmaku_composited(false)` no danmaku reaches `RenderFrameContext`, and `danmaku_frame_layout(media_time)` returns the `DanmakuFrameLayout` for that instant (the text, position, font size, color and outline width of every comment on screen). It is a pure query over the prepared window and needs no new video frame, so a host may ask once per display frame (60 Hz, say) while video keeps its content rate. Coordinates belong to `DanmakuFrameLayout::viewport` (the render target's pixel space); a host scales them to its own target.
+
+It is not `set_danmaku_enabled(false)`: that empties the layout and stops planning, while this only drops the compositing step — planning, timing windows and the glyph atlas keep following playback, driven by the video frames the presenter renders and exports. The C ABI and the Flutter wrapper still composite, with no new entry yet.
+
 ## Timing Contract
 
 Danmaku timing is owned by liberika's playback core, not by a separate danmaku timer.

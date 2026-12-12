@@ -129,6 +129,12 @@ Flutter wrapper は `addDanmakuTrackFile`、`addDanmakuTrackJson`、`removeDanma
 
 残りの作業は、remote/cache source、structured block rules、config persistence、NipaPlay multi-kernel selection 抽象、そして DFM+ adapter にまだ完全に転送されていない挙動スイッチを埋めていくことです。
 
+### ホスト側で弾幕を描く
+
+presenter は既定で、描画・書き出すすべてのフレームに弾幕を合成しますが、描画はホストに移せます：`set_danmaku_composited(false)` の後は弾幕が `RenderFrameContext` に届かなくなり、`danmaku_frame_layout(media_time)` がその時刻の `DanmakuFrameLayout`（画面上の各コメントのテキスト・位置・フォントサイズ・色・縁取り幅）を返します。用意済みウィンドウへの純粋な問い合わせで新しい映像フレームを必要としないため、映像は内容のフレームレートのまま、ホストは表示フレームごと（例えば 60Hz）に問い合わせられます。座標は `DanmakuFrameLayout::viewport`（レンダーターゲットのピクセル空間）に属し、ホストは自分の目標サイズへ拡縮します。
+
+`set_danmaku_enabled(false)` とは役割が違います：こちらはレイアウトを空にして計画も止めますが、`set_danmaku_composited` は合成の一段だけを外します。計画・時間ウィンドウ・glyph atlas は presenter が映像フレームを描画／書き出すたびに進み続けます。C ABI と Flutter wrapper は現在も合成経路で、新しい入口はありません。
+
 ## 時間同期契約
 
 弾幕の時間同期は、独立した弾幕タイマーではなく liberika の再生コアが担当します。
