@@ -228,18 +228,14 @@ class ErikaWebBackend implements ErikaTransport {
           session.handle.configureSubtitles(scale: _double(args['scale'])),
         );
       case 'loadDanmakuFile':
-        return session.loadDanmaku(
-          await session.handle.fetchText(args['uri'] as String),
-          replace: true,
-        );
+        return session.loadDanmakuFile(args['uri'] as String, replace: true);
       case 'loadDanmakuJson':
         return session.loadDanmaku(args['json'] as String, replace: true);
       case 'addDanmakuTrackFile':
         _requireNoTrackOffset(args);
-        return session.loadDanmaku(
-          await session.handle.fetchText(args['uri'] as String),
+        return session.loadDanmakuFile(
+          args['uri'] as String,
           name: args['name'] as String?,
-          source: args['uri'] as String?,
         );
       case 'addDanmakuTrackJson':
         _requireNoTrackOffset(args);
@@ -495,6 +491,7 @@ class _Session {
   final List<Map<String, Object?>> _danmakuTracks = <Map<String, Object?>>[];
   int _nextDanmakuTrack = 1;
   int _openGeneration = 0;
+  bool _ended = false;
 
   /// Detaches the session at once and releases the player in the background.
   ///
@@ -538,7 +535,9 @@ class _Session {
         }
       case 'ended':
         // Native contract: the final position, then `stopped`, then `ended`.
+        _ended = true;
         _position = Duration(microseconds: (_duration * 1e6).round());
+        _emit(ErikaEventKind.positionChanged);
         _state = ErikaPlaybackState.stopped.index;
         _emit(ErikaEventKind.stateChanged);
         _emit(ErikaEventKind.ended);
@@ -578,7 +577,7 @@ class _Session {
       },
       'trackList': trackMaps(),
       'trackSelection': _selectionMap(),
-      'status': error == null ? 0 : 1,
+      'status': error == null ? 0 : 3,
       if (error != null) 'error': error,
       if (error != null) 'message': error,
     });
@@ -660,6 +659,7 @@ class _Session {
     }
     final uri = args['uri'] as String;
     final generation = ++_openGeneration;
+    _ended = false;
     _info = null;
     _externalSubtitles.clear();
     _danmakuTracks.clear();
@@ -676,7 +676,9 @@ class _Session {
       }
       rethrow;
     }
-    if (generation != _openGeneration) return null;
+    if (generation != _openGeneration) {
+      throw StateError('The open request was superseded.');
+    }
     _info = info;
     _duration = info.duration;
     _videoTrack = info.videoTrack;
@@ -703,11 +705,19 @@ class _Session {
     _emit(ErikaEventKind.stateChanged);
   }
 
-  Future<void> play() => handle.play();
+  Future<void> play() async {
+    if (_ended) {
+      _ended = false;
+      await handle.seek(0);
+      _position = Duration.zero;
+    }
+    await handle.play();
+  }
 
   Future<void> pause() => handle.pause();
 
   Future<void> stop() async {
+    _ended = false;
     await handle.pause();
     if (_info != null) await handle.seek(0);
     _position = Duration.zero;
@@ -716,6 +726,7 @@ class _Session {
   }
 
   Future<void> seek(Duration position) async {
+    _ended = false;
     await handle.seek(position.inMicroseconds / 1e6);
     // The runtime clamps a seek past the end; report where it landed.
     _position = Duration(microseconds: (handle.currentTime * 1e6).round());
@@ -757,7 +768,9 @@ class _Session {
     if (_info == null) {
       throw StateError('Open media before adding an external subtitle.');
     }
+    final generation = _openGeneration;
     final text = await handle.fetchText(uri);
+    _requireGeneration(generation);
     final trackId = _nextExternalTrack++;
     final name = Uri.tryParse(uri)?.pathSegments.lastOrNull ?? uri;
     _externalSubtitles[trackId] = (name: name, text: text);
@@ -783,6 +796,23 @@ class _Session {
       _subtitleTrack = null;
     }
     _emit(ErikaEventKind.tracksChanged);
+  }
+
+  void _requireGeneration(int generation) {
+    if (generation != _openGeneration) {
+      throw StateError('The media changed while the download was in flight.');
+    }
+  }
+
+  Future<int> loadDanmakuFile(
+    String uri, {
+    bool replace = false,
+    String? name,
+  }) async {
+    final generation = _openGeneration;
+    final text = await handle.fetchText(uri);
+    _requireGeneration(generation);
+    return loadDanmaku(text, replace: replace, name: name, source: uri);
   }
 
   Future<int> loadDanmaku(

@@ -138,7 +138,8 @@ jobs:
 
   trigger-pub-release:
     name: Trigger Flutter package publish
-    needs: [version, prepare-package-metadata]
+    # The Web runtime must be on npm first; a skipped npm publish skips this job.
+    needs: [version, prepare-package-metadata, publish-npm]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -147,6 +148,11 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       PACKAGE_REF: ${{ needs.prepare-package-metadata.outputs.ref }}
     steps:
+      - name: Require the Web runtime on npm
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(npm view "@aimessoft/liberika-web@${VERSION}" version)" == "$VERSION" ]]
       - name: Create the package release tag
         shell: bash
         run: |

@@ -11,6 +11,7 @@ class _FakeHandle implements ErikaWebPlayerHandle {
   final List<String> calls = <String>[];
   final List<Map<String, Object?>> danmakuConfigs = <Map<String, Object?>>[];
   final Map<String, String> texts = <String, String>{};
+  final Map<String, Future<String>> fetches = <String, Future<String>>{};
   double time = 0;
   bool destroyed = false;
   ErikaWebMediaInfo info = const ErikaWebMediaInfo(
@@ -48,6 +49,7 @@ class _FakeHandle implements ErikaWebPlayerHandle {
   bool mutedValue = false;
   double delay = 0;
   Object? openError;
+  Future<ErikaWebMediaInfo>? nextOpen;
   Object? addSubtitleError;
 
   @override
@@ -67,7 +69,9 @@ class _FakeHandle implements ErikaWebPlayerHandle {
     calls.add('open $uri');
     final error = openError;
     if (error != null) throw error;
-    return info;
+    final pending = nextOpen;
+    nextOpen = null;
+    return pending ?? info;
   }
 
   @override
@@ -90,7 +94,12 @@ class _FakeHandle implements ErikaWebPlayerHandle {
   @override
   Future<void> selectSubtitle(int? id) async => calls.add('subtitle $id');
   @override
-  Future<String> fetchText(String uri) async => texts[uri] ?? 'text of $uri';
+  Future<String> fetchText(String uri) async {
+    final pending = fetches[uri];
+    if (pending != null) return pending;
+    return texts[uri] ?? 'text of $uri';
+  }
+
   @override
   Future<void> addSubtitle(String text) async {
     calls.add('addSubtitle $text');
@@ -278,6 +287,15 @@ void main() {
     expect(events.last.error, contains('unsupported codec'));
   });
 
+  test('an open superseded by a newer open fails', () async {
+    final slow = Completer<ErikaWebMediaInfo>();
+    handle.nextOpen = slow.future;
+    final first = call<void>('open', {'uri': 'a.mkv'});
+    await call<void>('open', {'uri': 'b.mkv'});
+    slow.complete(handle.info);
+    await expectLater(first, throwsStateError);
+  });
+
   test('open rejects HTTP headers instead of dropping them', () async {
     await expectLater(
       call<void>('open', {
@@ -316,18 +334,38 @@ void main() {
       expect(events[3].state, ErikaPlaybackState.paused);
     });
 
-    test('ended follows the stopped state at the final position', () async {
+    test('ended reports the final position, stopped, then ended', () async {
       handle.controller.add(const ErikaWebSignal('ended'));
       await pumpEventQueue();
       expect(events.map((e) => e.kind), <ErikaEventKind>[
+        ErikaEventKind.positionChanged,
         ErikaEventKind.stateChanged,
         ErikaEventKind.ended,
       ]);
-      expect(
-        events.map((e) => e.state),
-        everyElement(ErikaPlaybackState.stopped),
-      );
-      expect(events.last.position, const Duration(milliseconds: 12500));
+      expect(events.last.state, ErikaPlaybackState.stopped);
+      expect(events.first.position, const Duration(milliseconds: 12500));
+    });
+
+    test('play after the end replays from the start', () async {
+      handle.controller.add(const ErikaWebSignal('ended'));
+      handle.calls.clear();
+      await call<void>('play');
+      expect(handle.calls, <String>['seek 0.0', 'play']);
+      handle.calls.clear();
+      await call<void>('play');
+      expect(handle.calls, <String>['play']);
+    });
+
+    test('a subtitle downloaded for the previous media is dropped', () async {
+      final slow = Completer<String>();
+      handle.fetches['https://example.test/late.srt'] = slow.future;
+      final pending = call<int>('addExternalSubtitle', {
+        'uri': 'https://example.test/late.srt',
+      });
+      await call<void>('open', {'uri': 'b.mkv'});
+      slow.complete('LATE');
+      await expectLater(pending, throwsStateError);
+      expect(handle.calls.where((c) => c.startsWith('addSubtitle')), isEmpty);
     });
 
     test('error signals', () async {
@@ -335,6 +373,7 @@ void main() {
       await pumpEventQueue();
       expect(events.single.kind, ErikaEventKind.error);
       expect(events.single.error, 'boom');
+      expect(events.single.status, 3);
     });
 
     test('transport commands reach the player', () async {
