@@ -207,7 +207,17 @@ export class Player extends EventTarget {
     this.audioBufferedUntil = seconds;
     this.eof = false;
   }
-  scheduleAudio({ timestamp, sampleRate, planes }) {
+  scheduleAudio({ timestamp, sampleRate, planes, mediaDuration }) {
+    // Stretch blocks arrive already tempo-adjusted by the worker: they
+    // play at rate 1 (pitch preserved) and advance the media clock by
+    // their original duration, which may exceed this block's payload
+    // while the stretcher holds back its latency.
+    const stretched = Number.isFinite(mediaDuration);
+    if (stretched)
+      this.audioBufferedUntil = Math.max(
+        this.audioBufferedUntil,
+        timestamp + mediaDuration,
+      );
     if (!planes.length || !planes[0].length) return;
     const buffer = this.context.createBuffer(
       planes.length,
@@ -217,7 +227,7 @@ export class Player extends EventTarget {
     planes.forEach((p, i) => buffer.copyToChannel(p, i));
     const source = this.context.createBufferSource();
     source.buffer = buffer;
-    source.playbackRate.value = this.rate;
+    source.playbackRate.value = stretched ? 1 : this.rate;
     source.connect(this.gain);
     let start = this.audioAnchor + (timestamp - this.mediaAnchor) / this.rate;
     if (start < this.context.currentTime) {
@@ -231,10 +241,11 @@ export class Player extends EventTarget {
       source.disconnect();
     };
     source.start(start);
-    this.audioBufferedUntil = Math.max(
-      this.audioBufferedUntil,
-      timestamp + buffer.duration,
-    );
+    if (!stretched)
+      this.audioBufferedUntil = Math.max(
+        this.audioBufferedUntil,
+        timestamp + buffer.duration,
+      );
   }
   get currentTime() {
     if (!this.playing) return this.position;
@@ -409,6 +420,11 @@ export class Player extends EventTarget {
       throw new Error("Playback rate must be between 0.25 and 4");
     const time = this.currentTime;
     this.rate = rate;
+    try {
+      // Older custom workers lack the tempo bridge; their blocks then
+      // arrive unstretched and the playbackRate path below still applies.
+      await this.request("setRate", { rate });
+    } catch {}
     await this.seek(time);
   }
   async destroy() {

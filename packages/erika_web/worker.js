@@ -83,6 +83,105 @@ const stats = {
 };
 const send = (type, data = {}, transfer = []) =>
   postMessage({ type, ...data }, transfer);
+// Pitch-preserving tempo state. The processor lives in media.wasm
+// (SoundTouch via tempo.cpp); unity rate bypasses it entirely so the
+// common path is unchanged.
+let tempoRate = 1,
+  tempoPtr = 0,
+  tempoChannels = 0,
+  tempoSampleRate = 0,
+  tempoLastEnd = 0;
+const tempoIn = { ptr: 0, capacity: 0 },
+  tempoOut = { ptr: 0, capacity: 0 };
+function tempoReset() {
+  if (tempoPtr && media) media._erika_tempo_destroy(tempoPtr);
+  tempoPtr = 0;
+  tempoChannels = 0;
+  tempoSampleRate = 0;
+  tempoLastEnd = 0;
+  for (const slot of [tempoIn, tempoOut]) {
+    if (slot.ptr && media) media._free(slot.ptr);
+    slot.ptr = 0;
+    slot.capacity = 0;
+  }
+}
+function tempoBuffer(slot, samples) {
+  if (slot.capacity < samples) {
+    if (slot.ptr) media._free(slot.ptr);
+    slot.ptr = media._malloc(samples * 4);
+    if (!slot.ptr) throw new Error("WASM allocation failed");
+    slot.capacity = samples;
+  }
+  return slot.ptr;
+}
+function tempoEnsure(channels, sampleRate) {
+  if (tempoPtr && tempoChannels === channels && tempoSampleRate === sampleRate)
+    return tempoPtr;
+  tempoReset();
+  tempoPtr = media._erika_tempo_create(sampleRate, channels);
+  if (!tempoPtr) throw new Error("Tempo processor creation failed");
+  media._erika_tempo_set_tempo(tempoPtr, tempoRate);
+  tempoChannels = channels;
+  tempoSampleRate = sampleRate;
+  return tempoPtr;
+}
+function tempoDrain(st, channels, inFrames) {
+  const capFrames = Math.ceil(inFrames / tempoRate) + 8192;
+  const outPtr = tempoBuffer(tempoOut, capFrames * channels);
+  let total = 0;
+  for (;;) {
+    const n = media._erika_tempo_receive(
+      st,
+      outPtr + total * channels * 4,
+      capFrames - total,
+    );
+    if (n <= 0) break;
+    total += n;
+    if (total >= capFrames) break;
+  }
+  if (!total) return [];
+  const view = new Float32Array(media.HEAPF32.buffer, outPtr, total * channels);
+  const planes = [];
+  for (let ch = 0; ch < channels; ch++) {
+    const plane = new Float32Array(total);
+    for (let i = 0; i < total; i++) plane[i] = view[i * channels + ch];
+    planes.push(plane);
+  }
+  return planes;
+}
+// Returns null when tempo is unity (or the media module lacks the tempo
+// bridge): the caller then sends the original planes unchanged.
+function tempoProcess(planes, sampleRate) {
+  if (tempoRate === 1 || typeof media?._erika_tempo_create !== "function")
+    return null;
+  const channels = planes.length,
+    frames = planes[0].length;
+  const st = tempoEnsure(channels, sampleRate);
+  const inPtr = tempoBuffer(tempoIn, frames * channels);
+  const view = new Float32Array(media.HEAPF32.buffer, inPtr, frames * channels);
+  for (let i = 0; i < frames; i++)
+    for (let ch = 0; ch < channels; ch++) view[i * channels + ch] = planes[ch][i];
+  media._erika_tempo_put(st, inPtr, frames);
+  return { planes: tempoDrain(st, channels, frames), mediaDuration: frames / sampleRate };
+}
+function tempoFlush() {
+  if (!tempoPtr || tempoRate === 1) return;
+  media._erika_tempo_flush(tempoPtr);
+  const planes = tempoDrain(tempoPtr, tempoChannels, 0);
+  if (planes.length)
+    send(
+      "audio",
+      {
+        generation,
+        timestamp: tempoLastEnd,
+        sampleRate: tempoSampleRate,
+        planes,
+        mediaDuration: 0,
+      },
+      planes.map((p) => p.buffer),
+    );
+  tempoReset();
+}
 const enqueue = (fn) => {
   const task = queue.then(fn);
   queue = task.catch(() => {});
@@ -137,6 +236,7 @@ function bytesCall(name, bytes, ...prefix) {
   }
 }
 function disposeDecoders() {
+  tempoReset();
   for (const d of [video, audio]) if (d && d.state !== "closed") d.close();
   video = audio = null;
   for (const f of frames) f.close();
@@ -191,16 +291,33 @@ function makeDecoders() {
             });
             planes.push(plane);
           }
-          send(
-            "audio",
-            {
-              generation: epoch,
-              timestamp: Math.max(seekTarget, start),
-              sampleRate: data.sampleRate,
-              planes,
-            },
-            planes.map((p) => p.buffer),
-          );
+          const processed = tempoProcess(planes, data.sampleRate);
+          if (processed) {
+            const timestamp = Math.max(seekTarget, start);
+            tempoLastEnd = timestamp + processed.mediaDuration;
+            send(
+              "audio",
+              {
+                generation: epoch,
+                timestamp,
+                sampleRate: data.sampleRate,
+                planes: processed.planes,
+                mediaDuration: processed.mediaDuration,
+              },
+              processed.planes.map((p) => p.buffer),
+            );
+          } else {
+            send(
+              "audio",
+              {
+                generation: epoch,
+                timestamp: Math.max(seekTarget, start),
+                sampleRate: data.sampleRate,
+                planes,
+              },
+              planes.map((p) => p.buffer),
+            );
+          }
           stats.decodedAudio++;
         } finally {
           data.close();
@@ -322,6 +439,7 @@ async function pump() {
   if (eof && !flushed) {
     flushed = true;
     await Promise.all([video.flush(), audio?.flush()]);
+    tempoFlush();
     send("eof", { generation });
   } else if (eof) await scan(deadline);
   else schedulePump();
@@ -502,6 +620,7 @@ const methods = {
     packet = null;
     eof = false;
     flushed = false;
+    tempoRate = 1;
     time = seekTarget = 0;
     subtitleDirty = true;
     renderer.clearSubtitles();
@@ -526,6 +645,12 @@ const methods = {
       renderer: renderer.backend,
       hardwarePreference: videoConfig.hardwareAcceleration,
     };
+  },
+  async setRate({ rate }) {
+    if (!Number.isFinite(rate) || rate < 0.25 || rate > 4)
+      throw new Error("Playback rate must be between 0.25 and 4");
+    tempoRate = rate;
+    tempoReset();
   },
   async seek({ seconds, epoch }) {
     send("log", { message: "web seek begin" });

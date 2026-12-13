@@ -305,7 +305,7 @@ unknown length, and desktop HDR/EDR/Dolby Vision processing are not part of
 this backend. Output is SDR. Real-time luma super-resolution (ArtCNN C4,
 Anime4K CNN, FSR 1.0, and custom `.esr` / mpv hook shaders) runs via WebGPU
 compute shaders when WebGPU is active; browsers that fall back to WebGL2 render
-at native resolution. Playback-rate changes currently change pitch through Web Audio.
+at native resolution. Playback-rate changes preserve pitch: the worker time-stretches decoded PCM with SoundTouch before scheduling it.
 
 ## Verification
 
