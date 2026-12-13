@@ -205,18 +205,24 @@ export class Player extends EventTarget {
     this.mediaAnchor = seconds;
     this.audioAnchor = this.context.currentTime + 0.1;
     this.audioBufferedUntil = seconds;
+    this.nextAudioStart = null;
     this.eof = false;
   }
-  scheduleAudio({ timestamp, sampleRate, planes, mediaDuration }) {
+  scheduleAudio({ timestamp, sampleRate, planes, mediaDuration, mediaEnd }) {
     // Stretch blocks arrive already tempo-adjusted by the worker: they
-    // play at rate 1 (pitch preserved) and advance the media clock by
-    // their original duration, which may exceed this block's payload
-    // while the stretcher holds back its latency.
+    // play at rate 1 (pitch preserved). Their payload is a continuous
+    // stream whose block boundaries do not line up with media
+    // timestamps (SoundTouch emits in bursty grains), so they are
+    // butt-joined onto the previous block's end instead of being
+    // re-anchored per block — per-block anchoring overlaps and gaps
+    // buffers audibly. The media clock advances to mediaEnd (input
+    // already fed to the stretcher), ahead of the payload actually
+    // committed for playback.
     const stretched = Number.isFinite(mediaDuration);
     if (stretched)
       this.audioBufferedUntil = Math.max(
         this.audioBufferedUntil,
-        timestamp + mediaDuration,
+        Number.isFinite(mediaEnd) ? mediaEnd : timestamp + mediaDuration,
       );
     if (!planes.length || !planes[0].length) return;
     const buffer = this.context.createBuffer(
@@ -230,7 +236,17 @@ export class Player extends EventTarget {
     source.playbackRate.value = stretched ? 1 : this.rate;
     source.connect(this.gain);
     let start = this.audioAnchor + (timestamp - this.mediaAnchor) / this.rate;
-    if (start < this.context.currentTime) {
+    let chained = false;
+    if (
+      stretched &&
+      this.nextAudioStart != null &&
+      this.nextAudioStart >= this.context.currentTime - 0.05 &&
+      Math.abs(start - this.nextAudioStart) < 0.25
+    ) {
+      start = this.nextAudioStart;
+      chained = true;
+    }
+    if (!chained && start < this.context.currentTime) {
       const shift = this.context.currentTime + 0.04 - start;
       this.audioAnchor += shift;
       start += shift;
@@ -241,6 +257,7 @@ export class Player extends EventTarget {
       source.disconnect();
     };
     source.start(start);
+    this.nextAudioStart = stretched ? start + buffer.duration : null;
     if (!stretched)
       this.audioBufferedUntil = Math.max(
         this.audioBufferedUntil,

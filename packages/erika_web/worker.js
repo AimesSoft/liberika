@@ -90,15 +90,27 @@ let tempoRate = 1,
   tempoPtr = 0,
   tempoChannels = 0,
   tempoSampleRate = 0,
-  tempoLastEnd = 0;
+  // Media timeline accounting for stretched output: SoundTouch emits in
+  // bursty grains, so blocks are timestamped by the media content they
+  // carry (output-side cumulative count), not by the input chunk that
+  // happened to trigger their emission.
+  tempoStreamStart = null,
+  tempoFedEnd = 0,
+  tempoOutFrames = 0,
+  tempoPendingFrames = 0;
 const tempoIn = { ptr: 0, capacity: 0 },
-  tempoOut = { ptr: 0, capacity: 0 };
+  tempoOut = { ptr: 0, capacity: 0 },
+  tempoPending = [];
 function tempoReset() {
   if (tempoPtr && media) media._erika_tempo_destroy(tempoPtr);
   tempoPtr = 0;
   tempoChannels = 0;
   tempoSampleRate = 0;
-  tempoLastEnd = 0;
+  tempoStreamStart = null;
+  tempoFedEnd = 0;
+  tempoOutFrames = 0;
+  tempoPendingFrames = 0;
+  tempoPending.length = 0;
   for (const slot of [tempoIn, tempoOut]) {
     if (slot.ptr && media) media._free(slot.ptr);
     slot.ptr = 0;
@@ -149,36 +161,67 @@ function tempoDrain(st, channels, inFrames) {
   }
   return planes;
 }
-// Returns null when tempo is unity (or the media module lacks the tempo
-// bridge): the caller then sends the original planes unchanged.
-function tempoProcess(planes, sampleRate) {
-  if (tempoRate === 1 || typeof media?._erika_tempo_create !== "function")
-    return null;
+function tempoAppendPending(planes) {
+  if (!planes.length) return;
+  while (tempoPending.length < planes.length) tempoPending.push([]);
+  for (let ch = 0; ch < planes.length; ch++) tempoPending[ch].push(planes[ch]);
+  tempoPendingFrames += planes[0].length;
+}
+// Emits one coalesced block once enough stretched frames accumulated.
+// Scheduling half-duration blocks individually makes SoundTouch's bursty
+// grain emission collide with the main thread's per-block timestamps
+// (overlapping or gapped buffers -> crackle); blocks are therefore
+// committed as one continuous stream with content timestamps.
+function tempoEmit(force = false) {
+  if (!tempoPendingFrames || (!force && tempoPendingFrames < 2048)) return null;
+  const planes = tempoPending.map((chunks) => {
+    const plane = new Float32Array(tempoPendingFrames);
+    let offset = 0;
+    for (const chunk of chunks) {
+      plane.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return plane;
+  });
+  const frames = tempoPendingFrames;
+  const message = {
+    planes,
+    timestamp: tempoStreamStart + (tempoOutFrames * tempoRate) / tempoSampleRate,
+    sampleRate: tempoSampleRate,
+    mediaDuration: (frames * tempoRate) / tempoSampleRate,
+    mediaEnd: tempoFedEnd,
+  };
+  tempoOutFrames += frames;
+  tempoPendingFrames = 0;
+  tempoPending.length = 0;
+  return message;
+}
+// Returns the block to send, or null when stretched audio is still
+// accumulating in the worker (caller sends nothing this block).
+function tempoProcess(planes, sampleRate, timestamp) {
   const channels = planes.length,
     frames = planes[0].length;
   const st = tempoEnsure(channels, sampleRate);
+  if (tempoStreamStart === null) tempoStreamStart = timestamp;
+  tempoFedEnd = timestamp + frames / sampleRate;
   const inPtr = tempoBuffer(tempoIn, frames * channels);
   const view = new Float32Array(media.HEAPF32.buffer, inPtr, frames * channels);
   for (let i = 0; i < frames; i++)
     for (let ch = 0; ch < channels; ch++) view[i * channels + ch] = planes[ch][i];
   media._erika_tempo_put(st, inPtr, frames);
-  return { planes: tempoDrain(st, channels, frames), mediaDuration: frames / sampleRate };
+  tempoAppendPending(tempoDrain(st, channels, frames));
+  return tempoEmit();
 }
 function tempoFlush() {
   if (!tempoPtr || tempoRate === 1) return;
   media._erika_tempo_flush(tempoPtr);
-  const planes = tempoDrain(tempoPtr, tempoChannels, 0);
-  if (planes.length)
+  tempoAppendPending(tempoDrain(tempoPtr, tempoChannels, 0));
+  const message = tempoEmit(true);
+  if (message)
     send(
       "audio",
-      {
-        generation,
-        timestamp: tempoLastEnd,
-        sampleRate: tempoSampleRate,
-        planes,
-        mediaDuration: 0,
-      },
-      planes.map((p) => p.buffer),
+      { generation, ...message },
+      message.planes.map((p) => p.buffer),
     );
   tempoReset();
 }
@@ -291,22 +334,23 @@ function makeDecoders() {
             });
             planes.push(plane);
           }
-          const processed = tempoProcess(planes, data.sampleRate);
+          const bypass =
+            tempoRate === 1 ||
+            typeof media?._erika_tempo_create !== "function";
+          const processed = bypass
+            ? null
+            : tempoProcess(
+                planes,
+                data.sampleRate,
+                Math.max(seekTarget, start),
+              );
           if (processed) {
-            const timestamp = Math.max(seekTarget, start);
-            tempoLastEnd = timestamp + processed.mediaDuration;
             send(
               "audio",
-              {
-                generation: epoch,
-                timestamp,
-                sampleRate: data.sampleRate,
-                planes: processed.planes,
-                mediaDuration: processed.mediaDuration,
-              },
+              { generation: epoch, ...processed },
               processed.planes.map((p) => p.buffer),
             );
-          } else {
+          } else if (bypass) {
             send(
               "audio",
               {

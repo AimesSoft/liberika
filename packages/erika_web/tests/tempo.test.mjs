@@ -19,7 +19,7 @@ const SR = 48000,
   FREQ = 440,
   CHUNK = 1024;
 
-function stretch(tempo, seconds = 1) {
+function stretch(tempo, seconds = 1, freqs = [FREQ, FREQ]) {
   const st = media._erika_tempo_create(SR, CH);
   assert.ok(st, "tempo processor creation failed");
   media._erika_tempo_set_tempo(st, tempo);
@@ -47,9 +47,8 @@ function stretch(tempo, seconds = 1) {
     const count = Math.min(CHUNK, frames - base);
     const input = new Float32Array(count * CH);
     for (let i = 0; i < count; i++) {
-      const v = Math.sin((2 * Math.PI * FREQ * (base + i)) / SR);
-      input[i * CH] = v;
-      input[i * CH + 1] = v;
+      input[i * CH] = Math.sin((2 * Math.PI * freqs[0] * (base + i)) / SR);
+      input[i * CH + 1] = Math.sin((2 * Math.PI * freqs[1] * (base + i)) / SR);
     }
     const ptr = media._malloc(input.byteLength);
     try {
@@ -64,13 +63,22 @@ function stretch(tempo, seconds = 1) {
   drain();
   media._erika_tempo_destroy(st);
   const outFrames = totalOut.length / CH;
-  let crossings = 0;
+  const freqOf = (ch) => {
+    let crossings = 0;
+    for (let i = 1; i < outFrames; i++)
+      if ((totalOut[i * CH + ch] >= 0) !== (totalOut[(i - 1) * CH + ch] >= 0))
+        crossings++;
+    return crossings / 2 / (outFrames / SR);
+  };
+  let maxDelta = 0;
   for (let i = 1; i < outFrames; i++)
-    if ((totalOut[i * CH] >= 0) !== (totalOut[(i - 1) * CH] >= 0)) crossings++;
+    maxDelta = Math.max(maxDelta, Math.abs(totalOut[i * CH] - totalOut[(i - 1) * CH]));
   return {
     ratio: outFrames / frames,
-    freq: crossings / 2 / (outFrames / SR),
+    freq: freqOf(0),
+    freqR: freqOf(1),
     peak,
+    maxDelta,
   };
 }
 
@@ -98,4 +106,16 @@ test("tempo 0.5 keeps 440 Hz pitch and doubles duration", () => {
   assert.ok(Math.abs(freq - FREQ) < 15, `freq ${freq}`);
   assert.ok(Math.abs(ratio - 2) < 0.12, `ratio ${ratio}`);
   assert.ok(peak > 0.5, `peak ${peak}`);
+});
+
+test("stretched stream is sample-continuous (no internal clicks)", () => {
+  const { maxDelta } = stretch(2.0);
+  const bound = ((2 * Math.PI * FREQ) / SR) * 2;
+  assert.ok(maxDelta < bound, `maxDelta ${maxDelta} bound ${bound}`);
+});
+
+test("distinct channels stay separated and pitched through tempo", () => {
+  const { freq, freqR } = stretch(2.0, 1, [440, 880]);
+  assert.ok(Math.abs(freq - 440) < 15, `L freq ${freq}`);
+  assert.ok(Math.abs(freqR - 880) < 25, `R freq ${freqR}`);
 });
