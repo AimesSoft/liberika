@@ -313,6 +313,24 @@ ASS_Image *erika_subtitle_render(double seconds, int width, int height, double s
     backfill((long long)(seconds*1000));
     return ass_render_frame(renderer,subtitles,(long long)(seconds*1000),&subtitle_changed);
 }
+/* Next cue boundary (ms) strictly after `seconds`, or -1 when the track
+ * has no later boundary. Lets the worker skip libass renders between
+ * boundaries: at high playback rates a render per tick starves the
+ * demux pump on the same thread and audibly gaps stretched audio. */
+long long erika_subtitle_next_change(double seconds) {
+    if (!subtitles) return -1;
+    /* A pending cue-index backfill must run through a render first;
+     * reporting an immediate boundary forces one. */
+    if (backfill_pending) return 0;
+    long long now = (long long)(seconds * 1000), next = -1;
+    for (int i = 0; i < subtitles->n_events; ++i) {
+        long long start = subtitles->events[i].Start,
+                  end = start + subtitles->events[i].Duration;
+        if (start > now && (next < 0 || start < next)) next = start;
+        if (end > now && (next < 0 || end < next)) next = end;
+    }
+    return next;
+}
 ASS_Image *erika_image_next(ASS_Image *image) { return image->next; }
 uint8_t *erika_image_data(ASS_Image *image) { return image->bitmap; }
 int erika_image_width(ASS_Image *image) { return image->w; }
