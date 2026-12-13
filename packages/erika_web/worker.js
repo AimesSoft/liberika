@@ -64,6 +64,7 @@ let frames = [],
   rendererLost = false,
   scheduled = false;
 let packet = null,
+  pendingPackets = [],
   seekTarget = 0,
   lastStats = 0,
   decodeError = null,
@@ -419,6 +420,9 @@ async function selectTracks(videoId, audioId) {
 function schedulePump() {
   if (scheduled || !loaded || (eof && !scanning) || decodeError) return;
   scheduled = true;
+  // Timer, not a microtask: a self-rescheduling microtask pump would
+  // starve worker messages (seek/open) forever. The macrotask yield
+  // per slice is load-bearing for fairness.
   setTimeout(() => {
     scheduled = false;
     enqueue(pump).catch((e) => {
@@ -438,9 +442,63 @@ async function scan(deadline) {
 }
 async function pump() {
   if (!loaded || decodeError) return;
-  const deadline = performance.now() + 8;
+  // Tempo scales consumption: scale the slice budget, the lookahead
+  // window (in media seconds), and decoder queue headroom so the
+  // wall-clock cushion stays roughly constant at high rates instead
+  // of draining within seconds (audible gaps at 4x).
+  const budget = Math.min(Math.max(tempoRate, 1), 4),
+    lookahead = 1.5 * Math.max(1, tempoRate),
+    queueScale = Math.min(Math.max(tempoRate, 1), 4);
+  const deadline = performance.now() + 8 * budget;
+  const feed = (p) => {
+    if (p.stream === videoTrack.id) {
+      if (!acceptVideoPacket(p)) return;
+      const chunk = { timestamp: p.timestamp, type: p.type, data: p.data };
+      if (p.duration > 0) chunk.duration = p.duration;
+      video.decode(new EncodedVideoChunk(chunk));
+    } else if (audio) {
+      // The demuxer read back 5s for video keyframes/subtitles; don't
+      // spend decoder time on audio that ends well before the seek
+      // target (50 ms of priming is enough for the decoder). At high
+      // rates this preroll otherwise starves the first stretched
+      // blocks and opens a startup gap.
+      if (p.timestamp + (p.duration || 0) < (seekTarget - 0.05) * 1e6) return;
+      const chunk = { timestamp: p.timestamp, type: "key", data: p.data };
+      if (p.duration > 0) chunk.duration = p.duration;
+      audio.decode(new EncodedAudioChunk(chunk));
+    }
+  };
+  // Caps are per-stream: a full video queue must not starve audio (and
+  // vice versa). Capped packets are held in a bounded pending queue
+  // while the pump keeps reading for packets of the other stream;
+  // previously one held packet blocked the sequential demuxer and
+  // starved audio for seconds at high rates.
+  const capped = (p) =>
+    p.stream === audioTrack?.id
+      ? (audio?.decodeQueueSize || 0) >= 16 * queueScale * queueScale
+      : frames.length >= 16 || video.decodeQueueSize >= 8 * queueScale;
+  const ahead = (p) => p.timestamp / 1e6 > time + lookahead;
   let loops = 0;
-  while (loaded && !eof && loops++ < 64 && performance.now() < deadline) {
+  while (loaded && !eof && loops++ < 64 * budget && performance.now() < deadline) {
+    // Feed the oldest held packet that may go: not capped, not ahead
+    // of the window, and no older held packet of the same stream
+    // (per-stream order is a decoder invariant — feeding a newer
+    // video packet first breaks reference chains).
+    let heldIdx = -1;
+    for (let i = 0; i < pendingPackets.length; i++) {
+      const q = pendingPackets[i];
+      if (ahead(q)) return scan(deadline);
+      if (capped(q)) continue;
+      if (pendingPackets.slice(0, i).some((o) => o.stream === q.stream))
+        continue;
+      heldIdx = i;
+      break;
+    }
+    if (heldIdx >= 0) {
+      const [held] = pendingPackets.splice(heldIdx, 1);
+      feed(held);
+      continue;
+    }
     if (!packet) {
       const result = await call("erika_read");
       if (!result) {
@@ -460,28 +518,27 @@ async function pump() {
         data: media.HEAPU8.slice(ptr, ptr + size),
       };
     }
+    if (ahead(packet)) return scan(deadline);
     if (
-      packet.timestamp / 1e6 > time + 1.5 ||
-      frames.length >= 16 ||
-      video.decodeQueueSize >= 8 ||
-      (audio?.decodeQueueSize || 0) >= 16
-    )
-      return scan(deadline);
+      capped(packet) ||
+      pendingPackets.some((q) => q.stream === packet.stream)
+    ) {
+      if (pendingPackets.length >= 32) return scan(deadline);
+      pendingPackets.push(packet);
+      packet = null;
+      continue;
+    }
     const p = packet;
     packet = null;
-    if (p.stream === videoTrack.id) {
-      if (!acceptVideoPacket(p)) continue;
-      const chunk = { timestamp: p.timestamp, type: p.type, data: p.data };
-      if (p.duration > 0) chunk.duration = p.duration;
-      video.decode(new EncodedVideoChunk(chunk));
-    } else if (audio) {
-      const chunk = { timestamp: p.timestamp, type: "key", data: p.data };
-      if (p.duration > 0) chunk.duration = p.duration;
-      audio.decode(new EncodedAudioChunk(chunk));
-    }
+    feed(p);
   }
   if (eof && !flushed) {
     flushed = true;
+    if (packet) {
+      feed(packet);
+      packet = null;
+    }
+    while (pendingPackets.length) feed(pendingPackets.shift());
     await Promise.all([video.flush(), audio?.flush()]);
     tempoFlush();
     send("eof", { generation });
@@ -515,15 +572,25 @@ function draw(t) {
   renderer.begin();
   try {
     if (!demuxBusy) {
-      const head = media._erika_subtitle_render(
-        Math.max(0, time - subtitleDelay),
-        Math.round(renderer.width * subtitleSampling),
-        Math.round(renderer.height * subtitleSampling),
-        subtitleScale,
-      );
-      if (subtitleDirty || media._erika_subtitle_changed()) {
-        renderer.updateSubtitles(media, head, subtitleSampling);
-        subtitleDirty = false;
+      const renderSeconds = Math.max(0, time - subtitleDelay);
+      const nextChange =
+        !subtitleDirty && typeof media._erika_subtitle_next_change === "function"
+          ? Number(media._erika_subtitle_next_change(renderSeconds))
+          : -1;
+      // Between cue boundaries the last rendered image stays correct.
+      // Rendering libass every tick starves the demux pump on this
+      // thread at high rates and audibly gaps stretched audio.
+      if (subtitleDirty || nextChange < 0 || nextChange <= renderSeconds * 1000) {
+        const head = media._erika_subtitle_render(
+          renderSeconds,
+          Math.round(renderer.width * subtitleSampling),
+          Math.round(renderer.height * subtitleSampling),
+          subtitleScale,
+        );
+        if (subtitleDirty || media._erika_subtitle_changed()) {
+          renderer.updateSubtitles(media, head, subtitleSampling);
+          subtitleDirty = false;
+        }
       }
     }
     renderer.subtitles();
@@ -662,6 +729,7 @@ const methods = {
     );
     check(media._erika_subtitle_select(sub?.id ?? -1));
     packet = null;
+    pendingPackets.length = 0;
     eof = false;
     flushed = false;
     tempoRate = 1;
@@ -702,6 +770,7 @@ const methods = {
     seekTarget = time = Math.max(0, seconds);
     disposeDecoders();
     packet = null;
+    pendingPackets.length = 0;
     eof = false;
     flushed = false;
     send("log", { message: "web seek demux" });
@@ -795,6 +864,7 @@ const methods = {
     source?.close();
     source = null;
     packet = null;
+    pendingPackets.length = 0;
     eof = flushed = scanning = scanFinished = false;
     media._erika_close();
     danmaku.load("[]");

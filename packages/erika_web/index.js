@@ -203,7 +203,14 @@ export class Player extends EventTarget {
     this.position = seconds;
     this.stats = {};
     this.mediaAnchor = seconds;
-    this.audioAnchor = this.context.currentTime + 0.1;
+    // Startup cushion grows mildly with rate: consumption is rate×
+    // wall-clock while decoder/stretcher warm-up latency is wall-clock
+    // constant, so a fixed 100 ms cushion runs dry at 4x before supply
+    // resumes.
+    this.audioAnchor =
+      this.context.currentTime +
+      0.1 +
+      0.05 * Math.max(0, Math.min(this.rate || 1, 4) - 1);
     this.audioBufferedUntil = seconds;
     this.nextAudioStart = null;
     this.eof = false;
@@ -240,10 +247,11 @@ export class Player extends EventTarget {
     if (
       stretched &&
       this.nextAudioStart != null &&
-      this.nextAudioStart >= this.context.currentTime - 0.05 &&
       Math.abs(start - this.nextAudioStart) < 0.25
     ) {
-      start = this.nextAudioStart;
+      // Butt-join; on underrun (chain already ended) restart at once
+      // instead of letting the late guard insert a silence hole.
+      start = Math.max(this.nextAudioStart, this.context.currentTime);
       chained = true;
     }
     if (!chained && start < this.context.currentTime) {
