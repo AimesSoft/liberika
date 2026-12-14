@@ -822,6 +822,8 @@ pub(crate) fn hdr_json(renderer: &RendererRuntimeStats) -> Value {
         "sourceFrames": renderer.hdr_source_frames,
         "hdr10OutputFrames": renderer.hdr10_output_frames,
         "sdrTonemapFrames": renderer.sdr_tonemap_frames,
+        "tonemapPasses": renderer.tonemap_passes,
+        "tonemapCacheHits": renderer.tonemap_cache_hits,
         "metadataUpdates": renderer.hdr10_metadata_updates,
         "metadataFailures": renderer.hdr10_metadata_failures,
         "outputFailures": renderer.hdr10_output_failures,

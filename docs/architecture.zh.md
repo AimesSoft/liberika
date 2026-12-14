@@ -120,6 +120,8 @@ presenter 在输出重置、重新配置、设备状态切换和倍速切换时�
 
 ## 渲染器
 
+HDR 转 SDR 时，Metal、D3D11 和 wgpu 在叠加字幕和弹幕之前保留一张 GPU 纹理。视频帧、输出参数、视口、超分结果或色域 LUT 变化时会重新绘制。每次 tick 仍执行后处理，MAIN 读取纯视频，OUTPUT 读取当次合成结果。比较两次诊断快照中 `hdr.tonemapPasses` 和 `hdr.tonemapCacheHits` 的增量即可查看实际映射次数与复用次数。
+
 ### Metal Renderer（macOS/iOS/tvOS）
 
 Apple 平台的主渲染器：

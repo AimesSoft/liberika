@@ -6,11 +6,8 @@
 
 ### レンダラー
 
-- ビデオシェーダー（wgpu、D3D11、Metal）は `tone_map == 0`（SDR コンテンツを SDR
-  ターゲットへ出すときの恒等カーブ）で libplacebo のトーンマップ処理を省くようになりました。
-  以前はピクセルごとに LMS / PQ エンコード・デコード / IPT の往復を無駄に実行していました。
-  テレビクラスの GPU では 1920x800 の 1 フレームに約 16ms かかり、レンダーループが
-  約 52fps に制限されていましたが、現在は 1 フレーム約 3ms で 60fps を維持します。
+- wgpu、D3D11、Metal で SDR 映像と出力の原色が一致する場合に IPT 変換を省きます。色域が異なる場合の変換は維持されます。
+- Metal、D3D11、wgpu は HDR から SDR へ変換した映像を再利用します。字幕・弾幕・後処理は毎回更新します（#303）。
 
 ### HTTP ソース
 
@@ -20,8 +17,7 @@
 
 ### 弾幕
 
-- `set_danmaku_composited(false)` は、この presenter が描画・書き出しするフレームから弾幕を外します（同じ弾幕をホストが一度だけ描くため）。計画・計画ウィンドウ・グリフアトラスは再生に追随し続け、`set_danmaku_enabled` は弾幕そのもののスイッチのままです。
-- `PresenterRuntime::danmaku_prepared()` は現在の計画ウィンドウそのもの（`Arc<DfmPreparedLayout>` とその世代、ウィンドウが変わるときだけ入れ替わる）を渡します：ホストは**自分が読んだ** `media_time` で `DfmPreparedLayout::frame_layout(media_time, generation)` を呼び、その瞬間のレイアウトを得ます。描くものが 1 フレーム遅れることはなく、位置がスレッド間の publish を通ることもありません。
+- Rust ホストは `set_danmaku_composited(false)` と `danmaku_prepared()` で画面の更新に合わせて弾幕を描けます。エンジンは計画ウィンドウを共有し、グリフの準備を続けます。弾幕付きキャプチャには有効な弾幕が含まれます。
 
 ## 0.3.9 - 2026-12-09
 

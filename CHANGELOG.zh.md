@@ -6,10 +6,8 @@
 
 ### 渲染
 
-- 视频着色器（wgpu、D3D11、Metal）在 `tone_map == 0`（SDR 内容进 SDR 目标时的恒等曲线）
-  时跳过 libplacebo 色调映射那一段：它此前对每个像素白跑 LMS / PQ 编解码 / IPT 往返。
-  在电视这类 GPU 上，这一段对 1920×800 一帧要 ~16ms，把渲染循环压在 ~52fps；
-  现在一帧 ~3ms，稳定 60fps。
+- wgpu、D3D11 和 Metal 在 SDR 视频与输出色域相同时跳过耗时的 IPT 转换，保留跨色域转换。
+- Metal、D3D11 和 wgpu 复用 HDR 转 SDR 后的视频画面，字幕、弹幕和后处理仍逐次刷新（#303）。
 
 ### HTTP 来源
 
@@ -19,8 +17,7 @@
 
 ### 弹幕
 
-- `set_danmaku_composited(false)` 让弹幕不再画进 presenter 渲染和导出的帧里，于是同一批弹幕只由宿主画一次；规划、规划窗口和字形图集照旧跟随播放推进，`set_danmaku_enabled` 仍然是弹幕本身的总开关。
-- `PresenterRuntime::danmaku_prepared()` 把当前规划窗口本身交给宿主（`Arc<DfmPreparedLayout>` + 它的代号，窗口变了才换）：宿主用**自己读到的** `media_time` 调 `DfmPreparedLayout::frame_layout(media_time, generation)`，得到那一刻的布局 —— 画出来的东西永远落后不了一帧，位置也不经过任何跨线程发布。
+- Rust 宿主可通过 `set_danmaku_composited(false)` 和 `danmaku_prepared()` 按屏幕刷新率自行绘制弹幕。引擎共享规划窗口并继续准备字形，显式带弹幕截图仍包含已启用的弹幕。
 
 ## 0.3.9 - 2026-12-09
 

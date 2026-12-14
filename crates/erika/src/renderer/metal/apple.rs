@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod danmaku;
+mod video_cache;
 use crate::renderer::danmaku_batch::{DanmakuBatch, DanmakuBatchGlyph, DanmakuBatchInstance};
 
 #[cfg(target_os = "macos")]
@@ -219,6 +220,7 @@ pub struct MetalRendererImpl {
     danmaku_vertex_buffer_acquisitions: u64,
     upscaler: LumaUpscaler,
     post_process: MetalPostProcess,
+    tone_map_cache: video_cache::ToneMapCache,
     last_submitted_command_buffer: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     pending_gpu_timing: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     stats: MetalRendererStats,
@@ -349,6 +351,7 @@ impl MetalRendererImpl {
                 upscaler
             },
             post_process: MetalPostProcess::default(),
+            tone_map_cache: Default::default(),
             last_submitted_command_buffer: None,
             pending_gpu_timing: None,
             stats: MetalRendererStats::default(),
@@ -436,6 +439,7 @@ impl MetalRendererImpl {
     }
 
     pub fn detach_surface(&mut self) {
+        self.clear_video_cache();
         self.layer = None;
         self.flutter_texture_attached = false;
         self.flutter_texture = None;
@@ -505,7 +509,9 @@ impl MetalRendererImpl {
             .upscaler
             .allocated_bytes()
             .saturating_add(self.post_process.allocated_bytes());
+        let video_frame_bytes = self.tone_map_cache.allocated_bytes();
         let renderer_tracked_bytes = drawable_estimated_bytes
+            .saturating_add(video_frame_bytes)
             .saturating_add(overlay_atlas_bytes)
             .saturating_add(overlay_key_bytes)
             .saturating_add(danmaku_atlas_bytes)
@@ -525,6 +531,7 @@ impl MetalRendererImpl {
             device_current_allocated_bytes: self.device.currentAllocatedSize() as u64,
             device_recommended_working_set_bytes,
             drawable_estimated_bytes,
+            video_frame_bytes,
             overlay_atlas_bytes,
             danmaku_atlas_bytes,
             danmaku_vertex_buffer_bytes,
@@ -1316,164 +1323,51 @@ impl MetalRendererImpl {
                 ),
             };
 
-            let descriptor = MTLRenderPassDescriptor::new();
-            let attachments = descriptor.colorAttachments();
-            let attachment = attachments.objectAtIndexedSubscript(0);
-            attachment.setTexture(Some(&*texture));
-            attachment.setLoadAction(MTLLoadAction::Clear);
-            attachment.setStoreAction(MTLStoreAction::Store);
-            attachment.setClearColor(MTLClearColor {
-                red: 0.0,
-                green: 0.0,
-                blue: 0.0,
-                alpha: if self.video_alpha_mode.has_alpha() {
-                    0.0
-                } else {
-                    1.0
-                },
-            });
-
-            if let Some((post_src, post_pipeline, post_sampler)) = post_pass {
-                // Pass 1: render the decoded/upscaled video picture into the
-                // offscreen RGB source texture sized to the presented rect.
-                let offscreen = MTLRenderPassDescriptor::new();
-                let off_att = offscreen.colorAttachments().objectAtIndexedSubscript(0);
-                off_att.setTexture(Some(&*post_src));
-                off_att.setLoadAction(MTLLoadAction::Clear);
-                off_att.setStoreAction(MTLStoreAction::Store);
-                off_att.setClearColor(MTLClearColor {
+            let target = post_pass.as_ref().map_or(&texture, |(src, _, _)| src);
+            let tonemap_to_sdr = uniforms.tone_map != 0 && self.output_mode == MetalOutputMode::Sdr;
+            let cache_key = frame
+                .frame_token
+                .filter(|_| tonemap_to_sdr && target.pixelFormat() == MTLPixelFormat::BGRA8Unorm)
+                .filter(|_| self.prepare_video_cache(target, post_main_active))
+                .map(|token| video_cache::Key {
+                    token,
+                    uniforms,
+                    upscaler: upscaled_luma_used
+                        .then(|| (self.upscaler.mode(), self.upscaler.active_backend())),
+                });
+            if !tonemap_to_sdr || frame.frame_token.is_none() {
+                self.clear_video_cache();
+            }
+            let hit = cache_key.is_some() && self.tone_map_cache.key == cache_key;
+            if !hit {
+                self.tone_map_cache.key = None;
+            }
+            let clear_alpha = if self.video_alpha_mode.has_alpha() {
+                0.0
+            } else {
+                1.0
+            };
+            let begin_pass = |output: &ProtocolObject<dyn MTLTexture>| {
+                let descriptor = MTLRenderPassDescriptor::new();
+                let attachment = descriptor.colorAttachments().objectAtIndexedSubscript(0);
+                attachment.setTexture(Some(output));
+                attachment.setLoadAction(MTLLoadAction::Clear);
+                attachment.setStoreAction(MTLStoreAction::Store);
+                attachment.setClearColor(MTLClearColor {
                     red: 0.0,
                     green: 0.0,
                     blue: 0.0,
-                    alpha: if self.video_alpha_mode.has_alpha() {
-                        0.0
-                    } else {
-                        1.0
-                    },
+                    alpha: clear_alpha,
                 });
-                let Some(video_enc) = command_buffer.renderCommandEncoderWithDescriptor(&offscreen)
-                else {
-                    return Err(PlayerError::Renderer(
-                        "renderCommandEncoderWithDescriptor(post_src) returned nil".to_string(),
-                    ));
-                };
-                video_enc.setRenderPipelineState(&pipeline);
-                video_enc.setFragmentTexture_atIndex(Some(luma), 0);
-                video_enc.setFragmentTexture_atIndex(Some(chroma), 1);
-                video_enc.setFragmentTexture_atIndex(Some(&gamut_lut), 2);
-                video_enc.setFragmentSamplerState_atIndex(Some(&sampler), 0);
-                video_enc.setVertexBytes_length_atIndex(
-                    NonNull::new(
-                        (&uniforms as *const VideoUniforms)
-                            .cast::<c_void>()
-                            .cast_mut(),
-                    )
-                    .expect("uniform pointer is non-null"),
-                    mem::size_of::<VideoUniforms>(),
-                    0,
-                );
-                video_enc.setFragmentBytes_length_atIndex(
-                    NonNull::new(
-                        (&uniforms as *const VideoUniforms)
-                            .cast::<c_void>()
-                            .cast_mut(),
-                    )
-                    .expect("uniform pointer is non-null"),
-                    mem::size_of::<VideoUniforms>(),
-                    0,
-                );
-                video_enc.drawPrimitives_vertexStart_vertexCount(
-                    MTLPrimitiveType::TriangleStrip,
-                    0,
-                    4,
-                );
-                let target_color = frame.pipeline.target;
-                let mut overlay = overlay;
-                if post_stage == PostProcessStage::Output {
-                    if let Some(overlay) = overlay.take() {
-                        self.draw_overlay_planes(
-                            &video_enc,
-                            overlay,
-                            layout,
-                            target_color,
-                            self.output_mode,
-                        )?;
-                    }
-                    if let Some(danmaku) = danmaku.as_ref() {
-                        self.draw_danmaku_plan(
-                            &video_enc,
-                            &command_buffer,
-                            danmaku.plan,
-                            layout,
-                            target_color,
-                            self.output_mode,
-                        )?;
-                    }
-                }
-                video_enc.endEncoding();
-
-                // Pass 2: run the post-process shader onto the drawable. For
-                // `Main` shaders, composite crisp subtitles and danmaku after.
-                let Some(encoder) = command_buffer.renderCommandEncoderWithDescriptor(&descriptor)
-                else {
-                    return Err(PlayerError::Renderer(
-                        "renderCommandEncoderWithDescriptor returned nil".to_string(),
-                    ));
-                };
-                let post_rect = if post_stage == PostProcessStage::Output {
-                    [
-                        0.0,
-                        0.0,
-                        self.stats.drawable_width.max(1) as f32,
-                        self.stats.drawable_height.max(1) as f32,
-                    ]
-                } else {
-                    layout.target_rect
-                };
-                let post_uniforms = PostProcessUniforms::new(
-                    (post_w as u32, post_h as u32),
-                    post_rect,
-                    (self.stats.drawable_width, self.stats.drawable_height),
-                    self.stats.rendered_frames as f64 / 60.0,
-                    self.stats.rendered_frames,
-                );
-                MetalPostProcess::encode(
-                    &encoder,
-                    &post_pipeline,
-                    &post_src,
-                    &post_sampler,
-                    &post_uniforms,
-                );
-
-                if post_stage == PostProcessStage::Main {
-                    if let Some(overlay) = overlay.take() {
-                        self.draw_overlay_planes(
-                            &encoder,
-                            overlay,
-                            layout,
-                            target_color,
-                            self.output_mode,
-                        )?;
-                    }
-                    if let Some(danmaku) = danmaku.as_ref() {
-                        self.draw_danmaku_plan(
-                            &encoder,
-                            &command_buffer,
-                            danmaku.plan,
-                            layout,
-                            target_color,
-                            self.output_mode,
-                        )?;
-                    }
-                }
-                encoder.endEncoding();
-            } else {
-                let Some(encoder) = command_buffer.renderCommandEncoderWithDescriptor(&descriptor)
-                else {
-                    return Err(PlayerError::Renderer(
-                        "renderCommandEncoderWithDescriptor returned nil".to_string(),
-                    ));
-                };
+                command_buffer
+                    .renderCommandEncoderWithDescriptor(&descriptor)
+                    .ok_or_else(|| {
+                        PlayerError::Renderer(
+                            "renderCommandEncoderWithDescriptor returned nil".to_string(),
+                        )
+                    })
+            };
+            let draw_video = |encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>| {
                 encoder.setRenderPipelineState(&pipeline);
                 encoder.setFragmentTexture_atIndex(Some(luma), 0);
                 encoder.setFragmentTexture_atIndex(Some(chroma), 1);
@@ -1504,28 +1398,96 @@ impl MetalRendererImpl {
                     0,
                     4,
                 );
-
+            };
+            let mut overlay = overlay;
+            let mut draw_overlays = |renderer: &mut Self,
+                                     encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>|
+             -> Result<()> {
                 let target_color = frame.pipeline.target;
-                if let Some(overlay) = overlay {
-                    self.draw_overlay_planes(
-                        &encoder,
+                if let Some(overlay) = overlay.take() {
+                    renderer.draw_overlay_planes(
+                        encoder,
                         overlay,
                         layout,
                         target_color,
-                        self.output_mode,
+                        renderer.output_mode,
                     )?;
                 }
                 if let Some(danmaku) = danmaku.as_ref() {
-                    self.draw_danmaku_plan(
-                        &encoder,
+                    renderer.draw_danmaku_plan(
+                        encoder,
                         &command_buffer,
                         danmaku.plan,
                         layout,
                         target_color,
-                        self.output_mode,
+                        renderer.output_mode,
                     )?;
                 }
+                Ok(())
+            };
 
+            // MAIN keeps its source clean. All other paths restore the video
+            // before compositing the current tick's overlays.
+            if !(post_main_active && hit) {
+                let private = self
+                    .tone_map_cache
+                    .private
+                    .as_ref()
+                    .filter(|_| cache_key.is_some());
+                if let Some((plane, _)) = private
+                    && !hit
+                {
+                    let encoder = begin_pass(plane)?;
+                    draw_video(&encoder);
+                    encoder.endEncoding();
+                }
+                let encoder = begin_pass(target)?;
+                if let Some((plane, copy)) = private {
+                    encoder.setRenderPipelineState(copy);
+                    encoder.setFragmentTexture_atIndex(Some(plane), 0);
+                    encoder.drawPrimitives_vertexStart_vertexCount(
+                        MTLPrimitiveType::Triangle,
+                        0,
+                        3,
+                    );
+                } else {
+                    draw_video(&encoder);
+                }
+                if !post_main_active {
+                    draw_overlays(self, &encoder)?;
+                }
+                encoder.endEncoding();
+            }
+            if let Some((post_src, post_pipeline, post_sampler)) = post_pass {
+                let encoder = begin_pass(&texture)?;
+                let post_rect = if post_stage == PostProcessStage::Output {
+                    [
+                        0.0,
+                        0.0,
+                        self.stats.drawable_width.max(1) as f32,
+                        self.stats.drawable_height.max(1) as f32,
+                    ]
+                } else {
+                    layout.target_rect
+                };
+                let post_uniforms = PostProcessUniforms::new(
+                    (post_w as u32, post_h as u32),
+                    post_rect,
+                    (self.stats.drawable_width, self.stats.drawable_height),
+                    self.stats.rendered_frames as f64 / 60.0,
+                    self.stats.rendered_frames,
+                );
+                MetalPostProcess::encode(
+                    &encoder,
+                    &post_pipeline,
+                    &post_src,
+                    &post_sampler,
+                    &post_uniforms,
+                );
+
+                if post_main_active {
+                    draw_overlays(self, &encoder)?;
+                }
                 encoder.endEncoding();
             }
             if let Some(drawable) = &drawable {
@@ -1542,6 +1504,12 @@ impl MetalRendererImpl {
                         command_buffer.status()
                     )));
                 }
+            }
+            self.tone_map_cache.key = cache_key;
+            if hit {
+                self.stats.tonemap_cache_hits += 1;
+            } else if tonemap_to_sdr {
+                self.stats.tonemap_passes += 1;
             }
             self.last_submitted_command_buffer = Some(command_buffer.clone());
             self.pending_gpu_timing = Some(command_buffer);
@@ -1823,6 +1791,7 @@ impl MetalRendererImpl {
         &mut self,
         model: Option<std::sync::Arc<crate::renderer::sr::model::SrModel>>,
     ) {
+        self.tone_map_cache.key = None;
         self.upscaler.set_custom_model(model);
     }
 
@@ -1854,9 +1823,13 @@ impl MetalRendererImpl {
         let Some(pending) = self.pending_gpu_timing.take() else {
             return;
         };
-        if pending.status() == MTLCommandBufferStatus::Completed {
-            let seconds = (pending.GPUEndTime() - pending.GPUStartTime()).max(0.0);
-            self.stats.last_gpu_duration = Duration::from_secs_f64(seconds);
+        match pending.status() {
+            MTLCommandBufferStatus::Completed => {
+                let seconds = (pending.GPUEndTime() - pending.GPUStartTime()).max(0.0);
+                self.stats.last_gpu_duration = Duration::from_secs_f64(seconds);
+            }
+            MTLCommandBufferStatus::Error => self.tone_map_cache.key = None,
+            _ => {}
         }
     }
 
@@ -3177,7 +3150,7 @@ fn configure_layer_dynamic_range(layer: &CAMetalLayer, enabled: bool) {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct VideoUniforms {
     is_p010: u32,
     full_range: u32,
@@ -4259,10 +4232,10 @@ float3 tone_map_nits(
         return clamp(apply_gamut_map(max(input_nits, float3(0.0)) / source_reference_white_nits(uniforms), uniforms)
             * source_reference_white_nits(uniforms), float3(0.0), float3(10000.0));
     }
-    // `tone_map == 0` is the identity curve (Clip): SDR content into an SDR
-    // target. The roundtrip below is then a no-op: a dozen `pow` calls per
-    // pixel that cancel out.
-    if (uniforms.tone_map == 0) {
+    // Clip alone does not imply identity. The IPT pass also converts
+    // primaries (packed as source << 8 | target) and can apply a gamut LUT.
+    if (uniforms.tone_map == 0u && uniforms.source_transfer < 3u && uniforms.gamut_lut_enabled == 0u
+        && (uniforms.gamut_primaries >> 8u) == (uniforms.gamut_primaries & 255u)) {
         return clamp(input_nits, float3(0.0), float3(10000.0));
     }
     // libplacebo color map: RGB in source primaries (absolute nits) to

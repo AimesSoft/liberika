@@ -131,15 +131,13 @@ Flutter wrapper は `addDanmakuTrackFile`、`addDanmakuTrackJson`、`removeDanma
 
 ### ホスト側で弾幕を描く
 
-presenter は既定で、描画・書き出すすべてのフレームに弾幕を合成しますが、描画はホストに移せます：`set_danmaku_composited(false)` の後は弾幕が `RenderFrameContext` に届かなくなり、ホストが自分で描きます。必要な出口は二つだけです：
+Rust ホストは `PresenterRuntime::set_danmaku_composited(false)` を呼び、画面や出力テクスチャに弾幕を自分で描画できます。再生、レイアウト計算、グリフの準備を進めるため、`render_tick` またはフレームの書き出しを続けてください。C ABI と Flutter では既定のエンジン合成が維持されます。
 
-- `danmaku_prepared()` は計画済みウィンドウ（`Arc<DfmPreparedLayout>` とその世代、ウィンドウが変わるときだけ入れ替わる）を渡します。ホストは**自分が読んだ** `media_time` で `DfmPreparedLayout::frame_layout(media_time, generation)` を呼び、その瞬間のレイアウト（画面上の各コメントのテキスト・位置・フォントサイズ・色・縁取り幅）を得ます。純粋な問い合わせなので、表示フレームごとに描くホストは毎フレーム一度呼ぶだけでよく、描くものが 1 フレーム遅れることはありません。
+presenter スレッドで tick や設定変更のたびに `danmaku_prepared()` を呼び、最新の `(Arc<DfmPreparedLayout>, generation)` を描画スレッドに渡します。`None` が返った場合やシーク、トラック変更時には古いウィンドウを破棄します。取得済みのスナップショットには不透明度などの変更が反映されないため、世代が同じでも新しいものに差し替えてください。
 
-座標は `DanmakuFrameLayout::viewport`（レンダーターゲットのピクセル空間）に属し、ホストは自分の目標サイズへ拡縮します。
+画面の更新ごとに現在の再生時刻で `window.frame_layout(media_time, generation)` を呼びます。座標は黒帯を含む `DanmakuFrameLayout::viewport` 全体が基準です。presenter スレッドで描画する場合は `danmaku_frame_layout(media_time)` を直接呼べます。
 
-ホストは**フレームごとの publish からレイアウトを取ってはいけません**（レンダー tick がメールボックスに書き、ホストが自分の時計で読む形）：二つの時計はずれ、ホストが同じ `media_time` を二度読むことがあり、同じ描画には damage が無いので、vsync ごとに要求していてもそのフレームは描かれません。ウィンドウに**自分**の瞬間を問い合わせてください。
-
-`set_danmaku_enabled(false)` とは別物です：そちらはレイアウトを空にして計画を止めますが、こちらは合成の一段だけを外します — 計画・計時ウィンドウ・グリフアトラスは presenter が描画・書き出す映像フレームに駆動されて再生に追随し続けます。C ABI と Flutter ラッパーは従来どおり合成し、新しい入口はまだありません。
+`set_danmaku_enabled(false)` は弾幕を非表示にし、計画を停止します。弾幕が有効なら、ホスト描画中も `capture_frame_rgba_with_danmaku` は弾幕を含み、通常の `capture_frame_rgba` は常に弾幕を除外します。
 
 ## 時間同期契約
 

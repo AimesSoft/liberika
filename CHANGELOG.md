@@ -6,12 +6,8 @@
 
 ### Renderer
 
-- The video shaders (wgpu, D3D11, Metal) skip the libplacebo tone-mapping block
-  when `tone_map == 0` — the identity curve that SDR content into an SDR target
-  gets: they were running the LMS / PQ encode-decode / IPT roundtrip per pixel
-  for nothing. On a TV-class GPU that block costs ~16 ms for a 1920x800 frame,
-  which pinned the render loop at ~52 fps; the frame is now ~3 ms and the loop
-  holds 60 fps.
+- The wgpu, D3D11 and Metal shaders skip the costly IPT round trip for SDR video with matching source and output primaries. Cross-gamut conversion is preserved.
+- Metal, D3D11 and wgpu reuse the HDR-to-SDR video image across display ticks. Subtitles, danmaku and post-processing still update on every tick (#303).
 
 ### HTTP sources
 
@@ -22,8 +18,7 @@
 
 ### Danmaku
 
-- `set_danmaku_composited(false)` keeps danmaku out of the frames this presenter renders and exports, so one host paints them once; planning, the planning window and the glyph atlas keep following playback, and `set_danmaku_enabled` stays the danmaku switch itself.
-- `PresenterRuntime::danmaku_prepared()` hands over the current planned window itself (`Arc<DfmPreparedLayout>` with its generation, replaced only when the window changes): the host asks `DfmPreparedLayout::frame_layout(media_time, generation)` for the layout of the `media_time` **it read itself**, so nothing it paints is a frame behind, and no position travels through a cross-thread publish.
+- Rust hosts can draw danmaku on their own display clock with `set_danmaku_composited(false)` and `danmaku_prepared()`. The presenter shares its layout window and keeps preparing glyphs. Explicit captures with danmaku still include enabled comments.
 
 ## 0.3.9 - 2026-12-09
 

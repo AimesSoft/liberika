@@ -124,6 +124,8 @@ background 再生と foreground の video 復帰中も、動作中の audio mast
 
 ## レンダラー
 
+HDR から SDR への変換時に、Metal、D3D11、wgpu は字幕と弾幕の合成前の映像を GPU テクスチャ 1 枚に保持します。映像フレーム、出力、ビューポート、超解像の結果、色域 LUT が変わると再描画します。後処理は tick ごとに実行し、MAIN は映像のみ、OUTPUT はその時点の合成結果を読みます。診断スナップショットの `hdr.tonemapPasses` と `hdr.tonemapCacheHits` の差分から変換回数と再利用回数を確認できます。
+
 ### Metal Renderer（macOS/iOS/tvOS）
 
 Apple platform の主 renderer です。

@@ -19,7 +19,9 @@ use std::{
 use wgpu::util::DeviceExt;
 
 mod danmaku;
+mod video_cache;
 use danmaku::{DanmakuDraws, DanmakuPipeline, DanmakuResources};
+use video_cache::{ToneMapCache, VideoKey};
 
 #[cfg(target_os = "android")]
 use crate::android::{AndroidDataSpaceErrorKind, AndroidNativeWindow};
@@ -100,6 +102,10 @@ pub struct WgpuRendererStats {
     pub cpu_video_frame_fallbacks: u64,
     pub hdr_source_frames: u64,
     pub sdr_tonemap_frames: u64,
+    /// wgpu HDR-to-SDR video draws submitted, including cache refreshes.
+    pub tonemap_passes: u64,
+    /// wgpu draws that reused the tone-mapped video plane.
+    pub tonemap_cache_hits: u64,
     pub danmaku_passes: u64,
     pub danmaku_items: u64,
     pub attached: bool,
@@ -340,10 +346,67 @@ fn quantize_luma_pq(nits: f32) -> u32 {
 /// Lazily-built GPU objects for the NV12/P010 video pipeline, tied to the color
 /// target format the pipeline was compiled for.
 struct VideoPipeline {
+    shader: wgpu::ShaderModule,
+    blit: std::sync::OnceLock<wgpu::RenderPipeline>,
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     format: wgpu::TextureFormat,
+}
+
+fn create_video_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    layout: Option<&wgpu::PipelineLayout>,
+    entry_point: &str,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(entry_point),
+        layout,
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("erika_video_vertex"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(entry_point),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn color_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    label: &str,
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    })
 }
 
 /// Lazily-built GPU objects for the overlay (subtitle/danmaku) compositing pass,
@@ -605,6 +668,7 @@ pub struct WgpuRenderer {
     /// 1x1x1 fallback view so binding 4 always has a valid resource.
     dummy_lut: Option<wgpu::TextureView>,
     current_video: Option<UploadedVideoFrame>,
+    tone_map_cache: ToneMapCache,
     current_video_visible: bool,
     upload_serial: u64,
     danmaku_atlas_cache: Option<WgpuDanmakuAtlasCache>,
@@ -1835,6 +1899,7 @@ impl WgpuRenderer {
             danmaku_pipeline: None,
             danmaku_resources: None,
             current_video: None,
+            tone_map_cache: ToneMapCache::default(),
             current_video_visible: false,
             upload_serial: 0,
             danmaku_atlas_cache: None,
@@ -2727,7 +2792,7 @@ impl WgpuRenderer {
         )
     }
 
-    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    #[cfg(any(test, target_os = "android", target_env = "ohos"))]
     fn upload_converted_rgb_texture(
         &mut self,
         texture: wgpu::Texture,
@@ -2749,6 +2814,8 @@ impl WgpuRenderer {
             uniforms: uniforms.rgb_texture_input(),
             source_color,
             frame_token,
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+            _linux_direct: None,
         });
         self.current_video_visible = true;
         Ok(())
@@ -3339,66 +3406,75 @@ impl WgpuRenderer {
         if gamut_lut_view.is_none() {
             video_uniforms.gamut_lut_enabled = 0;
         }
-        let dummy_lut_view = self.dummy_lut_view();
-        let gamut_binding = match &gamut_lut_view {
-            Some(view) => wgpu::BindingResource::TextureView(view),
-            None => wgpu::BindingResource::TextureView(&dummy_lut_view.expect("dummy LUT view")),
-        };
-        let video_format = self
-            .video_pipeline
-            .as_ref()
-            .ok_or_else(|| PlayerError::Renderer("video pipeline not initialized".to_string()))?
-            .format;
-        let post_stage = self.post_process.stage();
-        let (post_w, post_h) = if post_stage == PostProcessStage::Output {
-            (target_width.max(1), target_height.max(1))
-        } else {
-            (
-                viewport.width.round().max(1.0) as u32,
-                viewport.height.round().max(1.0) as u32,
-            )
-        };
-        let post_active = self
-            .post_process
-            .prepare(&self.device, post_w, post_h, video_format);
+        let gamut_binding = gamut_lut_view
+            .or_else(|| self.dummy_lut_view())
+            .ok_or_else(|| PlayerError::Renderer("missing gamut texture".to_string()))?;
         let pipeline = self
             .video_pipeline
             .as_ref()
             .ok_or_else(|| PlayerError::Renderer("video pipeline not initialized".to_string()))?;
-        let uniform_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("erika-wgpu-video-uniforms"),
-                contents: bytemuck::bytes_of(&video_uniforms),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("erika-wgpu-video-bind-group"),
-            layout: &pipeline.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(luma_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(chroma_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&pipeline.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: gamut_binding,
-                },
-            ],
-        });
+        let post_stage = self.post_process.stage();
+        let full_target = PresentationViewport {
+            x: 0.0,
+            y: 0.0,
+            width: target_width as f32,
+            height: target_height as f32,
+        };
+        let post_rect = if post_stage == PostProcessStage::Output {
+            full_target
+        } else {
+            viewport
+        };
+        let post_w = post_rect.width.round().max(1.0) as u32;
+        let post_h = post_rect.height.round().max(1.0) as u32;
+        let post_source =
+            if self
+                .post_process
+                .prepare(&self.device, post_w, post_h, pipeline.format)
+            {
+                self.post_process.source_view()
+            } else {
+                None
+            };
+        let main_source = post_source.filter(|_| post_stage == PostProcessStage::Main);
+        let composite_target = post_source
+            .filter(|_| post_stage == PostProcessStage::Output)
+            .unwrap_or(target_view);
+        let video_rect = if main_source.is_some() {
+            PresentationViewport {
+                x: 0.0,
+                y: 0.0,
+                width: post_w as f32,
+                height: post_h as f32,
+            }
+        } else {
+            viewport
+        };
 
+        // Resolve asynchronous SR and LUT work before checking the cache. A
+        // newly computed SR result can replace another with the same input mode.
+        let key = VideoKey {
+            frame_token,
+            output,
+            viewport: video_rect,
+            input_mode: video_uniforms.input_mode,
+            lut_ready: video_uniforms.gamut_lut_enabled != 0,
+        };
+        let tonemap_to_sdr = video_uniforms.tone_maps_to_sdr();
+        if tonemap_to_sdr {
+            self.tone_map_cache.prepare(
+                &self.device,
+                pipeline,
+                target_width,
+                target_height,
+                main_source,
+            );
+        } else {
+            self.tone_map_cache = ToneMapCache::default();
+        }
+        let plane = self.tone_map_cache.plane.as_ref();
+        let hit = plane.is_some_and(|cache| cache.key == Some(key))
+            && upscaled_output.as_ref().is_none_or(|sr| sr.cache_hit);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -3409,175 +3485,16 @@ impl WgpuRenderer {
         } else {
             wgpu::Color::BLACK
         };
-        let mut overlays_composited = false;
-        if post_active && let Some(post_src_view) = self.post_process.source_view() {
-            if post_stage == PostProcessStage::Output {
-                {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("erika-wgpu-output-post-src-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: post_src_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(clear_color),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(&pipeline.pipeline);
-                    pass.set_bind_group(0, &bind_group, &[]);
-                    pass.set_viewport(
-                        viewport.x,
-                        viewport.y,
-                        viewport.width,
-                        viewport.height,
-                        0.0,
-                        1.0,
-                    );
-                    pass.draw(0..3, 0..1);
-                    if !overlay_draws.is_empty() || !danmaku_draws.is_empty() {
-                        let overlay_pipeline = self.overlay_pipeline.as_ref().ok_or_else(|| {
-                            PlayerError::Renderer("overlay pipeline not initialized".to_string())
-                        })?;
-                        pass.set_pipeline(&overlay_pipeline.pipeline);
-                        pass.set_viewport(
-                            viewport.x,
-                            viewport.y,
-                            viewport.width,
-                            viewport.height,
-                            0.0,
-                            1.0,
-                        );
-                        for draw in &overlay_draws {
-                            pass.set_bind_group(0, &draw.bind_group, &[draw.dynamic_offset]);
-                            pass.draw(0..4, 0..1);
-                        }
-                        pass.set_viewport(
-                            0.0,
-                            0.0,
-                            target_width as f32,
-                            target_height as f32,
-                            0.0,
-                            1.0,
-                        );
-                        self.encode_danmaku_draws(&mut pass, &danmaku_draws);
-                    }
-                }
-                overlays_composited = true;
-                let post_uniforms = PostProcessUniforms::new(
-                    (post_w, post_h),
-                    [0.0, 0.0, target_width as f32, target_height as f32],
-                    (target_width, target_height),
-                    self.stats.rendered_frames as f64 / 60.0,
-                    self.stats.rendered_frames,
-                );
-                self.post_process.encode_pass(
-                    &self.device,
-                    &mut encoder,
-                    target_view,
-                    clear_color,
-                    (0.0, 0.0, target_width as f32, target_height as f32),
-                    &post_uniforms,
-                );
-            } else {
-                {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("erika-wgpu-video-post-src-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: post_src_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(clear_color),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(&pipeline.pipeline);
-                    pass.set_bind_group(0, &bind_group, &[]);
-                    pass.set_viewport(0.0, 0.0, post_w as f32, post_h as f32, 0.0, 1.0);
-                    pass.draw(0..3, 0..1);
-                }
-                let post_uniforms = PostProcessUniforms::new(
-                    (post_w, post_h),
-                    [viewport.x, viewport.y, viewport.width, viewport.height],
-                    (target_width, target_height),
-                    self.stats.rendered_frames as f64 / 60.0,
-                    self.stats.rendered_frames,
-                );
-                self.post_process.encode_pass(
-                    &self.device,
-                    &mut encoder,
-                    target_view,
-                    clear_color,
-                    (viewport.x, viewport.y, viewport.width, viewport.height),
-                    &post_uniforms,
-                );
+        let has_overlays = !overlay_draws.is_empty() || !danmaku_draws.is_empty();
+        let composite_overlays = |pass: &mut wgpu::RenderPass<'_>| -> Result<()> {
+            if !has_overlays {
+                return Ok(());
             }
-        } else {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("erika-wgpu-video-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&pipeline.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.set_viewport(
-                viewport.x,
-                viewport.y,
-                viewport.width,
-                viewport.height,
-                0.0,
-                1.0,
-            );
-            pass.draw(0..3, 0..1);
-        }
-
-        if !overlays_composited && (!overlay_draws.is_empty() || !danmaku_draws.is_empty()) {
             let overlay_pipeline = self.overlay_pipeline.as_ref().ok_or_else(|| {
                 PlayerError::Renderer("overlay pipeline not initialized".to_string())
             })?;
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("erika-wgpu-overlay-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        // Load to preserve the video plane, then alpha-blend overlays.
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+            // Subtitles stay in the picture. Danmaku can use the letterbox.
             pass.set_pipeline(&overlay_pipeline.pipeline);
-            // Subtitle coordinates are produced in the video-frame viewport.
-            // Composite them through the same aspect-fit viewport as the video
-            // so they stay inside the picture; only danmaku use the letterbox.
             pass.set_viewport(
                 viewport.x,
                 viewport.y,
@@ -3590,18 +3507,120 @@ impl WgpuRenderer {
                 pass.set_bind_group(0, &draw.bind_group, &[draw.dynamic_offset]);
                 pass.draw(0..4, 0..1);
             }
+            pass.set_viewport(0.0, 0.0, full_target.width, full_target.height, 0.0, 1.0);
+            self.encode_danmaku_draws(pass, &danmaku_draws);
+            Ok(())
+        };
+
+        if !hit {
+            let uniform_buffer =
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("erika-wgpu-video-uniforms"),
+                        contents: bytemuck::bytes_of(&video_uniforms),
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("erika-wgpu-video-bind-group"),
+                layout: &pipeline.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(luma_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(chroma_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&pipeline.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&gamut_binding),
+                    },
+                ],
+            });
+            let video_target = plane
+                .map(|cache| &cache.view)
+                .or(main_source)
+                .unwrap_or(composite_target);
+            let mut pass = color_pass(
+                &mut encoder,
+                "erika-wgpu-video-pass",
+                video_target,
+                wgpu::LoadOp::Clear(clear_color),
+            );
+            pass.set_pipeline(&pipeline.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
             pass.set_viewport(
-                0.0,
-                0.0,
-                target_width as f32,
-                target_height as f32,
+                video_rect.x,
+                video_rect.y,
+                video_rect.width,
+                video_rect.height,
                 0.0,
                 1.0,
             );
-            self.encode_danmaku_draws(&mut pass, &danmaku_draws);
+            pass.draw(0..3, 0..1);
+            if plane.is_none() && main_source.is_none() {
+                composite_overlays(&mut pass)?;
+            }
+        }
+        if let Some((blit, binding)) = plane.and_then(|cache| cache.blit.as_ref()) {
+            let mut pass = color_pass(
+                &mut encoder,
+                "erika-wgpu-cached-video-pass",
+                composite_target,
+                wgpu::LoadOp::Clear(clear_color),
+            );
+            pass.set_pipeline(blit);
+            pass.set_bind_group(0, binding, &[]);
+            pass.draw(0..3, 0..1);
+            composite_overlays(&mut pass)?;
+        }
+        if post_source.is_some() {
+            // OUTPUT sees the current overlays. MAIN sees only video and runs
+            // before overlays. Both shaders can depend on the presentation time.
+            let post_uniforms = PostProcessUniforms::new(
+                (post_w, post_h),
+                [post_rect.x, post_rect.y, post_rect.width, post_rect.height],
+                (target_width, target_height),
+                self.stats.rendered_frames as f64 / 60.0,
+                self.stats.rendered_frames,
+            );
+            self.post_process.encode_pass(
+                &self.device,
+                &mut encoder,
+                target_view,
+                clear_color,
+                (post_rect.x, post_rect.y, post_rect.width, post_rect.height),
+                &post_uniforms,
+            );
+            if main_source.is_some() && has_overlays {
+                let mut pass = color_pass(
+                    &mut encoder,
+                    "erika-wgpu-overlay-pass",
+                    target_view,
+                    wgpu::LoadOp::Load,
+                );
+                composite_overlays(&mut pass)?;
+            }
         }
 
         self.queue.submit(Some(encoder.finish()));
+        if let Some(plane) = &mut self.tone_map_cache.plane {
+            plane.key = Some(key);
+        }
+        if hit {
+            self.stats.tonemap_cache_hits += 1;
+        } else if tonemap_to_sdr {
+            self.stats.tonemap_passes += 1;
+        }
         Ok(danmaku_draws.len())
     }
 
@@ -4047,33 +4066,13 @@ impl WgpuRenderer {
                 bind_group_layouts: &[Some(&bind_group_layout)],
                 immediate_size: 0,
             });
-        let pipeline = self
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("erika-wgpu-video-pipeline"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("erika_video_vertex"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("erika_video_fragment"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
+        let pipeline = create_video_pipeline(
+            &self.device,
+            &shader,
+            format,
+            Some(&layout),
+            "erika_video_fragment",
+        );
         let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("erika-wgpu-video-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -4085,6 +4084,8 @@ impl WgpuRenderer {
             ..Default::default()
         });
         self.video_pipeline = Some(VideoPipeline {
+            shader,
+            blit: std::sync::OnceLock::new(),
             pipeline,
             bind_group_layout,
             sampler,
@@ -4873,6 +4874,7 @@ impl RendererBackend for WgpuRenderer {
     }
 
     fn detach_surface(&mut self) -> Result<()> {
+        self.tone_map_cache = ToneMapCache::default();
         self.flutter_metrics = None;
         self.flutter_frame = None;
         // Release native window references even when headless device recovery
@@ -5029,6 +5031,7 @@ impl RendererBackend for WgpuRenderer {
         self.flutter_frame = None;
         self.current_video_visible = false;
         self.current_video = None;
+        self.tone_map_cache = ToneMapCache::default();
         self.planar_upload_pool.clear();
         #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
@@ -5498,6 +5501,8 @@ impl RendererBackend for WgpuRenderer {
             hdr_source_frames: stats.hdr_source_frames,
             hdr10_output_frames: 0,
             sdr_tonemap_frames: stats.sdr_tonemap_frames,
+            tonemap_passes: stats.tonemap_passes,
+            tonemap_cache_hits: stats.tonemap_cache_hits,
             hdr10_metadata_updates: 0,
             hdr10_metadata_failures: 0,
             hdr10_output_failures: 0,
@@ -6366,6 +6371,10 @@ fn add_retired_renderer_stats(target: &mut RendererRuntimeStats, retired: Render
     target.hdr10_output_frames = target
         .hdr10_output_frames
         .saturating_add(retired.hdr10_output_frames);
+    target.tonemap_passes = target.tonemap_passes.saturating_add(retired.tonemap_passes);
+    target.tonemap_cache_hits = target
+        .tonemap_cache_hits
+        .saturating_add(retired.tonemap_cache_hits);
     target.sdr_tonemap_frames = target
         .sdr_tonemap_frames
         .saturating_add(retired.sdr_tonemap_frames);
@@ -6688,6 +6697,8 @@ mod tests {
             surface_height: 1080,
             rendered_frames: 4,
             hardware_video_frames: 5,
+            tonemap_passes: 2,
+            tonemap_cache_hits: 2,
             attached: true,
             ..RendererRuntimeStats::default()
         };
@@ -6696,6 +6707,8 @@ mod tests {
             surface_height: 720,
             rendered_frames: 7,
             hardware_video_frames: 9,
+            tonemap_passes: 3,
+            tonemap_cache_hits: 4,
             attached: false,
             ..RendererRuntimeStats::default()
         };
@@ -6707,6 +6720,8 @@ mod tests {
         assert!(current.attached);
         assert_eq!(current.rendered_frames, 11);
         assert_eq!(current.hardware_video_frames, 14);
+        assert_eq!(current.tonemap_passes, 5);
+        assert_eq!(current.tonemap_cache_hits, 6);
     }
 
     #[cfg(target_os = "android")]
@@ -7941,7 +7956,18 @@ mod tests {
             (235, 128, 128),
         ];
 
-        for uniforms in [sdr, identity, pq_target] {
+        // An identity tone curve still has to convert Display P3 to BT.709.
+        let p3 = VideoUniforms::from_pipeline(
+            &VideoRenderPipeline::new(
+                SourceColorState::new(ColorPrimaries::DisplayP3, crate::TransferFunction::Srgb),
+                crate::renderer::pipeline::TargetColorState::sdr(ColorPrimaries::Bt709),
+            ),
+            false,
+            false,
+        );
+        assert_eq!(p3.tone_map, 0);
+        assert_eq!(p3.gamut_lut_enabled, 0);
+        for uniforms in [sdr, identity, pq_target, p3] {
             for (y, cb, cr) in samples {
                 let (luma, chroma) = build_solid_nv12(4, 4, y, cb, cr);
                 let out = renderer

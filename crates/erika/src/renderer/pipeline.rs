@@ -1546,6 +1546,14 @@ impl VideoUniforms {
         self.input_mode & VIDEO_INPUT_P010_BYTES != 0
     }
 
+    /// Only the final SDR picture can be reused as an 8-bit video plane.
+    pub fn tone_maps_to_sdr(&self) -> bool {
+        self.tone_map != tone_map_code(ToneMapOperator::Clip)
+            && self.target_transfer != transfer_code(TransferFunction::Pq)
+            && self.edr_output == 0
+            && self.scene_linear == 0
+    }
+
     pub fn scene_linear_output(mut self) -> Self {
         self.scene_linear = 1;
         self

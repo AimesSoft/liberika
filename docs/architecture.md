@@ -196,6 +196,14 @@ Rust. See `docs/danmaku_architecture.md` for the full design.
 
 ## Renderer
 
+For HDR-to-SDR tone mapping, Metal, D3D11 and wgpu retain one GPU image
+before overlays.
+Repeated ticks reuse it until the uploaded frame, output, viewport, SR
+result or gamut LUT changes. MAIN post-processing reads the clean video
+image. OUTPUT post-processing reads the current composite. Both run each
+tick. Compare the changes in `hdr.tonemapPasses` and `hdr.tonemapCacheHits`
+in diagnostic snapshots to count video conversions and reuses.
+
 ### Metal Renderer (macOS/iOS/tvOS)
 
 The primary renderer for Apple platforms:
