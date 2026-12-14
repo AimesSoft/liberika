@@ -196,6 +196,14 @@ Rust. See `docs/danmaku_architecture.md` for the full design.
 
 ## Renderer
 
+For HDR-to-SDR tone mapping, Metal, D3D11 and wgpu retain one GPU image
+before overlays.
+Repeated ticks reuse it until the uploaded frame, output, viewport, SR
+result or gamut LUT changes. MAIN post-processing reads the clean video
+image. OUTPUT post-processing reads the current composite. Both run each
+tick. Compare the changes in `hdr.tonemapPasses` and `hdr.tonemapCacheHits`
+in diagnostic snapshots to count video conversions and reuses.
+
 ### Metal Renderer (macOS/iOS/tvOS)
 
 The primary renderer for Apple platforms:
@@ -255,12 +263,6 @@ Second renderer backend for portability:
   decoder callback context is still alive; presenter and GPU recovery never
   retain the decoder-owned AVFrame.
 - Color space conversion, tone mapping (same pipeline model as Metal).
-- For HDR-to-SDR tone mapping, wgpu retains one GPU image before overlays.
-  Repeated ticks reuse it until the uploaded frame, output, viewport, SR
-  result or gamut LUT changes. MAIN post-processing reads the clean video
-  image. OUTPUT post-processing reads the current composite. Both run each
-  tick. Compare the changes in `hdr.tonemapPasses` and `hdr.tonemapCacheHits`
-  in diagnostic snapshots to count video conversions and reuses.
 - Super resolution (`renderer/wgpu_sr.rs` with `renderer/sr/wgsl.rs`): every
   network mode (ArtCNN 1-7, Anime4K 16-25, `Custom`) plus `Fsr1`, from the same
   `SrModel` IR as D3D11 and Metal. Network output is a source-sized

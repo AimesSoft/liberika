@@ -237,6 +237,8 @@ pub struct MetalRendererStats {
     pub hdr_source_frames: u64,
     pub edr_rendered_frames: u64,
     pub sdr_tonemap_frames: u64,
+    pub tonemap_passes: u64,
+    pub tonemap_cache_hits: u64,
     pub output_mode_switches: u64,
     /// Host headroom reports accepted by `set_output_headroom`.
     pub headroom_updates: u64,
@@ -360,8 +362,8 @@ pub struct VideoRenderFrame<'a> {
     pub frame: &'a ImportedVideoFrame,
     pub pipeline: VideoRenderPipeline,
     /// Identifies the decoded frame across render ticks. The same token means
-    /// the luma plane is unchanged, letting the upscaler reuse its cached
-    /// output when a frame is presented for several vsync ticks.
+    /// the video planes are unchanged, allowing reuse of upscaling and tone
+    /// mapping results when the frame spans several vsync ticks.
     pub frame_token: Option<u64>,
 }
 
@@ -920,6 +922,7 @@ impl RendererBackend for MetalRenderer {
         self.current_generation = 1;
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
+            self.inner.clear_video_cache();
             if self.inner.has_surface() {
                 skip_on_backpressure(
                     "clear_current_frame",
@@ -1164,8 +1167,8 @@ impl RendererBackend for MetalRenderer {
             hdr_source_frames: stats.hdr_source_frames,
             hdr10_output_frames: 0,
             sdr_tonemap_frames: stats.sdr_tonemap_frames,
-            tonemap_passes: 0,
-            tonemap_cache_hits: 0,
+            tonemap_passes: stats.tonemap_passes,
+            tonemap_cache_hits: stats.tonemap_cache_hits,
             hdr10_metadata_updates: 0,
             hdr10_metadata_failures: 0,
             hdr10_output_failures: 0,
@@ -1177,13 +1180,13 @@ impl RendererBackend for MetalRenderer {
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             let mut stats = self.inner.resource_stats();
-            stats.video_frame_bytes = self
+            let source_bytes = self
                 .current_frame
                 .as_ref()
                 .map_or(0, ImportedVideoFrame::allocated_bytes);
-            stats.renderer_tracked_bytes = stats
-                .renderer_tracked_bytes
-                .saturating_add(stats.video_frame_bytes);
+            stats.video_frame_bytes = stats.video_frame_bytes.saturating_add(source_bytes);
+            stats.renderer_tracked_bytes =
+                stats.renderer_tracked_bytes.saturating_add(source_bytes);
             stats
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]

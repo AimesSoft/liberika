@@ -76,6 +76,7 @@ mod capture;
 mod danmaku;
 mod p010_upload;
 mod post_process;
+mod video_cache;
 use danmaku::{D3d11DanmakuBatch, D3d11DanmakuDraws, D3d11DanmakuPipeline};
 use post_process::D3d11PostProcess;
 
@@ -1001,6 +1002,8 @@ pub struct D3d11RendererStats {
     pub hdr_source_frames: u64,
     pub hdr10_output_frames: u64,
     pub sdr_tonemap_frames: u64,
+    pub tonemap_passes: u64,
+    pub tonemap_cache_hits: u64,
     pub hdr10_metadata_updates: u64,
     pub hdr10_metadata_failures: u64,
     pub hdr10_output_failures: u64,
@@ -1530,6 +1533,7 @@ pub struct D3d11Renderer {
     upscaler: D3d11Upscaler,
     fsr1: D3d11Fsr1,
     post_process: D3d11PostProcess,
+    tone_map_cache: video_cache::ToneMapCache,
     /// NVIDIA RTX Video / Intel VSR, created on first use per device.
     /// `Err` keeps the reason it is unavailable.
     vsr: Option<std::result::Result<D3d11VideoSuperResolution, String>>,
@@ -1607,6 +1611,7 @@ impl D3d11Renderer {
             upscaler: D3d11Upscaler::new(sr_accelerators),
             fsr1: D3d11Fsr1::default(),
             post_process: D3d11PostProcess::default(),
+            tone_map_cache: Default::default(),
             vsr: None,
             vsr_frames: 0,
             vsr_last_error: None,
@@ -1786,6 +1791,7 @@ impl D3d11Renderer {
     }
 
     fn invalidate_device(&mut self) {
+        self.tone_map_cache = Default::default();
         self.current_video = None;
         self.current_video_fence = None;
         self.subtitle_alpha_cache = None;
@@ -1995,6 +2001,7 @@ impl D3d11Renderer {
     }
 
     fn recreate_surface_targets(&mut self) -> Result<()> {
+        self.tone_map_cache = Default::default();
         self.presented_scene = None;
         let Some(surface) = self.surface.as_mut() else {
             return Ok(());
@@ -3116,7 +3123,9 @@ impl D3d11Renderer {
         // draws whose complete visible scene already reached this surface.
         // Pending LUT work must still be polled on a paused frame.
         let post_generation = self.post_process.generation();
+        // Post-process shaders may read the clock or frame number.
         if self.gamut_lut_job.is_none()
+            && !self.post_process.is_enabled()
             && self.presented_scene.as_ref().is_some_and(|scene| {
                 scene.matches(frame_token, self.upscaler_mode, post_generation, context)
             })
@@ -3234,9 +3243,10 @@ impl D3d11Renderer {
                 1.0
             },
         ];
-        unsafe {
-            state.context.ClearRenderTargetView(scene_rtv, &clear_color);
-        }
+        let post_main = post_rtv.is_some() && post_stage == PostProcessStage::Main;
+        let upscaler = video_override
+            .as_ref()
+            .map(|_| (self.upscaler_mode, self.upscaler_backend_status()));
         let draw_result: Result<()> = (|| {
             let full_surface_rect = D3d11DrawRect {
                 x: 0.0,
@@ -3244,105 +3254,95 @@ impl D3d11Renderer {
                 width: physical.width.max(1) as f32,
                 height: physical.height.max(1) as f32,
             };
-            if let Some(post_rtv) = post_rtv.as_ref()
-                && post_stage == PostProcessStage::Output
-            {
+            let picture_target = post_rtv.as_ref().unwrap_or(scene_rtv);
+            let picture_rect = if post_main {
+                D3d11DrawRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: post_w as f32,
+                    height: post_h as f32,
+                }
+            } else {
+                target_rect
+            };
+            let draw_video = || {
                 unsafe {
-                    state.context.ClearRenderTargetView(post_rtv, &clear_color);
+                    state
+                        .context
+                        .ClearRenderTargetView(picture_target, &clear_color);
                 }
                 state.draw_video(
                     video,
                     video_constants,
                     video_override.as_ref(),
                     gamut_lut.as_ref(),
-                    post_rtv,
-                    target_rect,
-                )?;
+                    picture_target,
+                    picture_rect,
+                )
+            };
+            if linear_target.is_none() && video_constants.tone_maps_to_sdr() {
+                let key = video_cache::Key {
+                    token: frame_token,
+                    lut_ready: video_constants.gamut_lut_enabled != 0,
+                    upscaler,
+                };
+                if self.tone_map_cache.draw(
+                    state,
+                    picture_target,
+                    post_main,
+                    (physical.width.max(1), physical.height.max(1)),
+                    key,
+                    draw_video,
+                )? {
+                    self.stats.tonemap_cache_hits += 1;
+                } else {
+                    self.stats.tonemap_passes += 1;
+                }
+            } else {
+                self.tone_map_cache = Default::default();
+                draw_video()?;
+            }
+            let draw_overlays = |target| -> Result<()> {
                 if !overlay_draws.is_empty() {
-                    state.draw_overlays(&overlay_draws, post_rtv, target_rect)?;
+                    // Subtitle coordinates follow the aspect-fit video viewport.
+                    state.draw_overlays(&overlay_draws, target, target_rect)?;
                 }
                 if !danmaku_draws.is_empty() {
-                    state.draw_danmaku(&danmaku_draws, post_rtv, full_surface_rect)?;
+                    state.draw_danmaku(&danmaku_draws, target, full_surface_rect)?;
                 }
+                Ok(())
+            };
+            if !post_main {
+                draw_overlays(picture_target)?;
+            }
+            if post_rtv.is_some() {
+                unsafe {
+                    state.context.ClearRenderTargetView(scene_rtv, &clear_color);
+                }
+                let rect = if post_main {
+                    target_rect
+                } else {
+                    full_surface_rect
+                };
                 let post_uniforms = PostProcessUniforms::new(
                     (post_w, post_h),
-                    [0.0, 0.0, post_w as f32, post_h as f32],
+                    [rect.x, rect.y, rect.width, rect.height],
                     (physical.width, physical.height),
                     self.stats.rendered_frames as f64 / 60.0,
                     self.stats.rendered_frames,
                 );
                 let post_viewport = D3D11_VIEWPORT {
-                    TopLeftX: 0.0,
-                    TopLeftY: 0.0,
-                    Width: post_w as f32,
-                    Height: post_h as f32,
+                    TopLeftX: rect.x,
+                    TopLeftY: rect.y,
+                    Width: rect.width.max(1.0),
+                    Height: rect.height.max(1.0),
                     MinDepth: 0.0,
                     MaxDepth: 1.0,
                 };
                 self.post_process
                     .draw(&state.context, scene_rtv, post_viewport, &post_uniforms);
-            } else {
-                if let Some(post_rtv) = post_rtv.as_ref() {
-                    unsafe {
-                        state.context.ClearRenderTargetView(post_rtv, &clear_color);
-                    }
-                    state.draw_video(
-                        video,
-                        video_constants,
-                        video_override.as_ref(),
-                        gamut_lut.as_ref(),
-                        post_rtv,
-                        D3d11DrawRect {
-                            x: 0.0,
-                            y: 0.0,
-                            width: post_w as f32,
-                            height: post_h as f32,
-                        },
-                    )?;
-                    let post_uniforms = PostProcessUniforms::new(
-                        (post_w, post_h),
-                        [
-                            target_rect.x,
-                            target_rect.y,
-                            target_rect.width,
-                            target_rect.height,
-                        ],
-                        (physical.width, physical.height),
-                        self.stats.rendered_frames as f64 / 60.0,
-                        self.stats.rendered_frames,
-                    );
-                    let post_viewport = D3D11_VIEWPORT {
-                        TopLeftX: target_rect.x,
-                        TopLeftY: target_rect.y,
-                        Width: target_rect.width.max(1.0),
-                        Height: target_rect.height.max(1.0),
-                        MinDepth: 0.0,
-                        MaxDepth: 1.0,
-                    };
-                    self.post_process.draw(
-                        &state.context,
-                        scene_rtv,
-                        post_viewport,
-                        &post_uniforms,
-                    );
-                } else {
-                    state.draw_video(
-                        video,
-                        video_constants,
-                        video_override.as_ref(),
-                        gamut_lut.as_ref(),
-                        scene_rtv,
-                        target_rect,
-                    )?;
-                }
-                if !overlay_draws.is_empty() {
-                    // Subtitle coordinates are produced in the video-frame viewport.
-                    // Composite them through the same aspect-fit viewport as the video
-                    // so resizing the window cannot stretch the subtitle independently.
-                    state.draw_overlays(&overlay_draws, scene_rtv, target_rect)?;
-                }
-                if !danmaku_draws.is_empty() {
-                    state.draw_danmaku(&danmaku_draws, scene_rtv, full_surface_rect)?;
+                if post_main {
+                    draw_overlays(scene_rtv)?;
                 }
             }
             if let Some((_, linear_srv)) = linear_target.as_ref() {
@@ -3560,6 +3560,7 @@ impl RendererBackend for D3d11Renderer {
         }
         self.current_video_fence = None;
         self.presented_scene = None;
+        self.tone_map_cache = Default::default();
         self.surface = None;
         self.subtitle_alpha_cache = None;
         self.danmaku_atlas_cache = None;
@@ -3617,6 +3618,7 @@ impl RendererBackend for D3d11Renderer {
 
     fn clear_current_frame(&mut self) -> Result<()> {
         self.retire_current_video()?;
+        self.tone_map_cache = Default::default();
         if let Some(state) = self.state.as_mut() {
             state.p010_chroma_staging = None;
         }
@@ -3679,9 +3681,11 @@ impl RendererBackend for D3d11Renderer {
 
     fn resource_stats(&self) -> RendererResourceStats {
         let upscaler_bytes = self.upscaler.allocated_bytes() + self.fsr1.allocated_bytes();
+        let video_frame_bytes = self.tone_map_cache.allocated_bytes();
         RendererResourceStats {
+            video_frame_bytes,
             upscaler_bytes,
-            renderer_tracked_bytes: upscaler_bytes,
+            renderer_tracked_bytes: upscaler_bytes.saturating_add(video_frame_bytes),
             ..RendererResourceStats::default()
         }
     }
@@ -3707,6 +3711,8 @@ impl RendererBackend for D3d11Renderer {
             hdr_source_frames: self.stats.hdr_source_frames,
             hdr10_output_frames: self.stats.hdr10_output_frames,
             sdr_tonemap_frames: self.stats.sdr_tonemap_frames,
+            tonemap_passes: self.stats.tonemap_passes,
+            tonemap_cache_hits: self.stats.tonemap_cache_hits,
             hdr10_metadata_updates: self.stats.hdr10_metadata_updates,
             hdr10_metadata_failures: self.stats.hdr10_metadata_failures,
             hdr10_output_failures: self.stats.hdr10_output_failures,
@@ -3806,6 +3812,7 @@ impl RendererBackend for D3d11Renderer {
         &mut self,
         model: Option<std::sync::Arc<crate::renderer::sr::model::SrModel>>,
     ) {
+        self.tone_map_cache = Default::default();
         self.presented_scene = None;
         match self.state.as_ref() {
             Some(state) => self.upscaler.set_custom_model(&state.device, model),
@@ -5290,6 +5297,75 @@ mod tests {
             .set_device(device.unwrap(), context.unwrap())
             .unwrap();
         renderer
+    }
+
+    #[test]
+    fn tone_map_cache_restores_video_before_overlay_and_preserves_scene_skip() {
+        let mut renderer = software_test_renderer();
+        renderer
+            .attach_surface(PlatformSurface::FlutterTexture(
+                crate::core::FlutterTextureHandle::new(
+                    FlutterTextureKind::WindowsTextureRegistrar,
+                    1,
+                    4,
+                    4,
+                    1.0,
+                ),
+            ))
+            .unwrap();
+        let upload = |renderer: &mut D3d11Renderer, luma| {
+            renderer
+                .upload_planar_frame(
+                    &PlanarFrame {
+                        format: PlanarPixelFormat::Nv12,
+                        width: 4,
+                        height: 4,
+                        luma: vec![luma; 16],
+                        chroma: vec![128; 8],
+                    },
+                    SourceColorState::new(ColorPrimaries::Bt709, TransferFunction::Pq),
+                )
+                .unwrap();
+        };
+        let overlay = OverlayFrame {
+            pts: Duration::ZERO,
+            viewport: crate::overlay::OverlayViewport::new(4, 4),
+            subtitle_planes: vec![crate::subtitle::SubtitleBitmapPlane::new(
+                0,
+                0,
+                4,
+                4,
+                [255, 0, 0, 255].repeat(16),
+            )],
+            subtitle_alpha_planes: vec![],
+            subtitle_changed: true,
+        };
+        let draw = |renderer: &mut D3d11Renderer, overlay: Option<&OverlayFrame>| {
+            let context = RenderFrameContext::new(Duration::ZERO, 1).overlay(overlay);
+            assert!(renderer.render_current_frame(context).unwrap());
+            read_bgra_pixel(
+                renderer.state.as_ref().unwrap(),
+                renderer
+                    .surface
+                    .as_ref()
+                    .unwrap()
+                    .published_texture
+                    .as_ref()
+                    .unwrap(),
+            )
+        };
+        upload(&mut renderer, 16);
+        assert_eq!(draw(&mut renderer, Some(&overlay)), [0, 0, 255, 255]);
+        let clean = draw(&mut renderer, None);
+        assert_eq!(clean, [0, 0, 0, 255]);
+        assert_eq!(draw(&mut renderer, None), clean);
+        assert_eq!(renderer.stats.tonemap_passes, 1);
+        assert_eq!(renderer.stats.tonemap_cache_hits, 1);
+        upload(&mut renderer, 200);
+        assert_ne!(draw(&mut renderer, None), clean);
+        assert_eq!(renderer.stats.tonemap_passes, 2);
+        renderer.clear_current_frame().unwrap();
+        assert_eq!(renderer.tone_map_cache.allocated_bytes(), 0);
     }
 
     #[test]

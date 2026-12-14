@@ -124,6 +124,8 @@ background 再生と foreground の video 復帰中も、動作中の audio mast
 
 ## レンダラー
 
+HDR から SDR への変換時に、Metal、D3D11、wgpu は字幕と弾幕の合成前の映像を GPU テクスチャ 1 枚に保持します。映像フレーム、出力、ビューポート、超解像の結果、色域 LUT が変わると再描画します。後処理は tick ごとに実行し、MAIN は映像のみ、OUTPUT はその時点の合成結果を読みます。診断スナップショットの `hdr.tonemapPasses` と `hdr.tonemapCacheHits` の差分から変換回数と再利用回数を確認できます。
+
 ### Metal Renderer（macOS/iOS/tvOS）
 
 Apple platform の主 renderer です。
@@ -157,7 +159,6 @@ Windows のネイティブ renderer（`renderer/d3d11.rs`）：
 - Android MediaCodec Surface を AHardwareBuffer/Vulkan で import。native interop が使えない場合は ByteBuffer/CPU upload に明示的に fallback します。
 - 共通の `renderer/frame.rs` boundary は geometry/color metadata と、FFmpeg decoded frame または独立した prepared AHardwareBuffer を保持します。MediaCodec Surface の AVFrame は decoder callback context が有効な playback worker 上で解放され、presenter と GPU recovery は decoder-owned AVFrame を保持しません。
 - 色空間変換と tone mapping（Metal と同じ pipeline model）。
-- HDR から SDR への変換時に、wgpu は字幕と弾幕の合成前の映像を GPU テクスチャ 1 枚に保持します。映像フレーム、出力、ビューポート、超解像の結果、色域 LUT が変わると再描画します。後処理は tick ごとに実行し、MAIN は映像のみ、OUTPUT はその時点の合成結果を読みます。診断スナップショットの `hdr.tonemapPasses` と `hdr.tonemapCacheHits` の差分から変換回数と再利用回数を確認できます。
 - 超解像（`renderer/wgpu_sr.rs` と `renderer/sr/wgsl.rs`）: D3D11、Metal と同じ `SrModel` IR から、すべてのネットワークモード（ArtCNN 1-7、Anime4K 16-25、`Custom`）と `Fsr1` を実行します。ネットワークの出力は packed 2x2 depth-to-space quad を持つ source-sized の `Rgba16Float` texture で、FSR1 は表示サイズの luma texture を書き出します。native luma と Android の変換済み nonlinear RGB texture の両方を受け付け、chroma は `rgb + (Y_sr - Y)` で保持します。`PlatformVideo` と `MetalFxSpatial` は `Inactive` です。GLES 3.0 は compute を試さず、構造化された `native_luma_sampling` fallback とともに `Inactive` を報告します。
 - subtitle/danmaku composite、frame capture、headless testing 用 offscreen target。display surface が extended-linear の場合も screenshot は常に SDR RGBA8 target へ offscreen render し、未マップの scRGB 値を SDR pixel として返しません。
 - surface handle model は macOS NSView、iOS UIView、Windows HWND、X11/Wayland、Android native window、OpenHarmony `OHNativeWindow` をカバーします。

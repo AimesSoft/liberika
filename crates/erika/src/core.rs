@@ -1294,9 +1294,9 @@ pub struct RendererRuntimeStats {
     pub hdr_source_frames: u64,
     pub hdr10_output_frames: u64,
     pub sdr_tonemap_frames: u64,
-    /// wgpu HDR-to-SDR video draws submitted, including cache refreshes.
+    /// HDR-to-SDR video draws submitted, including cache refreshes.
     pub tonemap_passes: u64,
-    /// wgpu draws that reused the tone-mapped video plane.
+    /// Draws that reused the tone-mapped video plane.
     pub tonemap_cache_hits: u64,
     pub hdr10_metadata_updates: u64,
     pub hdr10_metadata_failures: u64,

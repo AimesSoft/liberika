@@ -3460,10 +3460,7 @@ impl WgpuRenderer {
             input_mode: video_uniforms.input_mode,
             lut_ready: video_uniforms.gamut_lut_enabled != 0,
         };
-        let tonemap_to_sdr = video_uniforms.tone_map != 0
-            && video_uniforms.target_transfer != 3
-            && video_uniforms.edr_output == 0
-            && video_uniforms.scene_linear == 0;
+        let tonemap_to_sdr = video_uniforms.tone_maps_to_sdr();
         if tonemap_to_sdr {
             self.tone_map_cache.prepare(
                 &self.device,
