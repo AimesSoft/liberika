@@ -13,7 +13,14 @@ pub(super) struct VideoKey {
     pub lut_ready: bool,
 }
 
+#[derive(Default)]
 pub(super) struct ToneMapCache {
+    pub plane: Option<VideoPlane>,
+    // Do not retry a failed allocation every vsync on a memory-limited GPU.
+    failed: Option<(wgpu::Extent3d, wgpu::TextureFormat)>,
+}
+
+pub(super) struct VideoPlane {
     pub key: Option<VideoKey>,
     pub view: wgpu::TextureView,
     // MAIN post-processing already provides a clean video texture and samples
@@ -23,7 +30,7 @@ pub(super) struct ToneMapCache {
 
 impl ToneMapCache {
     pub fn prepare(
-        slot: &mut Option<Self>,
+        &mut self,
         device: &wgpu::Device,
         pipeline: &VideoPipeline,
         width: u32,
@@ -31,8 +38,12 @@ impl ToneMapCache {
         main_source: Option<&wgpu::TextureView>,
     ) {
         if let Some(source) = main_source {
-            if slot.as_ref().is_none_or(|cache| cache.view != *source) {
-                *slot = Some(Self {
+            if self
+                .plane
+                .as_ref()
+                .is_none_or(|cache| cache.view != *source)
+            {
+                self.plane = Some(VideoPlane {
                     key: None,
                     view: source.clone(),
                     blit: None,
@@ -46,13 +57,18 @@ impl ToneMapCache {
             height,
             depth_or_array_layers: 1,
         };
-        if slot.as_ref().is_some_and(|cache| {
+        if self.plane.as_ref().is_some_and(|cache| {
             let texture = cache.view.texture();
             cache.blit.is_some() && texture.size() == size && texture.format() == pipeline.format
         }) {
             return;
         }
 
+        self.plane = None;
+        if self.failed == Some((size, pipeline.format)) {
+            return;
+        }
+        let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("erika-wgpu-tone-mapped-video"),
             size,
@@ -63,6 +79,22 @@ impl ToneMapCache {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
+        if let Some(error) = pollster::block_on(oom.pop()) {
+            self.failed = Some((size, pipeline.format));
+            crate::trace::diagnostic(
+                serde_json::json!({
+                    "event": "video_tonemap_cache",
+                    "renderer": "wgpu",
+                    "stage": "allocation_failed",
+                    "width": width, "height": height,
+                    "reason": error.to_string(),
+                    "fallback": "direct_draw",
+                })
+                .to_string(),
+            );
+            return;
+        }
+        self.failed = None;
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let blit = pipeline.blit.get_or_init(|| {
             super::create_video_pipeline(
@@ -81,7 +113,7 @@ impl ToneMapCache {
                 resource: wgpu::BindingResource::TextureView(&view),
             }],
         });
-        *slot = Some(Self {
+        self.plane = Some(VideoPlane {
             key: None,
             view,
             blit: Some((blit.clone(), bind_group)),

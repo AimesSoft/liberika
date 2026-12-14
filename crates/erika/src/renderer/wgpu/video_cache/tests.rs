@@ -68,7 +68,7 @@ fn repeated_ticks_keep_danmaku_live_and_reuse_one_image() {
         assert_eq!(image.pixel(x, 0), [0, 255, 0, 255]);
         assert_eq!(image.pixel((x + 7) % 8, 0), [0, 0, 0, 255]);
         assert_eq!(image.pixel(4, 3)[0] > 50, frame % 2 != 0);
-        let view = &renderer.tone_map_cache.as_ref().unwrap().view;
+        let view = &renderer.tone_map_cache.plane.as_ref().unwrap().view;
         assert_eq!(storage.get_or_insert_with(|| view.clone()), view);
     }
     let stats = renderer.runtime_stats();
@@ -77,7 +77,7 @@ fn repeated_ticks_keep_danmaku_live_and_reuse_one_image() {
     assert_eq!(stats.tonemap_passes, 24);
     assert_eq!(stats.tonemap_cache_hits, 36);
     renderer.clear_current_frame().unwrap();
-    assert!(renderer.tone_map_cache.is_none());
+    assert!(renderer.tone_map_cache.plane.is_none());
 }
 
 #[test]
@@ -164,8 +164,70 @@ fn lut_completion_resize_and_sdr_do_not_reuse_stale_pixels() {
     for _ in 0..2 {
         let image = renderer.render_current_offscreen(None).unwrap().unwrap();
         assert!(image.pixel(0, 0)[0] > 200);
-        assert!(renderer.tone_map_cache.is_none());
+        assert!(renderer.tone_map_cache.plane.is_none());
     }
     assert_eq!(renderer.stats.tonemap_passes, 3);
     assert_eq!(renderer.stats.tonemap_cache_hits, 1);
+}
+
+#[test]
+fn unavailable_cache_draws_directly_and_retries_at_another_size() {
+    let mut renderer = WgpuRenderer::new().unwrap();
+    upload_rgb(&mut renderer, ColorPrimaries::Bt709, 130);
+    // Simulate a failed allocation without exhausting the machine's GPU memory.
+    renderer.tone_map_cache.failed = Some((
+        wgpu::Extent3d {
+            width: 8,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        OFFSCREEN_FORMAT,
+    ));
+    let direct = renderer.render_current_offscreen(None).unwrap().unwrap();
+    assert!(direct.pixel(0, 0)[0] > 50);
+    renderer.render_current_offscreen(None).unwrap().unwrap();
+    assert!(renderer.tone_map_cache.plane.is_none());
+    assert_eq!(renderer.stats.tonemap_passes, 2);
+    renderer
+        .render_current_offscreen_sized(7, 4, None, None)
+        .unwrap()
+        .unwrap();
+    assert!(renderer.tone_map_cache.plane.is_some());
+    let cached = renderer.render_current_offscreen(None).unwrap().unwrap();
+    assert_eq!(cached.rgba, direct.rgba);
+    assert_eq!(
+        renderer
+            .render_current_offscreen(None)
+            .unwrap()
+            .unwrap()
+            .rgba,
+        direct.rgba
+    );
+    assert_eq!(renderer.stats.tonemap_cache_hits, 1);
+}
+
+#[test]
+fn switching_upscaling_rebuilds_the_same_upload() {
+    let mut renderer = WgpuRenderer::new().unwrap();
+    upload_rgb(&mut renderer, ColorPrimaries::Bt709, 100);
+    for (index, mode) in [
+        LumaUpscalerMode::Off,
+        LumaUpscalerMode::Fsr1,
+        LumaUpscalerMode::Off,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        renderer.set_luma_upscaler(mode);
+        renderer.upscaler.wait_ready().unwrap();
+        for _ in 0..2 {
+            renderer
+                .render_current_offscreen_sized(16, 8, None, None)
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(renderer.stats.tonemap_passes, index as u64 + 1);
+        assert_eq!(renderer.stats.tonemap_cache_hits, index as u64 + 1);
+    }
+    assert_eq!(renderer.upscaler.stats().upscaled_frames, 1);
 }

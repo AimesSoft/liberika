@@ -668,7 +668,7 @@ pub struct WgpuRenderer {
     /// 1x1x1 fallback view so binding 4 always has a valid resource.
     dummy_lut: Option<wgpu::TextureView>,
     current_video: Option<UploadedVideoFrame>,
-    tone_map_cache: Option<ToneMapCache>,
+    tone_map_cache: ToneMapCache,
     current_video_visible: bool,
     upload_serial: u64,
     danmaku_atlas_cache: Option<WgpuDanmakuAtlasCache>,
@@ -1899,7 +1899,7 @@ impl WgpuRenderer {
             danmaku_pipeline: None,
             danmaku_resources: None,
             current_video: None,
-            tone_map_cache: None,
+            tone_map_cache: ToneMapCache::default(),
             current_video_visible: false,
             upload_serial: 0,
             danmaku_atlas_cache: None,
@@ -3460,13 +3460,12 @@ impl WgpuRenderer {
             input_mode: video_uniforms.input_mode,
             lut_ready: video_uniforms.gamut_lut_enabled != 0,
         };
-        if video_uniforms.tone_map != 0
+        let tonemap_to_sdr = video_uniforms.tone_map != 0
             && video_uniforms.target_transfer != 3
             && video_uniforms.edr_output == 0
-            && video_uniforms.scene_linear == 0
-        {
-            ToneMapCache::prepare(
-                &mut self.tone_map_cache,
+            && video_uniforms.scene_linear == 0;
+        if tonemap_to_sdr {
+            self.tone_map_cache.prepare(
                 &self.device,
                 pipeline,
                 target_width,
@@ -3474,12 +3473,10 @@ impl WgpuRenderer {
                 main_source,
             );
         } else {
-            self.tone_map_cache = None;
+            self.tone_map_cache = ToneMapCache::default();
         }
-        let hit = self
-            .tone_map_cache
-            .as_ref()
-            .is_some_and(|cache| cache.key == Some(key))
+        let plane = self.tone_map_cache.plane.as_ref();
+        let hit = plane.is_some_and(|cache| cache.key == Some(key))
             && upscaled_output.as_ref().is_none_or(|sr| sr.cache_hit);
         let mut encoder = self
             .device
@@ -3552,9 +3549,7 @@ impl WgpuRenderer {
                     },
                 ],
             });
-            let video_target = self
-                .tone_map_cache
-                .as_ref()
+            let video_target = plane
                 .map(|cache| &cache.view)
                 .or(main_source)
                 .unwrap_or(composite_target);
@@ -3575,15 +3570,11 @@ impl WgpuRenderer {
                 1.0,
             );
             pass.draw(0..3, 0..1);
-            if self.tone_map_cache.is_none() && main_source.is_none() {
+            if plane.is_none() && main_source.is_none() {
                 composite_overlays(&mut pass)?;
             }
         }
-        if let Some((blit, binding)) = self
-            .tone_map_cache
-            .as_ref()
-            .and_then(|cache| cache.blit.as_ref())
-        {
+        if let Some((blit, binding)) = plane.and_then(|cache| cache.blit.as_ref()) {
             let mut pass = color_pass(
                 &mut encoder,
                 "erika-wgpu-cached-video-pass",
@@ -3625,13 +3616,13 @@ impl WgpuRenderer {
         }
 
         self.queue.submit(Some(encoder.finish()));
-        if let Some(cache) = &mut self.tone_map_cache {
-            cache.key = Some(key);
-            if hit {
-                self.stats.tonemap_cache_hits += 1;
-            } else {
-                self.stats.tonemap_passes += 1;
-            }
+        if let Some(plane) = &mut self.tone_map_cache.plane {
+            plane.key = Some(key);
+        }
+        if hit {
+            self.stats.tonemap_cache_hits += 1;
+        } else if tonemap_to_sdr {
+            self.stats.tonemap_passes += 1;
         }
         Ok(danmaku_draws.len())
     }
@@ -4886,7 +4877,7 @@ impl RendererBackend for WgpuRenderer {
     }
 
     fn detach_surface(&mut self) -> Result<()> {
-        self.tone_map_cache = None;
+        self.tone_map_cache = ToneMapCache::default();
         self.flutter_metrics = None;
         self.flutter_frame = None;
         // Release native window references even when headless device recovery
@@ -5043,7 +5034,7 @@ impl RendererBackend for WgpuRenderer {
         self.flutter_frame = None;
         self.current_video_visible = false;
         self.current_video = None;
-        self.tone_map_cache = None;
+        self.tone_map_cache = ToneMapCache::default();
         self.planar_upload_pool.clear();
         #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
