@@ -687,8 +687,12 @@ const methods = {
       upscaler: renderer.getUpscalerStatus(),
     };
   },
-  async open({ input, epoch, hardwareDecode: hardware = true }) {
+  async open({ input, epoch, hardwareDecode: hardware = true, rate }) {
     hardwareDecode = hardware;
+    // Player.open preserves rate across sources; keep the tempo side
+    // in sync instead of silently resetting to pitch-shifted 1x audio.
+    tempoRate =
+      Number.isFinite(rate) && rate >= 0.25 && rate <= 4 ? rate : 1;
     loaded = false;
     scanning = false;
     scanFinished = false;

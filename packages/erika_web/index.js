@@ -307,7 +307,7 @@ export class Player extends EventTarget {
     this.resetClock(0);
     this.info = null;
     this.stats = {};
-    const info = await this.request("open", { input, epoch: this.generation, hardwareDecode: options.hardwareDecode !== false });
+    const info = await this.request("open", { input, epoch: this.generation, hardwareDecode: options.hardwareDecode !== false, rate: this.rate });
     this.info = info;
     this.dispatchEvent(new CustomEvent("loaded", { detail: info }));
     return info;
@@ -444,12 +444,14 @@ export class Player extends EventTarget {
     if (!Number.isFinite(rate) || rate < 0.25 || rate > 4)
       throw new Error("Playback rate must be between 0.25 and 4");
     const time = this.currentTime;
-    this.rate = rate;
     try {
       // Older custom workers lack the tempo bridge; their blocks then
       // arrive unstretched and the playbackRate path below still applies.
+      // Assign rate only after the RPC: a tick recomputing currentTime
+      // with the new rate against the old anchor would jump.
       await this.request("setRate", { rate });
     } catch {}
+    this.rate = rate;
     await this.seek(time);
   }
   async destroy() {
