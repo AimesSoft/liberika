@@ -4,6 +4,15 @@
 
 ## Unreleased
 
+### Renderer
+
+- The video shaders (wgpu, D3D11, Metal) skip the libplacebo tone-mapping block
+  when `tone_map == 0` — the identity curve that SDR content into an SDR target
+  gets: they were running the LMS / PQ encode-decode / IPT roundtrip per pixel
+  for nothing. On a TV-class GPU that block costs ~16 ms for a 1920x800 frame,
+  which pinned the render loop at ~52 fps; the frame is now ~3 ms and the loop
+  holds 60 fps.
+
 ### HTTP sources
 
 - An open can send its HTTP(S) requests through an `http://host:port` proxy

@@ -4259,6 +4259,12 @@ float3 tone_map_nits(
         return clamp(apply_gamut_map(max(input_nits, float3(0.0)) / source_reference_white_nits(uniforms), uniforms)
             * source_reference_white_nits(uniforms), float3(0.0), float3(10000.0));
     }
+    // `tone_map == 0` is the identity curve (Clip): SDR content into an SDR
+    // target. The roundtrip below is then a no-op: a dozen `pow` calls per
+    // pixel that cancel out.
+    if (uniforms.tone_map == 0) {
+        return clamp(input_nits, float3(0.0), float3(10000.0));
+    }
     // libplacebo color map: RGB in source primaries (absolute nits) to
     // HPE-LMS, PQ-encode, IPT, map the intensity axis and apply the
     // hue-preserving chroma rule, optionally sample the 3D gamut LUT in
