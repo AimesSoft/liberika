@@ -163,6 +163,10 @@ cargo build -p erika_capi
 
 版本变化见 [CHANGELOG](CHANGELOG.md)。
 
+## 交流
+
+欢迎加入 QQ 群 **961207150**（AimesSoft 交流群）讨论。
+
 ## 许可证
 
 Rust workspace 使用 [MPL-2.0](LICENSE)。原生依赖的构建 profile 与许可说明见

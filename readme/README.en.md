@@ -173,6 +173,10 @@ See [building](../docs/building.md), [releasing](../docs/releasing.md) and
 
 Version history: [CHANGELOG](../CHANGELOG.md).
 
+## Community
+
+Feel free to join QQ group **961207150** (AimesSoft交流群) for discussion.
+
 ## License
 
 Rust workspace: [MPL-2.0](../LICENSE). Native dependency profiles and notices are

@@ -166,6 +166,10 @@ cargo build -p erika_capi
 
 変更履歴は [CHANGELOG](../CHANGELOG.md) にあります。
 
+## コミュニティ
+
+QQ グループ **961207150**（AimesSoft交流群）でも議論できます。
+
 ## ライセンス
 
 Rust workspace は [MPL-2.0](../LICENSE) です。ネイティブ依存のプロファイルとライセンスは
