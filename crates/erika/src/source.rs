@@ -704,6 +704,21 @@ impl HttpRangeSource {
             && (1..=HTTP_SMALL_STRIPE_BYTES).contains(&length)
     }
 
+    // A trailing MP4 index may fit in a single read. Keep the initial
+    // prefix only when that read can be bound to it with If-Range.
+    fn initial_tail_probe_length(&self, range: ByteRange) -> Option<u64> {
+        let length = range.length?;
+        let tail = self.content_length?.checked_sub(range.start)?;
+        (self.cache_start == 0
+            && self.cache_end() == HTTP_SMALL_STRIPE_BYTES
+            && range.start > HTTP_SMALL_STRIPE_BYTES + HTTP_REQUEST_MAX_BYTES
+            && self.small_window_read(length)
+            && (1..=length).contains(&tail)
+            && self.entity_validator.is_some()
+            && !has_http_range_headers(&self.http_headers))
+        .then_some(tail)
+    }
+
     fn fetch_length(&mut self, range: ByteRange) -> Result<Option<u64>> {
         Ok(match range.length {
             Some(length) => {
@@ -1052,6 +1067,26 @@ impl HttpRangeSource {
         }
     }
 
+    // An origin can fail to deliver its final bytes (#163). Treat transport
+    // failures at that boundary as EOF, preserving range and identity errors.
+    fn fetch_window_bytes(&mut self, start: u64, length: u64) -> Result<Vec<u8>> {
+        match self.fetch_range(ByteRange {
+            start,
+            length: Some(length),
+        }) {
+            Err(error @ SourceError::Http(_)) if self.window_ends_at_total(start, length) => {
+                http_trace_log(format!(
+                    "{{\"event\":\"http_tail_eof\",\"start\":{},\"length\":{},\"error\":\"{}\"}}",
+                    start,
+                    length,
+                    json_escape(&error.to_string()),
+                ));
+                Ok(Vec::new())
+            }
+            result => result,
+        }
+    }
+
     /// Make the cache cover `range`, downloading only what is missing.
     fn fetch_missing(&mut self, range: ByteRange) -> Result<()> {
         let Some(length) = range.length else {
@@ -1101,32 +1136,7 @@ impl HttpRangeSource {
             if request_length == 0 {
                 break;
             }
-            let fetched = match self.fetch_range(ByteRange {
-                start,
-                length: Some(request_length),
-            }) {
-                Ok(fetched) => fetched,
-                Err(error @ SourceError::Http(_))
-                    if self.window_ends_at_total(start, request_length) =>
-                {
-                    // The final range of the resource is boundary traffic: a
-                    // 206 that promises the tail and delivers nothing, a proxy
-                    // dropping the last body, a status the origin only serves
-                    // for the edge. Whatever the delivery failure, the fetch
-                    // already retried, and a window that runs to the resource
-                    // total ends the read instead of the session (issue #163).
-                    // Unverifiable answers (HttpRangeVerification) and entity
-                    // changes stay errors: those must fail loudly.
-                    http_trace_log(format!(
-                        "{{\"event\":\"http_tail_eof\",\"start\":{},\"length\":{},\"error\":\"{}\"}}",
-                        start,
-                        request_length,
-                        json_escape(&error.to_string()),
-                    ));
-                    break;
-                }
-                Err(error) => return Err(error),
-            };
+            let fetched = self.fetch_window_bytes(start, request_length)?;
             if fetched.is_empty() {
                 // An empty answer when bytes are known to exist is not EOF,
                 // unless the piece window runs to the end of the resource and
@@ -1170,27 +1180,7 @@ impl HttpRangeSource {
             self.cache_bytes.clear();
             return Ok(());
         }
-        let fetched = match self.fetch_range(ByteRange {
-            start: range.start,
-            length: Some(request_length),
-        }) {
-            Ok(fetched) => fetched,
-            Err(error @ SourceError::Http(_))
-                if self.window_ends_at_total(range.start, request_length) =>
-            {
-                // Same boundary rule as `fetch_missing`: a window that runs to
-                // the resource total may meet an origin that cannot deliver
-                // the final bytes, and that ends the read (issue #163).
-                http_trace_log(format!(
-                    "{{\"event\":\"http_tail_eof\",\"start\":{},\"length\":{},\"error\":\"{}\"}}",
-                    range.start,
-                    request_length,
-                    json_escape(&error.to_string()),
-                ));
-                Vec::new()
-            }
-            Err(error) => return Err(error),
-        };
+        let fetched = self.fetch_window_bytes(range.start, request_length)?;
         self.cache_start = range.start;
         self.cache_bytes = fetched;
         if self.cache_bytes.is_empty()
@@ -3232,6 +3222,17 @@ impl MediaSource for HttpRangeSource {
         // Fold in stripes the workers completed since the last read: the hit
         // checks below only see what is already in `cache_bytes`.
         self.drain_stripes();
+        if let Some(tail) = self.initial_tail_probe_length(range) {
+            // Avoid concurrent GETs on serial origins. Resume from the prefix
+            // so even a first packet straddling its end can use the stream.
+            self.kill_streams();
+            let bytes = self.fetch_window_bytes(range.start, tail)?;
+            if !bytes.is_empty() {
+                self.ensure_streams();
+            }
+            self.check_entity()?;
+            return Ok(bytes);
+        }
         self.trim_cache(range);
         self.stream_reader_end = range.start.saturating_add(range.length.unwrap_or(0));
         self.update_stream_backpressure();
@@ -6049,6 +6050,70 @@ mod tests {
                 .to_lowercase()
                 .contains(&format!("range: bytes={prefix}-\r\n"))
         );
+    }
+
+    #[test]
+    fn http_verified_tail_probe_keeps_the_prefix_and_resumes_across_its_end() {
+        let total = 8 * 1024 * 1024;
+        let (uri, _, _, heads) = spawn_concurrent_mock_http_server(total);
+        let mut source = HttpRangeSource::with_http_headers_and_read_ahead(
+            uri,
+            Vec::new(),
+            Some(HttpRangeSource::DEFAULT_READ_AHEAD_BYTES),
+        );
+        let prefix = HTTP_SMALL_STRIPE_BYTES;
+        source.content_length = Some(total);
+        source.cache_bytes = (0..prefix).map(|n| (n % 251) as u8).collect();
+        source.entity_validator = Some(Arc::from("\"v1\""));
+        let index = source
+            .read_range(ByteRange {
+                start: total - 4096,
+                length: Some(64 * 1024),
+            })
+            .unwrap();
+        assert_eq!(index.len(), 4096);
+        assert_eq!(index[0], ((total - 4096) % 251) as u8);
+        for start in [48, prefix - 32] {
+            let data = source
+                .read_range(ByteRange {
+                    start,
+                    length: Some(64 * 1024),
+                })
+                .unwrap();
+            assert_eq!(data.len(), 64 * 1024);
+            assert!(
+                data.iter()
+                    .enumerate()
+                    .all(|(i, &byte)| byte == ((start + i as u64) % 251) as u8)
+            );
+        }
+        let heads = heads.lock().unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(heads[0].to_lowercase().contains("if-range: \"v1\""));
+        assert_eq!(parse_range_head(&heads[1], total), (prefix, total - 1));
+    }
+
+    #[test]
+    fn http_tail_probe_rejects_a_changed_file_before_reusing_the_prefix() {
+        let total = 8 * 1024 * 1024;
+        let (uri, _) = spawn_mock_http_server(vec![MockResponse::immediate(
+            http_200_with_validator(b"new", "\"v2\"", 3),
+        )]);
+        let mut source = HttpRangeSource::with_http_headers_and_read_ahead(
+            uri,
+            Vec::new(),
+            Some(HttpRangeSource::DEFAULT_READ_AHEAD_BYTES),
+        );
+        source.content_length = Some(total);
+        source.cache_bytes = vec![1; HTTP_SMALL_STRIPE_BYTES as usize];
+        source.entity_validator = Some(Arc::from("\"v1\""));
+        for start in [total - 4096, 0] {
+            let result = source.read_range(ByteRange {
+                start,
+                length: Some(4096),
+            });
+            assert!(matches!(result, Err(SourceError::HttpEntityChanged)));
+        }
     }
 
     #[test]
