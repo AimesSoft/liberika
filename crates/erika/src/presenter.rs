@@ -352,18 +352,9 @@ pub struct PresenterRuntime {
     current_overlay: Option<CurrentOverlay>,
     debug_hud: DebugHud,
     current_danmaku: Option<DanmakuRenderPlan>,
-    /// Whether danmaku is composited into the frames this presenter renders and
-    /// exports. Off, a host paints [`PresenterRuntime::danmaku_frame_layout`]
-    /// itself; planning, glyph atlases and windows keep running either way.
+    /// Display and texture export only. Captures have their own opt-in flag.
     danmaku_composited: bool,
     current_danmaku_prepared: Option<CurrentDanmakuPrepared>,
-    /// The current window as a read-only snapshot for a host that paints danmaku
-    /// itself (it lives and dies with `current_danmaku_prepared`).
-    ///
-    /// The host asks `DfmPreparedLayout::frame_layout(media_time, generation)` on
-    /// its own thread, so "which instant" is the host's decision and it can never
-    /// read a result the presenter computed for an earlier frame.
-    danmaku_window: Option<Arc<DfmPreparedLayout>>,
     capture_danmaku: Option<CaptureDanmakuState>,
     /// Danmaku viewport of the latest native texture export, used for
     /// planning when no display surface is attached.
@@ -526,7 +517,8 @@ struct AsyncDanmakuPlanner {
 #[derive(Debug, Clone)]
 struct CurrentDanmakuPrepared {
     request: AsyncDanmakuPlanRequest,
-    prepared: DfmPreparedLayout,
+    // Paint edits only copy the window when another reader holds a snapshot.
+    prepared: Arc<DfmPreparedLayout>,
     rasterizer: DanmakuTextRasterizer,
     window_start: Duration,
     window_end: Duration,
@@ -872,7 +864,6 @@ impl PresenterRuntime {
             current_danmaku: None,
             danmaku_composited: true,
             current_danmaku_prepared: None,
-            danmaku_window: None,
             capture_danmaku: None,
             export_danmaku_viewport: None,
             danmaku_plan_replacement_pending: false,
@@ -1586,11 +1577,8 @@ impl PresenterRuntime {
         self.bump_danmaku_generation();
     }
 
-    /// Turns danmaku on or off. Off, the layout is emptied and planning stops.
-    ///
-    /// A host that paints danmaku itself (and needs the layout to keep
-    /// following playback) wants [`Self::set_danmaku_composited`]`(false)`
-    /// instead: same danmaku, still planned, just not painted into the frames.
+    /// Enables or disables danmaku planning and display. To keep planning
+    /// while drawing on the host, use [`Self::set_danmaku_composited`].
     pub fn set_danmaku_enabled(&mut self, enabled: bool) {
         let mut config = self.danmaku.config().clone();
         config.enabled = enabled;
@@ -1614,8 +1602,7 @@ impl PresenterRuntime {
             DanmakuConfigChange::PaintOnly => {
                 self.danmaku_planner.set_paint_config(config);
                 if let Some(prepared) = &mut self.current_danmaku_prepared {
-                    prepared.prepared.apply_paint_config(self.danmaku.config());
-                    self.refresh_danmaku_window();
+                    Arc::make_mut(&mut prepared.prepared).apply_paint_config(self.danmaku.config());
                 }
                 if self.danmaku.config().enabled {
                     self.refresh_current_danmaku_plan_from_prepared();
@@ -1629,10 +1616,6 @@ impl PresenterRuntime {
                 }
             }
             DanmakuConfigChange::Layout => {
-                if let Some(prepared) = &mut self.current_danmaku_prepared {
-                    prepared.prepared.apply_paint_config(&config);
-                    self.refresh_danmaku_window();
-                }
                 if size_only {
                     // Size-only results remain usable while dragging: scale them
                     // to the latest desired size. Keeping this generation also
@@ -1644,6 +1627,9 @@ impl PresenterRuntime {
                     self.refresh_current_danmaku_plan_from_prepared();
                     self.request_current_danmaku_plan_for_current_time();
                     return;
+                }
+                if let Some(prepared) = &mut self.current_danmaku_prepared {
+                    Arc::make_mut(&mut prepared.prepared).apply_paint_config(&config);
                 }
                 self.danmaku_font_size_update = None;
                 self.danmaku_planner
@@ -1662,75 +1648,53 @@ impl PresenterRuntime {
         Some(self.danmaku.config())
     }
 
-    /// Whether danmaku is composited into the frames this presenter renders and
-    /// exports. Danmaku itself is [`Self::set_danmaku_enabled`]'s switch; this
-    /// one only decides who paints it.
+    /// Whether the presenter includes danmaku in display and texture export frames.
     pub fn danmaku_composited(&self) -> bool {
         self.danmaku_composited
     }
 
-    /// Composites danmaku into the rendered and exported frames, or stops doing
-    /// so because the host paints [`Self::danmaku_frame_layout`] itself
-    /// (otherwise it is painted twice).
-    ///
-    /// Off, the layout still follows playback: the presenter keeps preparing
-    /// windows and rasterizing glyphs as it renders video frames, so
-    /// [`Self::danmaku_frame_layout`] stays current at the host's own rate. Do
-    /// not reach for [`Self::set_danmaku_enabled`] instead — turning danmaku off
-    /// empties the layout and stops planning.
+    /// Enables presenter composition (the default). Set this to `false` when
+    /// the host draws danmaku. Keep ticking or exporting to advance planning.
+    /// Explicit [`Self::capture_frame_rgba_with_danmaku`] requests still include
+    /// enabled danmaku. [`Self::set_danmaku_enabled`] controls planning itself.
     pub fn set_danmaku_composited(&mut self, composited: bool) {
         self.danmaku_composited = composited;
     }
 
-    /// Rebuild the snapshot a host holds (a shallow copy: the vectors hold `Arc`s).
-    ///
-    /// Paint-only changes — opacity, shadows, enable, random colours — do not
-    /// replan the window, so the snapshot has to be refreshed here or a host
-    /// would keep drawing the old style until the next window arrives.
-    fn refresh_danmaku_window(&mut self) {
-        self.danmaku_window = self
-            .current_danmaku_prepared
-            .as_ref()
-            .map(|prepared| Arc::new(prepared.prepared.clone()));
+    fn active_danmaku_window(&self) -> Option<&CurrentDanmakuPrepared> {
+        self.current_danmaku_prepared.as_ref().filter(|window| {
+            self.danmaku.config().enabled && self.danmaku_prepared_time_is_current(window)
+        })
     }
 
-    /// The planned window (immutable, replaced only when the window changes) and
-    /// its generation.
+    /// Shares the current layout window and generation with a host drawing on
+    /// another thread. Returns `None` while disabled or awaiting a valid window.
     ///
-    /// A host asks
-    /// [`DfmPreparedLayout::frame_layout`](crate::danmaku::DfmPreparedLayout::frame_layout)
-    /// on **its own** thread with the `media_time` it just read, so nothing it
-    /// paints can lag behind — the presenter never has to publish a result for
-    /// each display frame.
-    ///
-    /// A cheap `Arc` clone. `None` means there is no window yet, or danmaku is
-    /// off.
+    /// Call [`DfmPreparedLayout::frame_layout`] with the sampled media time and
+    /// returned generation. Refresh this pair after ticks and config changes.
+    /// Old snapshots are immutable, even across seeks or paint-only changes.
     pub fn danmaku_prepared(&self) -> Option<(Arc<DfmPreparedLayout>, u64)> {
-        let current = self.current_danmaku_prepared.as_ref()?;
-        Some((self.danmaku_window.clone()?, current.request.key.generation))
+        let current = self.active_danmaku_window()?;
+        Some((
+            Arc::clone(&current.prepared),
+            current.request.key.generation,
+        ))
     }
 
-    /// The danmaku at `media_time`, for a host that paints it itself: one
-    /// entry per comment on screen, in the coordinates of
-    /// [`DanmakuFrameLayout::viewport`] (the render target's).
-    ///
-    /// A pure query over the prepared window — it needs no new video frame, so
-    /// a host can ask once per display frame (60 Hz) while video keeps its own
-    /// content rate. `None` before a window exists (no viewport yet); empty
-    /// while danmaku is off, and for a `media_time` outside the window (a seek
-    /// until the next window arrives).
-    ///
-    /// Painting into that viewport's rectangle (the picture's, inside the
-    /// letterbox) keeps the layout aligned whatever the host's own size: a
-    /// resize shows this window until the next one arrives, as the composed
-    /// frames do.
+    /// Queries placements in the prepared viewport, including letterbox bars.
+    /// Returns `None` without an active window and an empty layout for a time
+    /// outside its bounds. This does not advance playback or prepare a window.
     pub fn danmaku_frame_layout(&self, media_time: Duration) -> Option<DanmakuFrameLayout> {
-        let prepared = self.current_danmaku_prepared.as_ref()?;
-        Some(
-            prepared
-                .prepared
-                .frame_layout(media_time, self.current_generation),
-        )
+        let window = self.active_danmaku_window()?;
+        let key = window.request.key;
+        if media_time < window.window_start || media_time > window.window_end {
+            return Some(DanmakuFrameLayout::empty(
+                media_time,
+                key.generation,
+                key.viewport,
+            ));
+        }
+        Some(window.prepared.frame_layout(media_time, key.generation))
     }
 
     /// Switches the neural luma upscaler at runtime. Backends without an
@@ -1989,8 +1953,10 @@ impl PresenterRuntime {
         } else {
             None
         };
-        let composited = self.danmaku_composited;
-        let danmaku = self.current_danmaku.as_ref().filter(|_| composited);
+        let danmaku = self
+            .current_danmaku
+            .as_ref()
+            .filter(|_| self.danmaku_composited);
         let context = RenderFrameContext::new(self.current_media_time, self.current_generation)
             .overlay(render_overlay)
             .danmaku(danmaku)
@@ -2480,7 +2446,8 @@ impl PresenterRuntime {
         Some(plan)
     }
 
-    /// Composites video, subtitles and enabled danmaku into a native GPU texture.
+    /// Exports video and subtitles into a native GPU texture. Enabled danmaku
+    /// are included when [`Self::danmaku_composited`] is true.
     ///
     /// No surface or pixel readback is involved. Returns `None` before the
     /// first video frame. Select `WgpuFallback`; currently implemented for
@@ -2535,8 +2502,11 @@ impl PresenterRuntime {
 
         let overlay = self.capture_overlay(width, height);
         let retargeted;
-        let composited = self.danmaku_composited;
-        let danmaku = match self.current_danmaku.as_ref().filter(|_| composited) {
+        let danmaku = match self
+            .current_danmaku
+            .as_ref()
+            .filter(|_| self.danmaku_composited)
+        {
             Some(plan) if plan.viewport != viewport => {
                 let mut plan = plan.clone();
                 plan.retarget(viewport);
@@ -2627,8 +2597,11 @@ impl PresenterRuntime {
 
         let overlay = self.capture_overlay(width, height);
         let retargeted;
-        let composited = self.danmaku_composited;
-        let danmaku = match self.current_danmaku.as_ref().filter(|_| composited) {
+        let danmaku = match self
+            .current_danmaku
+            .as_ref()
+            .filter(|_| self.danmaku_composited)
+        {
             Some(plan) if plan.viewport != viewport => {
                 let mut plan = plan.clone();
                 plan.retarget(viewport);
@@ -3179,10 +3152,9 @@ impl PresenterRuntime {
                 self.danmaku_plan_replacement_pending =
                     result.prepared.font_size() != self.danmaku.config().font_size;
                 self.danmaku_resize_settle_at = None;
-                self.danmaku_window = Some(Arc::new(result.prepared.clone()));
                 self.current_danmaku_prepared = Some(CurrentDanmakuPrepared {
                     request: result.request,
-                    prepared: result.prepared,
+                    prepared: Arc::new(result.prepared),
                     rasterizer: result.rasterizer,
                     window_start: result.window_start,
                     window_end: result.window_end,
@@ -3800,7 +3772,6 @@ impl PresenterRuntime {
         }
         self.current_danmaku = None;
         self.current_danmaku_prepared = None;
-        self.danmaku_window = None;
         self.danmaku_plan_replacement_pending = false;
         self.danmaku_resize_settle_at = None;
     }
@@ -5507,8 +5478,23 @@ mod tests {
             Ok(())
         }
 
-        fn render_current_frame(&mut self, _context: RenderFrameContext<'_>) -> Result<bool> {
+        fn render_current_frame(&mut self, context: RenderFrameContext<'_>) -> Result<bool> {
+            self.observe(context, context.output_width, context.output_height);
             Ok(false)
+        }
+
+        fn validate_export_texture_size(&mut self, _width: u32, _height: u32) -> Result<()> {
+            Ok(())
+        }
+
+        fn export_current_frame_texture(
+            &mut self,
+            context: RenderFrameContext<'_>,
+            width: u32,
+            height: u32,
+        ) -> Result<Option<crate::core::ExternalTextureFrame>> {
+            self.observe(context, width, height);
+            Ok(None)
         }
 
         fn capture_current_frame(
@@ -5517,6 +5503,17 @@ mod tests {
             width: u32,
             height: u32,
         ) -> Result<Option<crate::core::RendererFrameCapture>> {
+            self.observe(context, width, height);
+            Ok(Some(crate::core::RendererFrameCapture {
+                width,
+                height,
+                rgba: vec![0; width as usize * height as usize * 4],
+            }))
+        }
+    }
+
+    impl CaptureCompositionProbe {
+        fn observe(&self, context: RenderFrameContext<'_>, width: u32, height: u32) {
             *self.captured.lock().expect("capture probe mutex poisoned") =
                 Some(CapturedComposition {
                     has_overlay: context.overlay.is_some(),
@@ -5528,11 +5525,6 @@ mod tests {
                     width,
                     height,
                 });
-            Ok(Some(crate::core::RendererFrameCapture {
-                width,
-                height,
-                rgba: vec![0; width as usize * height as usize * 4],
-            }))
         }
     }
 
@@ -7196,7 +7188,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     generation,
                 },
             },
-            prepared: stale_prepared,
+            prepared: Arc::new(stale_prepared),
             rasterizer: stale_rasterizer,
             window_start: Duration::ZERO,
             window_end: Duration::from_secs(10),
@@ -7221,15 +7213,35 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         );
     }
 
-    /// A host lays out from the window itself, with the time it read.
     #[test]
-    #[cfg(any(target_os = "macos", feature = "wgpu"))]
-    fn a_host_lays_danmaku_out_from_the_window_itself() {
+    #[cfg(any(target_os = "macos", target_os = "windows", feature = "wgpu"))]
+    fn host_queries_the_shared_danmaku_window_on_another_thread() {
         let presenter = live_danmaku_presenter();
         let (window, generation) = presenter.danmaku_prepared().expect("a planned window");
         let time = presenter.current_media_time;
+        assert!(Arc::ptr_eq(
+            &window,
+            &presenter
+                .current_danmaku_prepared
+                .as_ref()
+                .unwrap()
+                .prepared
+        ));
         let layout = window.frame_layout(time, generation);
         assert!(!layout.items.is_empty());
+        let later = time + Duration::from_millis(17);
+        let reader = Arc::clone(&window);
+        let next = std::thread::spawn(move || reader.frame_layout(later, generation))
+            .join()
+            .unwrap();
+        assert!(next.items[0].x < layout.items[0].x);
+        assert!(
+            presenter
+                .danmaku_frame_layout(Duration::from_secs(11))
+                .unwrap()
+                .items
+                .is_empty()
+        );
         assert_eq!(layout.generation, generation);
         // Same window, same instant: a pure query, and it agrees with the
         // convenience entry point.
@@ -7240,10 +7252,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         );
     }
 
-    /// Paint-only changes reach the window a host holds.
+    /// A new query sees paint edits while a retained snapshot stays immutable.
     #[test]
-    #[cfg(any(target_os = "macos", feature = "wgpu"))]
-    fn a_host_sees_paint_changes_without_a_new_window() {
+    #[cfg(any(target_os = "macos", target_os = "windows", feature = "wgpu"))]
+    fn danmaku_paint_changes_preserve_outstanding_snapshots() {
         let mut presenter = live_danmaku_presenter();
         let time = presenter.current_media_time;
         let opacity_of = |presenter: &PresenterRuntime| {
@@ -7254,24 +7266,25 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 .first()
                 .map(|item| item.opacity)
         };
+        let (previous, generation) = presenter.danmaku_prepared().unwrap();
         let before = opacity_of(&presenter);
 
         let mut config = presenter.danmaku.config().clone();
         config.opacity = if config.opacity > 0.5 { 0.3 } else { 0.9 };
         presenter.set_danmaku_config(config);
 
-        assert_ne!(
+        let (current, _) = presenter.danmaku_prepared().unwrap();
+        assert!(!Arc::ptr_eq(&previous, &current));
+        assert_ne!(before, opacity_of(&presenter));
+        assert_eq!(
             before,
-            opacity_of(&presenter),
-            "the window a host holds must follow paint-only changes"
+            Some(previous.frame_layout(time, generation).items[0].opacity)
         );
     }
 
-    /// A host that paints danmaku itself reads the same comments the composite
-    /// would, at its own rate, and takes them out of the rendered frame.
     #[test]
-    #[cfg(any(target_os = "macos", feature = "wgpu"))]
-    fn a_host_reads_danmaku_the_engine_no_longer_paints() {
+    #[cfg(any(target_os = "macos", target_os = "windows", feature = "wgpu"))]
+    fn host_danmaku_placements_match_the_presenter_plan() {
         let mut presenter = live_danmaku_presenter();
         let time = presenter.current_media_time;
 
@@ -7288,19 +7301,37 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         );
         assert_eq!(frame.viewport, plan.viewport);
 
-        // Painting them in the host only takes them out of the frames it shows:
-        // what the host reads, and what planning keeps, are untouched.
+        presenter.clear_danmaku();
+        assert!(presenter.danmaku_prepared().is_none());
+        assert!(presenter.danmaku_frame_layout(time).is_none());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "windows", feature = "wgpu"))]
+    fn host_composition_gates_display_and_export_but_preserves_planning() {
+        let mut presenter = live_danmaku_presenter();
+        let captured = Arc::new(Mutex::new(None));
+        presenter.renderer = Box::new(CaptureCompositionProbe {
+            captured: captured.clone(),
+        });
         assert!(presenter.danmaku_composited());
-        presenter.set_danmaku_composited(false);
-        assert!(
-            presenter.current_danmaku.is_some(),
-            "the plan stays for the next window to replace"
-        );
-        assert_eq!(
-            presenter.danmaku_frame_layout(time).unwrap().items.len(),
-            frame.items.len(),
-            "compositing off changes who paints, not what there is"
-        );
+        for enabled in [true, false, true] {
+            presenter.set_danmaku_composited(enabled);
+            presenter.render_tick(0.0).unwrap();
+            assert_eq!(
+                captured.lock().unwrap().take().unwrap().has_danmaku,
+                enabled
+            );
+            presenter.export_frame_texture(1280, 720, 2.0).unwrap();
+            assert_eq!(
+                captured.lock().unwrap().take().unwrap().has_danmaku,
+                enabled
+            );
+            assert!(presenter.danmaku_prepared().is_some());
+        }
+        presenter.set_danmaku_enabled(false);
+        assert!(presenter.danmaku_prepared().is_none());
+        assert!(presenter.danmaku_frame_layout(Duration::ZERO).is_none());
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows", feature = "wgpu"))]
@@ -7340,14 +7371,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     generation: presenter.current_generation,
                 },
             },
-            prepared: presenter
-                .danmaku
-                .prepare(viewport, presenter.current_generation),
+            prepared: Arc::new(
+                presenter
+                    .danmaku
+                    .prepare(viewport, presenter.current_generation),
+            ),
             rasterizer: presenter.danmaku.rasterizer_clone(),
             window_start: Duration::ZERO,
             window_end: Duration::from_secs(10),
         });
-        presenter.refresh_danmaku_window();
         presenter.refresh_current_danmaku_plan_from_prepared();
         presenter
     }
@@ -7550,9 +7582,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     generation: presenter.current_generation,
                 },
             },
-            prepared: presenter
-                .danmaku
-                .prepare(viewport, presenter.current_generation),
+            prepared: Arc::new(
+                presenter
+                    .danmaku
+                    .prepare(viewport, presenter.current_generation),
+            ),
             rasterizer: presenter.danmaku.rasterizer_clone(),
             window_start: Duration::ZERO,
             window_end: Duration::from_secs(10),
@@ -7595,7 +7629,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         }
         let stale_result = AsyncDanmakuPlanResult {
             request: stale.request,
-            prepared: stale.prepared,
+            prepared: Arc::unwrap_or_clone(stale.prepared),
             rasterizer: stale.rasterizer,
             window_start: stale.window_start,
             window_end: stale.window_end,
@@ -7739,7 +7773,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     generation: presenter.current_generation,
                 },
             },
-            prepared: fallback_prepared,
+            prepared: Arc::new(fallback_prepared),
             rasterizer: fallback_rasterizer,
             window_start: Duration::ZERO,
             window_end: Duration::from_secs(10),
@@ -7951,6 +7985,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         ));
         assert!(presenter.current_surface_metrics.is_none());
 
+        // The explicit capture request is independent of the display toggle.
+        presenter.set_danmaku_composited(false);
         for (width, height) in [(320, 180), (640, 480), (320, 180)] {
             let rgba = presenter
                 .capture_frame_rgba_with_danmaku(width, height)

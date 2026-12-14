@@ -17,8 +17,7 @@
 
 ### 弹幕
 
-- `set_danmaku_composited(false)` 让弹幕不再画进 presenter 渲染和导出的帧里，于是同一批弹幕只由宿主画一次；规划、规划窗口和字形图集照旧跟随播放推进，`set_danmaku_enabled` 仍然是弹幕本身的总开关。
-- `PresenterRuntime::danmaku_prepared()` 把当前规划窗口本身交给宿主（`Arc<DfmPreparedLayout>` + 它的代号，窗口变了才换）：宿主用**自己读到的** `media_time` 调 `DfmPreparedLayout::frame_layout(media_time, generation)`，得到那一刻的布局 —— 画出来的东西永远落后不了一帧，位置也不经过任何跨线程发布。
+- Rust 宿主可通过 `set_danmaku_composited(false)` 和 `danmaku_prepared()` 按屏幕刷新率自行绘制弹幕。引擎共享规划窗口并继续准备字形，显式带弹幕截图仍包含已启用的弹幕。
 
 ## 0.3.9 - 2026-12-09
 
