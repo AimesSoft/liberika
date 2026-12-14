@@ -5313,6 +5313,25 @@ impl VideoPlaybackEngine {
         self.info().selected_video_track.is_some()
     }
 
+    #[cfg(target_os = "windows")]
+    pub(crate) fn needs_precise_video_poll(&self) -> bool {
+        if self.state != PlaybackRunState::Playing
+            || self.buffering
+            || self.session.video_decode_suspended
+        {
+            return false;
+        }
+        let info = self.info();
+        let Some(id) = info.selected_video_track else {
+            return false;
+        };
+        info.tracks
+            .iter()
+            .find(|track| track.id == id)
+            .and_then(|track| track.frame_rate.as_ref())
+            .is_some_and(|rate| rate.frames_per_second() * self.playback_rate() > 60.0)
+    }
+
     pub(crate) fn begin_buffering_at(&mut self, now: Instant) -> bool {
         if self.state != PlaybackRunState::Playing || self.buffering {
             return false;
@@ -8071,6 +8090,27 @@ mod tests {
             engine.session.has_queued_audio_frames(),
             audio_output_active
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn precise_video_poll_tracks_playback_rate_and_active_output() {
+        let mut engine = playback_fixture_engine();
+        engine.session.info.tracks[0].frame_rate = crate::core::FrameRate::new(24, 1);
+        engine.play().unwrap();
+        engine.set_playback_rate(2.5);
+        assert!(!engine.needs_precise_video_poll());
+        engine.set_playback_rate(3.0);
+        assert!(engine.needs_precise_video_poll());
+        engine.pause();
+        assert!(!engine.needs_precise_video_poll());
+        engine.play().unwrap();
+        assert!(engine.needs_precise_video_poll());
+        engine.set_playback_rate(1.0);
+        assert!(!engine.needs_precise_video_poll());
+        engine.set_playback_rate(3.0);
+        engine.set_video_decode_suspended(true).unwrap();
+        assert!(!engine.needs_precise_video_poll());
     }
 
     #[test]
