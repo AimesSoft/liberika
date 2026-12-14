@@ -138,29 +138,24 @@ function tempoEnsure(channels, sampleRate) {
   tempoSampleRate = sampleRate;
   return tempoPtr;
 }
-function tempoDrain(st, channels, inFrames) {
-  const capFrames = Math.ceil(inFrames / tempoRate) + 8192;
-  const outPtr = tempoBuffer(tempoOut, capFrames * channels);
-  let total = 0;
+// Drains every available stretched frame into the pending queue.
+// Fixed-size batches looped until receive() returns 0: a single capped
+// receive truncates long tails (e.g. flush at 0.25x on 192 kHz audio).
+function tempoDrainIntoPending(st, channels) {
+  const chunkFrames = 4096;
+  const outPtr = tempoBuffer(tempoOut, chunkFrames * channels);
   for (;;) {
-    const n = media._erika_tempo_receive(
-      st,
-      outPtr + total * channels * 4,
-      capFrames - total,
-    );
+    const n = media._erika_tempo_receive(st, outPtr, chunkFrames);
     if (n <= 0) break;
-    total += n;
-    if (total >= capFrames) break;
+    const view = new Float32Array(media.HEAPF32.buffer, outPtr, n * channels);
+    const planes = [];
+    for (let ch = 0; ch < channels; ch++) {
+      const plane = new Float32Array(n);
+      for (let i = 0; i < n; i++) plane[i] = view[i * channels + ch];
+      planes.push(plane);
+    }
+    tempoAppendPending(planes);
   }
-  if (!total) return [];
-  const view = new Float32Array(media.HEAPF32.buffer, outPtr, total * channels);
-  const planes = [];
-  for (let ch = 0; ch < channels; ch++) {
-    const plane = new Float32Array(total);
-    for (let i = 0; i < total; i++) plane[i] = view[i * channels + ch];
-    planes.push(plane);
-  }
-  return planes;
 }
 function tempoAppendPending(planes) {
   if (!planes.length) return;
@@ -210,13 +205,13 @@ function tempoProcess(planes, sampleRate, timestamp) {
   for (let i = 0; i < frames; i++)
     for (let ch = 0; ch < channels; ch++) view[i * channels + ch] = planes[ch][i];
   media._erika_tempo_put(st, inPtr, frames);
-  tempoAppendPending(tempoDrain(st, channels, frames));
+  tempoDrainIntoPending(st, channels);
   return tempoEmit();
 }
 function tempoFlush() {
   if (!tempoPtr || tempoRate === 1) return;
   media._erika_tempo_flush(tempoPtr);
-  tempoAppendPending(tempoDrain(tempoPtr, tempoChannels, 0));
+  tempoDrainIntoPending(tempoPtr, tempoChannels);
   const message = tempoEmit(true);
   if (message)
     send(
@@ -462,7 +457,7 @@ async function pump() {
       // target (50 ms of priming is enough for the decoder). At high
       // rates this preroll otherwise starves the first stretched
       // blocks and opens a startup gap.
-      if (p.timestamp + (p.duration || 0) < (seekTarget - 0.05) * 1e6) return;
+      if (p.timestamp + (p.duration || 100000) < (seekTarget - 0.1) * 1e6) return;
       const chunk = { timestamp: p.timestamp, type: "key", data: p.data };
       if (p.duration > 0) chunk.duration = p.duration;
       audio.decode(new EncodedAudioChunk(chunk));

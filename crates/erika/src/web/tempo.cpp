@@ -11,6 +11,7 @@ void *erika_tempo_create(int sample_rate, int channels) {
     auto *st = new soundtouch::SoundTouch();
     st->setSampleRate(sample_rate);
     st->setChannels(channels);
+    st->setSetting(SETTING_USE_QUICKSEEK, 1);
     st->setSetting(SETTING_SEQUENCE_MS, 25);
     st->setSetting(SETTING_SEEKWINDOW_MS, 12);
     st->setSetting(SETTING_OVERLAP_MS, 6);
