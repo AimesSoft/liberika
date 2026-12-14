@@ -83,10 +83,22 @@ def main():
         run(['make', '-j', JOBS], ffbuild)
         run(['make', 'install'], ffbuild)
     native = ROOT / 'crates/erika/src/web/media.c'
-    exports = ['malloc','free','erika_set_default_family','erika_open','erika_close','erika_info','erika_read','erika_packet_data','erika_packet_size','erika_packet_stream','erika_packet_time','erika_packet_duration','erika_packet_key','erika_seek','erika_scan','erika_error','erika_subtitle_select','erika_subtitle_load','erika_subtitle_render','erika_subtitle_changed','erika_image_next','erika_image_data','erika_image_width','erika_image_height','erika_image_stride','erika_image_x','erika_image_y','erika_image_color','erika_add_font']
-    run(['emcc', native, '-O3', '-I'+str(PREFIX/'include'), '-L'+str(PREFIX/'lib'), '-lavformat', '-lavcodec', '-lavutil', '-lass', '-lharfbuzz', '-lfribidi', '-lfreetype', '-lc++',
+    # Pitch-preserving tempo for the worker audio path (vendored SoundTouch
+    # 2.3.2, LGPL-2.1; the x86 MMX/SSE translation units are excluded).
+    soundtouch = ROOT / 'crates/erika/src/web/soundtouch'
+    tempo_sources = [ROOT / 'crates/erika/src/web/tempo.cpp'] + [
+        soundtouch / 'source' / name for name in [
+            'AAFilter.cpp', 'BPMDetect.cpp', 'FIFOSampleBuffer.cpp', 'FIRFilter.cpp',
+            'InterpolateCubic.cpp', 'InterpolateLinear.cpp', 'InterpolateShannon.cpp',
+            'PeakFinder.cpp', 'RateTransposer.cpp', 'SoundTouch.cpp', 'TDStretch.cpp',
+            'cpu_detect_x86.cpp',
+        ]
+    ]
+    exports = ['malloc','free','erika_set_default_family','erika_open','erika_close','erika_info','erika_read','erika_packet_data','erika_packet_size','erika_packet_stream','erika_packet_time','erika_packet_duration','erika_packet_key','erika_seek','erika_scan','erika_error','erika_subtitle_select','erika_subtitle_load','erika_subtitle_render','erika_subtitle_changed','erika_subtitle_next_change','erika_image_next','erika_image_data','erika_image_width','erika_image_height','erika_image_stride','erika_image_x','erika_image_y','erika_image_color','erika_add_font',
+               'erika_tempo_create','erika_tempo_set_tempo','erika_tempo_put','erika_tempo_receive','erika_tempo_flush','erika_tempo_destroy']
+    run(['emcc', native, *tempo_sources, '-O3', '-I'+str(PREFIX/'include'), '-I'+str(soundtouch/'include'), '-I'+str(soundtouch/'source'), '-L'+str(PREFIX/'lib'), '-lavformat', '-lavcodec', '-lavutil', '-lass', '-lharfbuzz', '-lfribidi', '-lfreetype', '-lc++',
          '-sMODULARIZE=1', '-sEXPORT_ES6=1', '-sENVIRONMENT=worker', '-sALLOW_MEMORY_GROWTH=1', '-sMAXIMUM_MEMORY=536870912', '-sSTACK_SIZE=1048576', '-sASYNCIFY=1',
-         '-sFILESYSTEM=0', '-sEXPORTED_FUNCTIONS='+json.dumps(['_'+s for s in exports]), '-sEXPORTED_RUNTIME_METHODS=["ccall","UTF8ToString","HEAPU8"]', '-o', OUT/'media.js'])
+         '-sFILESYSTEM=0', '-sEXPORTED_FUNCTIONS='+json.dumps(['_'+s for s in exports]), '-sEXPORTED_RUNTIME_METHODS=["ccall","UTF8ToString","HEAPU8","HEAPF32"]', '-o', OUT/'media.js'])
     features = ['--no-default-features', '--features', 'libass'] if args.without_fallback_font else []
     run(['cargo', 'build', '-p', 'erika', '--lib', '--release', '--target', 'wasm32-unknown-unknown', *features])
     run(['wasm-bindgen', ROOT/'target/wasm32-unknown-unknown/release/erika.wasm', '--target', 'web', '--out-dir', OUT, '--out-name', 'erika_core'])
@@ -109,6 +121,7 @@ def main():
     shutil.copy2(ROOT/'packaging/LICENSE.Apache-2.0', licenses/'LICENSE.Apache-2.0')
     for source, names in [('FFmpeg-n8.1.2',['COPYING.LGPLv2.1']),('libass-0.17.5',['COPYING']),('harfbuzz-14.2.1',['COPYING']),('fribidi-1.0.16',['COPYING']),('freetype-VER-2-14-3',['docs/FTL.TXT','docs/GPLv2.TXT'])]:
         for name in names: shutil.copy2(SRC/source/name, licenses/(source+'-'+Path(name).name))
+    shutil.copy2(soundtouch/'COPYING.TXT', licenses/'SoundTouch-COPYING.TXT')
     manifest = {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in OUT.glob('*') if p.is_file() and p.name != 'build-manifest.json'}
     (OUT/'build-manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
     print(f'Browser package: {OUT}', flush=True)

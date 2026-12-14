@@ -184,7 +184,7 @@ export class Player extends EventTarget {
   setVolume(volume: number): void;
   setMuted(muted: boolean): void;
   getVolume(): { volume: number; muted: boolean };
-  /** Changes playback speed; the current Web Audio path also changes pitch. */
+  /** Changes playback speed while preserving pitch (SoundTouch tempo in the worker). */
   setRate(rate: number): Promise<void>;
   destroy(): Promise<void>;
 }

@@ -236,7 +236,7 @@ FFmpeg/libass WASM 模块的内存上限是 512 MiB。
 
 目前支持内嵌 ASS/SSA，以及外部 ASS/SSA、SRT、WebVTT；SRT/VTT 作为普通文本转为 ASS，
 不保留复杂 VTT 排版。暂不包含位图字幕、内嵌非 ASS 字幕转换、DRM、未知长度直播及
-桌面 HDR/EDR/Dolby Vision。当前输出是 SDR，倍速也会改变音调。当浏览器启用 WebGPU
+桌面 HDR/EDR/Dolby Vision。当前输出是 SDR；倍速播放通过 worker 内的 SoundTouch 时间拉伸保持音高。当浏览器启用 WebGPU
 渲染后端时，支持通过计算着色器实时运行 ArtCNN C4、Anime4K CNN、FSR 1.0 以及自定义
 `.esr` / mpv hook 超分模型；回退至 WebGL2 时以原始分辨率呈现。
 

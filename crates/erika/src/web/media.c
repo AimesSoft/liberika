@@ -200,6 +200,8 @@ int erika_add_font(char *name, char *data, int length) {
     ass_add_font(library,name,data,length); font_bytes += length;
     ass_set_fonts(renderer,NULL,default_family,ASS_FONTPROVIDER_NONE,NULL,1); return 0;
 }
+// 0 at EOF, 1 for a regular packet, 2 when the selected ASS track was
+// updated. Negative values are FFmpeg errors.
 int erika_read(void) {
     av_packet_unref(packet);
     int result=av_read_frame(format,packet);
@@ -208,6 +210,9 @@ int erika_read(void) {
     if (packet->stream_index==subtitle_stream && subtitles) {
         AVStream *s=format->streams[subtitle_stream];
         ass_process_chunk(subtitles,(char*)packet->data,packet->size,cue_start(s,packet),cue_duration(s,packet));
+        // The worker must discard its cached boundary even if a longer
+        // event is already active and has a known end time.
+        return 2;
     }
     return 1;
 }
@@ -312,6 +317,30 @@ ASS_Image *erika_subtitle_render(double seconds, int width, int height, double s
     ass_set_font_scale(renderer,scale);
     backfill((long long)(seconds*1000));
     return ass_render_frame(renderer,subtitles,(long long)(seconds*1000),&subtitle_changed);
+}
+// Transforms, fades, movement, karaoke and scrolling effects change
+// within a cue. Static position and clipping overrides need no extra draw.
+static int cue_is_animated(const ASS_Event *event) {
+    if (event->Effect && *event->Effect) return 1;
+    const char *text = event->Text;
+    return text && (strstr(text, "\\t") || strstr(text, "\\fad") ||
+                    strstr(text, "\\move") || strstr(text, "\\k") || strstr(text, "\\K"));
+}
+/* Next cue boundary (ms) strictly after `seconds`, or -1 when the track
+ * has no later boundary. Lets the worker skip libass renders between
+ * boundaries: at high playback rates a render per tick starves the
+ * demux pump on the same thread and audibly gaps stretched audio. */
+long long erika_subtitle_next_change(double seconds) {
+    if (!subtitles) return -1;
+    long long now = (long long)(seconds * 1000), next = -1;
+    for (int i = 0; i < subtitles->n_events; ++i) {
+        ASS_Event *e = &subtitles->events[i];
+        long long start = e->Start, end = start + e->Duration;
+        if (start <= now && now < end && cue_is_animated(e)) return 0;
+        if (start > now && (next < 0 || start < next)) next = start;
+        if (end > now && (next < 0 || end < next)) next = end;
+    }
+    return next;
 }
 ASS_Image *erika_image_next(ASS_Image *image) { return image->next; }
 uint8_t *erika_image_data(ASS_Image *image) { return image->bitmap; }

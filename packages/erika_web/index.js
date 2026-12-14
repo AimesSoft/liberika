@@ -203,11 +203,34 @@ export class Player extends EventTarget {
     this.position = seconds;
     this.stats = {};
     this.mediaAnchor = seconds;
-    this.audioAnchor = this.context.currentTime + 0.1;
+    // Startup cushion grows mildly with rate: consumption is rate×
+    // wall-clock while decoder/stretcher warm-up latency is wall-clock
+    // constant, so a fixed 100 ms cushion runs dry at 4x before supply
+    // resumes.
+    this.audioAnchor =
+      this.context.currentTime +
+      0.1 +
+      0.05 * Math.max(0, Math.min(this.rate || 1, 4) - 1);
     this.audioBufferedUntil = seconds;
+    this.nextAudioStart = null;
     this.eof = false;
   }
-  scheduleAudio({ timestamp, sampleRate, planes }) {
+  scheduleAudio({ timestamp, sampleRate, planes, mediaDuration, mediaEnd }) {
+    // Stretch blocks arrive already tempo-adjusted by the worker: they
+    // play at rate 1 (pitch preserved). Their payload is a continuous
+    // stream whose block boundaries do not line up with media
+    // timestamps (SoundTouch emits in bursty grains), so they are
+    // butt-joined onto the previous block's end instead of being
+    // re-anchored per block — per-block anchoring overlaps and gaps
+    // buffers audibly. The media clock advances to mediaEnd (input
+    // already fed to the stretcher), ahead of the payload actually
+    // committed for playback.
+    const stretched = Number.isFinite(mediaDuration);
+    if (stretched)
+      this.audioBufferedUntil = Math.max(
+        this.audioBufferedUntil,
+        Number.isFinite(mediaEnd) ? mediaEnd : timestamp + mediaDuration,
+      );
     if (!planes.length || !planes[0].length) return;
     const buffer = this.context.createBuffer(
       planes.length,
@@ -217,10 +240,29 @@ export class Player extends EventTarget {
     planes.forEach((p, i) => buffer.copyToChannel(p, i));
     const source = this.context.createBufferSource();
     source.buffer = buffer;
-    source.playbackRate.value = this.rate;
+    source.playbackRate.value = stretched ? 1 : this.rate;
     source.connect(this.gain);
     let start = this.audioAnchor + (timestamp - this.mediaAnchor) / this.rate;
-    if (start < this.context.currentTime) {
+    let chained = false;
+    if (
+      stretched &&
+      this.nextAudioStart != null &&
+      Math.abs(start - this.nextAudioStart) < 0.25
+    ) {
+      // Butt-join; on underrun (chain already ended) restart at once
+      // instead of letting the late guard insert a silence hole, and
+      // shift the anchor with it so the media clock does not drift
+      // ahead of the audio (which would eventually break the chain
+      // and schedule early on top of the still-playing buffer).
+      if (this.context.currentTime > this.nextAudioStart) {
+        this.audioAnchor += this.context.currentTime - this.nextAudioStart;
+        start = this.context.currentTime;
+      } else {
+        start = this.nextAudioStart;
+      }
+      chained = true;
+    }
+    if (!chained && start < this.context.currentTime) {
       const shift = this.context.currentTime + 0.04 - start;
       this.audioAnchor += shift;
       start += shift;
@@ -231,10 +273,12 @@ export class Player extends EventTarget {
       source.disconnect();
     };
     source.start(start);
-    this.audioBufferedUntil = Math.max(
-      this.audioBufferedUntil,
-      timestamp + buffer.duration,
-    );
+    this.nextAudioStart = stretched ? start + buffer.duration : null;
+    if (!stretched)
+      this.audioBufferedUntil = Math.max(
+        this.audioBufferedUntil,
+        timestamp + buffer.duration,
+      );
   }
   get currentTime() {
     if (!this.playing) return this.position;
@@ -271,7 +315,7 @@ export class Player extends EventTarget {
     this.resetClock(0);
     this.info = null;
     this.stats = {};
-    const info = await this.request("open", { input, epoch: this.generation, hardwareDecode: options.hardwareDecode !== false });
+    const info = await this.request("open", { input, epoch: this.generation, hardwareDecode: options.hardwareDecode !== false, rate: this.rate });
     this.info = info;
     this.dispatchEvent(new CustomEvent("loaded", { detail: info }));
     return info;
@@ -408,6 +452,13 @@ export class Player extends EventTarget {
     if (!Number.isFinite(rate) || rate < 0.25 || rate > 4)
       throw new Error("Playback rate must be between 0.25 and 4");
     const time = this.currentTime;
+    try {
+      // Older custom workers lack the tempo bridge; their blocks then
+      // arrive unstretched and the playbackRate path below still applies.
+      // Assign rate only after the RPC: a tick recomputing currentTime
+      // with the new rate against the old anchor would jump.
+      await this.request("setRate", { rate });
+    } catch {}
     this.rate = rate;
     await this.seek(time);
   }
