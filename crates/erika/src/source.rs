@@ -699,9 +699,25 @@ impl HttpRangeSource {
         Ok(())
     }
 
+    fn small_window_read(&self, length: u64) -> bool {
+        self.request_bytes == Self::DEFAULT_READ_AHEAD_BYTES
+            && (1..=HTTP_SMALL_STRIPE_BYTES).contains(&length)
+    }
+
     fn fetch_length(&mut self, range: ByteRange) -> Result<Option<u64>> {
         Ok(match range.length {
             Some(length) => {
+                // A first GET from zero can supply both the probe bytes and
+                // the total (Content-Range or a whole-file Content-Length).
+                // If it supplies neither length, len() can still probe later.
+                if range.start == 0
+                    && self.content_length.is_none()
+                    && !self.length_probed
+                    && self.small_window_read(length)
+                    && !has_http_range_headers(&self.http_headers)
+                {
+                    return Ok(Some(HTTP_SMALL_STRIPE_BYTES));
+                }
                 // At least the caller's request with a capped piece of look-ahead,
                 // and never more than one request body may carry. A caller asking
                 // for more than the cap gets a short read (the read loops re-issue
@@ -1143,8 +1159,7 @@ impl HttpRangeSource {
         // Opening and seeking both block on this bounded GET. For small
         // reads, let the persistent GET fill the rest of the default window.
         // Keep final windows intact for origins with unreliable tails (#163).
-        if self.request_bytes == Self::DEFAULT_READ_AHEAD_BYTES
-            && range.length.is_some_and(|n| n <= HTTP_SMALL_STRIPE_BYTES)
+        if range.length.is_some_and(|n| self.small_window_read(n))
             && self.content_length.is_some()
             && !self.window_ends_at_total(range.start, request_length)
         {
@@ -1316,11 +1331,9 @@ fn open_stream_response_with_identity(
     for (name, value) in http_headers {
         request = request.header(name, value);
     }
-    let inherited_identity = identity.as_deref().filter(|_| {
-        !http_headers.iter().any(|(name, _)| {
-            name.eq_ignore_ascii_case("Range") || name.eq_ignore_ascii_case("If-Range")
-        })
-    });
+    let inherited_identity = identity
+        .as_deref()
+        .filter(|_| !has_http_range_headers(http_headers));
     if let Some(validator) = inherited_identity.or(validator.as_deref()) {
         request = request.header("If-Range", validator);
     }
@@ -1521,9 +1534,7 @@ fn stream_worker_main(
     let mut resumes_since_progress: u32 = 0;
     let mut fast_body_retry_used = false;
     // Caller-supplied range headers keep their original request semantics.
-    let idle_race_allowed = !http_headers.iter().any(|(name, _)| {
-        name.eq_ignore_ascii_case("Range") || name.eq_ignore_ascii_case("If-Range")
-    });
+    let idle_race_allowed = !has_http_range_headers(&http_headers);
     let mut idle_race_available = idle_race_allowed;
     let race_request = Arc::new((io.client().clone(), uri.clone(), http_headers.clone()));
     // A winning standby can earn one new opportunity from its own body bytes.
@@ -2464,6 +2475,12 @@ fn fetch_http_range(
     fetch_http_range_with_validator(agent, uri, http_headers, range, event, None)
 }
 
+fn has_http_range_headers(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, _)| {
+        name.eq_ignore_ascii_case("Range") || name.eq_ignore_ascii_case("If-Range")
+    })
+}
+
 fn fetch_http_range_with_validator(
     agent: &HttpIo,
     uri: &str,
@@ -2669,6 +2686,8 @@ async fn fetch_http_range_with_history_async(
         .and_then(|history| history.strong_etag.map(str::to_owned));
     let mut gate = HttpRetryGate::new(timeouts.total);
     let mut honored_cold_hint = false;
+    let custom_range = has_http_range_headers(http_headers);
+    let mut open_ended_prefix = false;
     loop {
         let attempt = gate.begin_attempt();
         if gate.expired() {
@@ -2718,18 +2737,18 @@ async fn fetch_http_range_with_history_async(
         };
         // The header may ask for more than the read wants; the body loop
         // below still stops at `range.length`.
-        let header_range = int32_safe_header_range(resume_range);
+        let header_range = if open_ended_prefix && !resuming {
+            ByteRange::suffix_from(0)
+        } else {
+            int32_safe_header_range(resume_range)
+        };
         let header = http_range_header(header_range);
         let started = Instant::now();
         let mut request = client.get(uri).header("Range", &header);
         for (name, value) in http_headers {
             request = request.header(name, value);
         }
-        let inherited_identity = strong_etag.as_deref().filter(|_| {
-            !http_headers.iter().any(|(name, _)| {
-                name.eq_ignore_ascii_case("Range") || name.eq_ignore_ascii_case("If-Range")
-            })
-        });
+        let inherited_identity = strong_etag.as_deref().filter(|_| !custom_range);
         if let Some(validator) = inherited_identity.or_else(|| {
             (resuming && !weak_prior_only)
                 .then_some(validator.as_deref())
@@ -2741,15 +2760,28 @@ async fn fetch_http_range_with_history_async(
         let mut response = match send_http_request(request, remaining, timeouts.response).await {
             Ok(response) => response,
             Err(error) => {
+                // Some origins reject an end offset past EOF on small files.
+                // Retry just this prefix without an end, under the same byte
+                // limit and deadline. Never reinterpret a nonzero seek.
+                if !open_ended_prefix
+                    && !custom_range
+                    && history.is_none()
+                    && !resuming
+                    && range.start == 0
+                    && range.length == Some(HTTP_SMALL_STRIPE_BYTES)
+                    && let HttpRequestError::Request(request) = &error
+                    && request.status() == Some(reqwest::StatusCode::RANGE_NOT_SATISFIABLE)
+                {
+                    open_ended_prefix = true;
+                    continue;
+                }
                 if let (Some(ticket), HttpRequestError::RetryAfter { retry_after, .. }) =
                     (cold_open.as_ref(), &error)
                     && attempt == 1
                     && !honored_cold_hint
                     && received == 0
                     && !prior_bytes
-                    && !http_headers.iter().any(|(name, _)| {
-                        name.eq_ignore_ascii_case("Range") || name.eq_ignore_ascii_case("If-Range")
-                    })
+                    && !custom_range
                     && gate.elapsed().saturating_add(*retry_after) < timeouts.total
                     && gate.fail(0).is_some()
                 {
@@ -5921,6 +5953,59 @@ mod tests {
                 .any(|head| head.to_lowercase().contains(&expected)),
             "a re-anchor request must be issued for the far position: {heads:?}"
         );
+    }
+
+    #[test]
+    fn http_initial_get_learns_length_without_a_metadata_round_trip() {
+        let body = b"small object";
+        for response in [
+            http_206_response(0, body.len() as u64, body),
+            http_simple_response("200 OK", body),
+        ] {
+            let (uri, requests) = spawn_mock_http_server(vec![MockResponse::immediate(response)]);
+            let mut source = HttpRangeSource::with_http_headers_and_read_ahead(
+                uri,
+                Vec::new(),
+                Some(HttpRangeSource::DEFAULT_READ_AHEAD_BYTES),
+            );
+            let bytes = source
+                .read_range(ByteRange {
+                    start: 0,
+                    length: Some(64 * 1024),
+                })
+                .unwrap();
+            assert_eq!(bytes, body);
+            assert_eq!(source.len().unwrap(), Some(body.len() as u64));
+            let request = requests.try_recv().unwrap().to_lowercase();
+            assert!(request.starts_with("get "), "{request}");
+            assert!(request.contains("range: bytes=0-131071\r\n"), "{request}");
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn http_initial_get_retries_an_oversized_prefix_without_an_end_offset() {
+        let (uri, requests) = spawn_mock_http_server(vec![
+            MockResponse::immediate(http_simple_response("416 Range Not Satisfiable", b"")),
+            MockResponse::immediate(http_206_response(0, 4, b"data")),
+        ]);
+        let mut source = HttpRangeSource::with_http_headers_and_read_ahead(
+            uri,
+            Vec::new(),
+            Some(HttpRangeSource::DEFAULT_READ_AHEAD_BYTES),
+        );
+        let bytes = source
+            .read_range(ByteRange {
+                start: 0,
+                length: Some(64 * 1024),
+            })
+            .unwrap();
+        assert_eq!(bytes, b"data");
+        assert_eq!(source.len().unwrap(), Some(4));
+        let heads: Vec<_> = requests.try_iter().map(|s| s.to_lowercase()).collect();
+        assert_eq!(heads.len(), 2);
+        assert!(heads[0].contains("range: bytes=0-131071\r\n"));
+        assert!(heads[1].contains("range: bytes=0-\r\n"));
     }
 
     #[test]
