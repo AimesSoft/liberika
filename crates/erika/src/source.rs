@@ -701,7 +701,7 @@ impl HttpRangeSource {
 
     fn small_window_read(&self, length: u64) -> bool {
         self.request_bytes == Self::DEFAULT_READ_AHEAD_BYTES
-            && (1..=HTTP_SMALL_STRIPE_BYTES).contains(&length)
+            && (1..=HTTP_SMALL_WINDOW_BYTES).contains(&length)
     }
 
     // A trailing MP4 index may fit in a single read. Keep the initial
@@ -710,8 +710,8 @@ impl HttpRangeSource {
         let length = range.length?;
         let tail = self.content_length?.checked_sub(range.start)?;
         (self.cache_start == 0
-            && self.cache_end() == HTTP_SMALL_STRIPE_BYTES
-            && range.start > HTTP_SMALL_STRIPE_BYTES + HTTP_REQUEST_MAX_BYTES
+            && self.cache_end() == HTTP_SMALL_WINDOW_BYTES
+            && range.start > HTTP_SMALL_WINDOW_BYTES + HTTP_REQUEST_MAX_BYTES
             && self.small_window_read(length)
             && (1..=length).contains(&tail)
             && self.entity_validator.is_some()
@@ -731,7 +731,7 @@ impl HttpRangeSource {
                     && self.small_window_read(length)
                     && !has_http_range_headers(&self.http_headers)
                 {
-                    return Ok(Some(HTTP_SMALL_STRIPE_BYTES));
+                    return Ok(Some(HTTP_SMALL_WINDOW_BYTES));
                 }
                 // At least the caller's request with a capped piece of look-ahead,
                 // and never more than one request body may carry. A caller asking
@@ -974,7 +974,7 @@ impl HttpRangeSource {
         // 4 MiB midstream would strand the next read behind a chunk twice
         // the size of the default read-ahead window.
         let stripe_bytes = if self.request_bytes == Self::DEFAULT_READ_AHEAD_BYTES
-            && self.cache_bytes.len() as u64 <= HTTP_SMALL_STRIPE_BYTES
+            && self.cache_bytes.len() as u64 <= HTTP_SMALL_WINDOW_BYTES
         {
             HTTP_SMALL_STRIPE_BYTES
         } else {
@@ -1173,7 +1173,7 @@ impl HttpRangeSource {
             && self.content_length.is_some()
             && !self.window_ends_at_total(range.start, request_length)
         {
-            request_length = HTTP_SMALL_STRIPE_BYTES;
+            request_length = HTTP_SMALL_WINDOW_BYTES;
         }
         if request_length == 0 {
             self.cache_start = range.start;
@@ -2105,9 +2105,12 @@ const HTTP_PREFETCH_MAX_FAILURES: u32 = 3;
 /// Purely bookkeeping -- the request itself is open-ended and never re-issued
 /// except on resume -- so it bounds transient memory, not request count.
 const HTTP_STREAM_STRIPE_BYTES: u64 = 4 * 1024 * 1024;
-/// Two ordinary 64 KiB AVIO reads. Smaller handoffs after open and seek
-/// do not change the 4 MiB progress thresholds for retries and idle races.
-const HTTP_SMALL_STRIPE_BYTES: u64 = 128 * 1024;
+/// Keep two AVIO reads in the synchronous window after open or seek.
+const HTTP_SMALL_WINDOW_BYTES: u64 = 128 * 1024;
+/// Deliver each subsequent AVIO read as soon as it is available. A second
+/// read may only be needed after probing and decoder setup have finished.
+/// Retry and idle-race progress thresholds still use the full 4 MiB.
+const HTTP_SMALL_STRIPE_BYTES: u64 = 64 * 1024;
 /// A stream that delivers nothing for this long while the reader waits is
 /// considered dead; the read falls back to the synchronous capped path.
 const HTTP_STREAM_STALL: Duration = Duration::from_secs(20);
@@ -2758,7 +2761,7 @@ async fn fetch_http_range_with_history_async(
                     && history.is_none()
                     && !resuming
                     && range.start == 0
-                    && range.length == Some(HTTP_SMALL_STRIPE_BYTES)
+                    && range.length == Some(HTTP_SMALL_WINDOW_BYTES)
                     && let HttpRequestError::Request(request) = &error
                     && request.status() == Some(reqwest::StatusCode::RANGE_NOT_SATISFIABLE)
                 {
@@ -6010,6 +6013,31 @@ mod tests {
     }
 
     #[test]
+    fn http_default_stream_hands_off_one_avio_read_at_a_time() {
+        let prefix = HTTP_SMALL_WINDOW_BYTES;
+        let total = prefix + 128 * 1024;
+        let (uri, _) = spawn_drip_http_server(total, 0, None, 1);
+        let mut source = HttpRangeSource::with_http_headers_and_read_ahead(
+            uri,
+            Vec::new(),
+            Some(HttpRangeSource::DEFAULT_READ_AHEAD_BYTES),
+        );
+        source.cache_bytes = vec![0; prefix as usize];
+        source.content_length = Some(total);
+        source.ensure_streams();
+        let shared = &source.streams.as_ref().unwrap().shared;
+        let (inner, _) = shared
+            .signal
+            .wait_timeout_while(lock_stream(shared), Duration::from_secs(5), |inner| {
+                inner.pending.is_empty() && !inner.worker_done
+            })
+            .unwrap();
+        let first = &inner.pending[&0];
+        assert_eq!(first.start, prefix);
+        assert_eq!(first.bytes.len(), 64 * 1024);
+    }
+
+    #[test]
     fn http_startup_stream_delivers_small_stripes_across_the_first_4_mib() {
         let total = 8 * 1024 * 1024;
         let (uri, _, _, heads) = spawn_concurrent_mock_http_server(total);
@@ -6019,7 +6047,7 @@ mod tests {
             Some(HttpRangeSource::DEFAULT_READ_AHEAD_BYTES),
         );
         source.content_length = Some(total);
-        let prefix = HTTP_SMALL_STRIPE_BYTES;
+        let prefix = HTTP_SMALL_WINDOW_BYTES;
         // Cross the first handoff, rewind, then read beyond the point where
         // switching back to large stripes would stall continuous playback.
         let sequential = (prefix..=prefix + HTTP_STREAM_STRIPE_BYTES).step_by(64 * 1024);
@@ -6061,7 +6089,7 @@ mod tests {
             Vec::new(),
             Some(HttpRangeSource::DEFAULT_READ_AHEAD_BYTES),
         );
-        let prefix = HTTP_SMALL_STRIPE_BYTES;
+        let prefix = HTTP_SMALL_WINDOW_BYTES;
         source.content_length = Some(total);
         source.cache_bytes = (0..prefix).map(|n| (n % 251) as u8).collect();
         source.entity_validator = Some(Arc::from("\"v1\""));
@@ -6105,7 +6133,7 @@ mod tests {
             Some(HttpRangeSource::DEFAULT_READ_AHEAD_BYTES),
         );
         source.content_length = Some(total);
-        source.cache_bytes = vec![1; HTTP_SMALL_STRIPE_BYTES as usize];
+        source.cache_bytes = vec![1; HTTP_SMALL_WINDOW_BYTES as usize];
         source.entity_validator = Some(Arc::from("\"v1\""));
         for start in [total - 4096, 0] {
             let result = source.read_range(ByteRange {
@@ -6117,7 +6145,7 @@ mod tests {
     }
 
     #[test]
-    fn http_small_reads_after_tail_probe_and_seek_reanchor_with_one_stripe() {
+    fn http_small_reads_after_tail_probe_and_seek_reanchor_with_a_small_window() {
         let total = 32 * 1024 * 1024;
         let (uri, _, _, heads) = spawn_concurrent_mock_http_server(total);
         let mut source = HttpRangeSource::with_http_headers_and_read_ahead(
@@ -6127,14 +6155,14 @@ mod tests {
         );
         source.content_length = Some(total);
         let first_packet = 48;
-        let next = first_packet + HTTP_SMALL_STRIPE_BYTES;
+        let next = first_packet + HTTP_SMALL_WINDOW_BYTES;
         let seek = total / 2;
         for start in [
             total - 4096,
             first_packet,
             next,
             seek,
-            seek + HTTP_SMALL_STRIPE_BYTES,
+            seek + HTTP_SMALL_WINDOW_BYTES,
         ] {
             let bytes = source
                 .read_range(ByteRange {
@@ -6155,11 +6183,11 @@ mod tests {
         assert_eq!(parse_range_head(&heads[2], total), (next, total - 1));
         assert_eq!(
             parse_range_head(&heads[3], total),
-            (seek, seek + HTTP_SMALL_STRIPE_BYTES - 1)
+            (seek, seek + HTTP_SMALL_WINDOW_BYTES - 1)
         );
         assert_eq!(
             parse_range_head(&heads[4], total),
-            (seek + HTTP_SMALL_STRIPE_BYTES, total - 1)
+            (seek + HTTP_SMALL_WINDOW_BYTES, total - 1)
         );
     }
 
