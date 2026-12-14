@@ -4741,7 +4741,14 @@ impl CustomAvio {
         if buffer.is_null() || buffer_size <= 0 {
             return av_error(EINVAL);
         }
-        let length = buffer_size as u64;
+        // The MOV demuxer can grow AVIO to several MiB for interleaved
+        // tracks. A callback may return a short read. Waiting for that
+        // whole buffer on HTTP would block even a single packet on it.
+        let length = if crate::source::is_http_uri(self.source.uri()) {
+            (buffer_size as usize).min(Self::BUFFER_SIZE) as u64
+        } else {
+            buffer_size as u64
+        };
         match self.source.read_range(ByteRange {
             start: self.offset,
             length: Some(length),
@@ -6384,6 +6391,40 @@ mod tests {
     #[test]
     fn linked_ffmpeg_reports_version() {
         assert!(!version().is_empty());
+    }
+
+    #[test]
+    fn large_avio_buffers_read_http_incrementally_without_skipping_bytes() {
+        struct TestSource(&'static str);
+
+        impl MediaSource for TestSource {
+            fn uri(&self) -> &str {
+                self.0
+            }
+
+            fn len(&mut self) -> crate::source::Result<Option<u64>> {
+                Ok(None)
+            }
+
+            fn read_range(&mut self, range: ByteRange) -> crate::source::Result<Vec<u8>> {
+                let block = range.start / CustomAvio::BUFFER_SIZE as u64;
+                Ok(vec![block as u8; range.length.unwrap() as usize])
+            }
+        }
+
+        let chunk = CustomAvio::BUFFER_SIZE;
+        let mut buffer = vec![0xff; 2 * chunk];
+        let mut io =
+            CustomAvio::new(Box::new(TestSource("https://example.invalid/av.mp4"))).unwrap();
+        for i in 0..2 {
+            let n = io.read_packet(buffer.as_mut_ptr(), buffer.len() as c_int);
+            assert_eq!(n as usize, chunk);
+            assert_eq!(buffer[0], i);
+            assert_eq!(buffer[chunk], 0xff);
+        }
+        let mut file = CustomAvio::new(Box::new(TestSource("file:///av.mp4"))).unwrap();
+        let n = file.read_packet(buffer.as_mut_ptr(), buffer.len() as c_int);
+        assert_eq!(n as usize, buffer.len());
     }
 
     #[test]

@@ -6483,13 +6483,9 @@ fn buffer_recovery_audio_for_request(request: &MediaRequest) -> Duration {
 fn request_uses_http_source(request: &MediaRequest) -> bool {
     match request.source_hint {
         MediaSourceHint::Http => true,
-        MediaSourceHint::Auto => is_http_uri(&request.uri),
+        MediaSourceHint::Auto => source::is_http_uri(&request.uri),
         MediaSourceHint::LocalFile => false,
     }
-}
-
-fn is_http_uri(uri: &str) -> bool {
-    uri.starts_with("http://") || uri.starts_with("https://")
 }
 
 fn trace_clock_reset(

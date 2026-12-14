@@ -939,6 +939,16 @@ impl HttpRangeSource {
         let uri = self.uri.clone();
         let http_headers = self.http_headers.clone();
         let validator = self.entity_validator.as_deref().map(str::to_owned);
+        // Keep handing off small chunks for this GET. Switching back to
+        // 4 MiB midstream would strand the next read behind a chunk twice
+        // the size of the default read-ahead window.
+        let stripe_bytes = if self.request_bytes == Self::DEFAULT_READ_AHEAD_BYTES
+            && self.cache_bytes.len() as u64 <= HTTP_SMALL_STRIPE_BYTES
+        {
+            HTTP_SMALL_STRIPE_BYTES
+        } else {
+            HTTP_STREAM_STRIPE_BYTES
+        };
         let worker = thread::Builder::new()
             .name("erika-http-stream".to_string())
             .spawn(move || {
@@ -951,6 +961,7 @@ impl HttpRangeSource {
                     anchor,
                     total,
                     validator,
+                    stripe_bytes,
                 );
                 // Every exit, including cancellation, must wake a foreground
                 // reader waiting for bytes that will no longer arrive.
@@ -995,6 +1006,11 @@ impl HttpRangeSource {
                 return true;
             }
             let inner = lock_stream(&shared);
+            // A handoff can race the drain above. Its notification is already
+            // gone, so check the predicate under the lock before sleeping.
+            if inner.pending.contains_key(&self.stream_frontier) {
+                continue;
+            }
             if self.agent.is_cancelled()
                 || inner.stopped
                 || inner.worker_done
@@ -1121,9 +1137,19 @@ impl HttpRangeSource {
     /// (including any stream workers anchored to the old window).
     fn reanchor_window(&mut self, range: ByteRange) -> Result<()> {
         self.kill_streams();
-        let Some(request_length) = self.fetch_length(range)? else {
+        let Some(mut request_length) = self.fetch_length(range)? else {
             return Ok(());
         };
+        // Opening and seeking both block on this bounded GET. For small
+        // reads, let the persistent GET fill the rest of the default window.
+        // Keep final windows intact for origins with unreliable tails (#163).
+        if self.request_bytes == Self::DEFAULT_READ_AHEAD_BYTES
+            && range.length.is_some_and(|n| n <= HTTP_SMALL_STRIPE_BYTES)
+            && self.content_length.is_some()
+            && !self.window_ends_at_total(range.start, request_length)
+        {
+            request_length = HTTP_SMALL_STRIPE_BYTES;
+        }
         if request_length == 0 {
             self.cache_start = range.start;
             self.cache_bytes.clear();
@@ -1457,7 +1483,7 @@ enum StreamPartialRelease {
     AfterHonoredRetryAfter,
 }
 
-/// One persistent open-ended GET, delivering fixed-size stripes. Seeks,
+/// One persistent open-ended GET, delivering complete stripes. Seeks,
 /// cancellation and backpressure are checked before starting each stripe.
 /// Body errors reconnect at the reached offset with the entity validator.
 fn stream_worker_main(
@@ -1469,6 +1495,7 @@ fn stream_worker_main(
     start: u64,
     total: u64,
     initial_validator: Option<String>,
+    stripe_bytes: u64,
 ) {
     let mut offset = start;
     let mut stripe_index = 0;
@@ -1489,7 +1516,7 @@ fn stream_worker_main(
     // for an early idle-prefix handoff, even if a later response adds a tag.
     let mut stream_history_verified = true;
     // Enabled only after the reader actually takes an idle slot; expires at
-    // this logical stripe's original 4 MiB end, never a healthy first stripe.
+    // this logical stripe's original end.
     let mut idle_partial_delivered = false;
     let mut resumes_since_progress: u32 = 0;
     let mut fast_body_retry_used = false;
@@ -1878,13 +1905,13 @@ fn stream_worker_main(
                     if !wait_for_stream_window(&shared, &io, epoch, offset, stripe_received != 0) {
                         return;
                     }
-                    let available = HTTP_STREAM_STRIPE_BYTES as usize - stripe_received;
+                    let available = stripe_bytes as usize - stripe_received;
                     let take = available.min(received - consumed);
                     append_stream_stripe(&mut stripe, &bytes[consumed..consumed + take], available);
                     consumed += take;
                     offset += take as u64;
                     stripe_received += take;
-                    if stripe_received as u64 == HTTP_STREAM_STRIPE_BYTES {
+                    if stripe_received as u64 == stripe_bytes {
                         let elapsed = stripe_opened
                             .take()
                             .map_or(0.0, |opened| opened.elapsed().as_secs_f64() * 1000.0);
@@ -2077,6 +2104,9 @@ const HTTP_PREFETCH_MAX_FAILURES: u32 = 3;
 /// Purely bookkeeping -- the request itself is open-ended and never re-issued
 /// except on resume -- so it bounds transient memory, not request count.
 const HTTP_STREAM_STRIPE_BYTES: u64 = 4 * 1024 * 1024;
+/// Two ordinary 64 KiB AVIO reads. Smaller handoffs after open and seek
+/// do not change the 4 MiB progress thresholds for retries and idle races.
+const HTTP_SMALL_STRIPE_BYTES: u64 = 128 * 1024;
 /// A stream that delivers nothing for this long while the reader waits is
 /// considered dead; the read falls back to the synchronous capped path.
 const HTTP_STREAM_STALL: Duration = Duration::from_secs(20);
@@ -3260,6 +3290,10 @@ impl MediaSource for HttpRangeSource {
     }
 }
 
+pub(crate) fn is_http_uri(uri: &str) -> bool {
+    uri.starts_with("http://") || uri.starts_with("https://")
+}
+
 pub fn source_from_uri(uri: &str) -> Result<Box<dyn MediaSource>> {
     source_from_uri_with_hint(uri, MediaSourceHint::Auto)
 }
@@ -3336,7 +3370,7 @@ pub fn source_from_uri_with_proxy(
             proxy.as_ref(),
         ))
     };
-    let is_http = uri.starts_with("http://") || uri.starts_with("https://");
+    let is_http = is_http_uri(uri);
     match source_hint {
         MediaSourceHint::Auto => {
             if uri.starts_with("fd://") {
@@ -5890,10 +5924,99 @@ mod tests {
     }
 
     #[test]
+    fn http_startup_stream_delivers_small_stripes_across_the_first_4_mib() {
+        let total = 8 * 1024 * 1024;
+        let (uri, _, _, heads) = spawn_concurrent_mock_http_server(total);
+        let mut source = HttpRangeSource::with_http_headers_and_read_ahead(
+            uri,
+            Vec::new(),
+            Some(HttpRangeSource::DEFAULT_READ_AHEAD_BYTES),
+        );
+        source.content_length = Some(total);
+        let prefix = HTTP_SMALL_STRIPE_BYTES;
+        // Cross the first handoff, rewind, then read beyond the point where
+        // switching back to large stripes would stall continuous playback.
+        let sequential = (prefix..=prefix + HTTP_STREAM_STRIPE_BYTES).step_by(64 * 1024);
+        let mut furthest_read = 0;
+        for start in [0, prefix - 16, 0].into_iter().chain(sequential) {
+            let bytes = source
+                .read_range(ByteRange {
+                    start,
+                    length: Some(64 * 1024),
+                })
+                .unwrap();
+            assert_eq!(bytes.len(), 64 * 1024);
+            assert!(
+                bytes
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &byte)| byte == ((start + i as u64) % 251) as u8)
+            );
+            // A fast origin may fill the window, plus one in-flight stripe.
+            furthest_read = furthest_read.max(start + bytes.len() as u64);
+            assert!(source.cache_end() <= furthest_read + source.read_ahead_bytes + prefix);
+        }
+        let heads = heads.lock().unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert_eq!(parse_range_head(&heads[0], total), (0, prefix - 1));
+        assert!(
+            heads[1]
+                .to_lowercase()
+                .contains(&format!("range: bytes={prefix}-\r\n"))
+        );
+    }
+
+    #[test]
+    fn http_small_reads_after_tail_probe_and_seek_reanchor_with_one_stripe() {
+        let total = 32 * 1024 * 1024;
+        let (uri, _, _, heads) = spawn_concurrent_mock_http_server(total);
+        let mut source = HttpRangeSource::with_http_headers_and_read_ahead(
+            uri,
+            Vec::new(),
+            Some(HttpRangeSource::DEFAULT_READ_AHEAD_BYTES),
+        );
+        source.content_length = Some(total);
+        let first_packet = 48;
+        let next = first_packet + HTTP_SMALL_STRIPE_BYTES;
+        let seek = total / 2;
+        for start in [
+            total - 4096,
+            first_packet,
+            next,
+            seek,
+            seek + HTTP_SMALL_STRIPE_BYTES,
+        ] {
+            let bytes = source
+                .read_range(ByteRange {
+                    start,
+                    length: Some(4096),
+                })
+                .unwrap();
+            assert_eq!(bytes.len(), 4096);
+            assert_eq!(bytes[0], (start % 251) as u8);
+        }
+        let heads = heads.lock().unwrap();
+        assert_eq!(heads.len(), 5, "{heads:?}");
+        assert_eq!(
+            parse_range_head(&heads[0], total),
+            (total - 4096, total - 1)
+        );
+        assert_eq!(parse_range_head(&heads[1], total), (first_packet, next - 1));
+        assert_eq!(parse_range_head(&heads[2], total), (next, total - 1));
+        assert_eq!(
+            parse_range_head(&heads[3], total),
+            (seek, seek + HTTP_SMALL_STRIPE_BYTES - 1)
+        );
+        assert_eq!(
+            parse_range_head(&heads[4], total),
+            (seek + HTTP_SMALL_STRIPE_BYTES, total - 1)
+        );
+    }
+
+    #[test]
     fn http_default_window_keeps_the_streams_delivering() {
-        // A 2 MiB window must allow the worker to finish a 4 MiB stripe;
-        // otherwise bytes needed by the reader stay in its private buffer and
-        // every frontier read burns the 20 s stall clock.
+        // A large initial read still exercises a full 4 MiB stripe with the
+        // default 2 MiB window and cannot strand it mid-transfer.
         let total = 32 * 1024 * 1024u64;
         let (uri, _in_flight, _max, heads) = spawn_concurrent_mock_http_server(total);
         let mut source = HttpRangeSource::new(uri);
@@ -5902,14 +6025,15 @@ mod tests {
         let started = Instant::now();
         let mut offset = 0u64;
         while offset < 8 * 1024 * 1024 {
+            let length = if offset == 0 { 256 * 1024 } else { 64 * 1024 };
             let bytes = source
                 .read_range(ByteRange {
                     start: offset,
-                    length: Some(64 * 1024),
+                    length: Some(length),
                 })
                 .unwrap();
-            assert_eq!(bytes.len(), 64 * 1024);
-            offset += 64 * 1024;
+            assert_eq!(bytes.len() as u64, length);
+            offset += length;
         }
         assert!(
             started.elapsed() < Duration::from_secs(5),
