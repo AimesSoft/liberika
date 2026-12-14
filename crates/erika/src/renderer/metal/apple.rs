@@ -4259,10 +4259,10 @@ float3 tone_map_nits(
         return clamp(apply_gamut_map(max(input_nits, float3(0.0)) / source_reference_white_nits(uniforms), uniforms)
             * source_reference_white_nits(uniforms), float3(0.0), float3(10000.0));
     }
-    // `tone_map == 0` is the identity curve (Clip): SDR content into an SDR
-    // target. The roundtrip below is then a no-op: a dozen `pow` calls per
-    // pixel that cancel out.
-    if (uniforms.tone_map == 0) {
+    // Clip alone does not imply identity. The IPT pass also converts
+    // primaries (packed as source << 8 | target) and can apply a gamut LUT.
+    if (uniforms.tone_map == 0u && uniforms.source_transfer < 3u && uniforms.gamut_lut_enabled == 0u
+        && (uniforms.gamut_primaries >> 8u) == (uniforms.gamut_primaries & 255u)) {
         return clamp(input_nits, float3(0.0), float3(10000.0));
     }
     // libplacebo color map: RGB in source primaries (absolute nits) to

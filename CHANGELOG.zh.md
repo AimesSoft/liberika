@@ -6,10 +6,7 @@
 
 ### 渲染
 
-- 视频着色器（wgpu、D3D11、Metal）在 `tone_map == 0`（SDR 内容进 SDR 目标时的恒等曲线）
-  时跳过 libplacebo 色调映射那一段：它此前对每个像素白跑 LMS / PQ 编解码 / IPT 往返。
-  在电视这类 GPU 上，这一段对 1920×800 一帧要 ~16ms，把渲染循环压在 ~52fps；
-  现在一帧 ~3ms，稳定 60fps。
+- wgpu、D3D11 和 Metal 在 SDR 视频与输出色域相同时跳过耗时的 IPT 转换，保留跨色域转换。
 
 ### HTTP 来源
 

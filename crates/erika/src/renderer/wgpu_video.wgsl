@@ -319,20 +319,16 @@ fn tone_map_nits(nits: vec3<f32>) -> vec3<f32> {
             vec3<f32>(10000.0)
         );
     }
-    // `tone_map == 0` is the identity curve (Clip): SDR content into an SDR
-    // target, and the case `VideoRenderPipeline::tone_map_uniform_code` reports
-    // for it. The libplacebo roundtrip below (LMS matrices, PQ encode/decode,
-    // IPT, inverse transforms) is then a no-op — a dozen `pow` calls per pixel
-    // that cancel out. On a TV-class GPU that is ~16 ms for a 1920x800 frame,
-    // which pins the render loop at ~52 fps.
-    if (uniforms.tone_map == 0u) {
+    // Clip alone does not imply identity. The IPT pass also converts
+    // primaries (packed as source << 8 | target) and can apply a gamut LUT.
+    if (uniforms.tone_map == 0u && uniforms.source_transfer < 3u && uniforms.gamut_lut_enabled == 0u
+        && (uniforms._gamut_primaries >> 8u) == (uniforms._gamut_primaries & 255u)) {
         return clamp(nits, vec3<f32>(0.0), vec3<f32>(10000.0));
     }
     // libplacebo tone map: RGB in source primaries (absolute nits) to
     // HPE-LMS, PQ-encode, IPT, map the intensity axis and apply the
-    // hue-preserving chroma rule, then decode back to RGB in the *source*
-    // primaries. The gamut LUT (below) performs the single source->target
-    // primaries conversion.
+    // hue-preserving chroma rule, optionally sample the gamut LUT,
+    // then decode back to RGB in the target primaries (rows 6-8).
     let rgb = max(nits, vec3<f32>(0.0));
     let lms = vec3<f32>(
         dot(uniforms.ipt_matrix_rows[0].xyz, rgb),

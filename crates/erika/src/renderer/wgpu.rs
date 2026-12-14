@@ -7941,7 +7941,18 @@ mod tests {
             (235, 128, 128),
         ];
 
-        for uniforms in [sdr, identity, pq_target] {
+        // An identity tone curve still has to convert Display P3 to BT.709.
+        let p3 = VideoUniforms::from_pipeline(
+            &VideoRenderPipeline::new(
+                SourceColorState::new(ColorPrimaries::DisplayP3, crate::TransferFunction::Srgb),
+                crate::renderer::pipeline::TargetColorState::sdr(ColorPrimaries::Bt709),
+            ),
+            false,
+            false,
+        );
+        assert_eq!(p3.tone_map, 0);
+        assert_eq!(p3.gamut_lut_enabled, 0);
+        for uniforms in [sdr, identity, pq_target, p3] {
             for (y, cb, cr) in samples {
                 let (luma, chroma) = build_solid_nv12(4, 4, y, cb, cr);
                 let out = renderer

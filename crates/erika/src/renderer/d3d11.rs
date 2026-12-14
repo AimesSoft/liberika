@@ -443,12 +443,10 @@ float3 tone_map_nits(float3 input_nits) {
         return clamp(apply_gamut_map(max(input_nits, float3(0.0, 0.0, 0.0)) / source_reference_white_nits())
             * source_reference_white_nits(), float3(0.0, 0.0, 0.0), float3(10000.0, 10000.0, 10000.0));
     }
-    // `tone_map == 0` is the identity curve (Clip): SDR content into an SDR
-    // target, and the case `VideoRenderPipeline::tone_map_uniform_code` reports
-    // for it. The roundtrip below is then a no-op: a dozen `pow` calls per
-    // pixel that cancel out, which costs ~16 ms for a 1080p frame on TV-class
-    // GPUs.
-    if (tone_map == 0u) {
+    // Clip alone does not imply identity. The IPT pass also converts
+    // primaries (packed as source << 8 | target) and can apply a gamut LUT.
+    if (tone_map == 0u && source_transfer < 3u && gamut_lut_enabled == 0u
+        && (gamut_primaries >> 8u) == (gamut_primaries & 255u)) {
         return clamp(input_nits, float3(0.0, 0.0, 0.0), float3(10000.0, 10000.0, 10000.0));
     }
     // libplacebo color map: RGB in source primaries (absolute nits) to
