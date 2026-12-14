@@ -157,6 +157,43 @@ try {
     timeout: 8000,
   });
   await page.evaluate(() => player.pause());
+  console.log("stage: subtitle cue transition without seek");
+  await page.evaluate(async () => {
+    const embedded = player.info.tracks.find(
+      (t) => t.type === "subtitle" && t.codec === "ass",
+    );
+    await player.selectSubtitle(embedded.id);
+    await player.seek(0.5);
+    await player.play();
+  });
+  await page.waitForFunction(() => player.currentTime > 6.5, null, {
+    timeout: 30000,
+  });
+  const yellowPixels = await page.evaluate(async () => {
+    const img = await createImageBitmap(await player.capture(640));
+    const canvas = document.createElement("canvas");
+    canvas.width = img.width;
+    canvas.height = img.height;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    context.drawImage(img, 0, 0);
+    const y0 = Math.floor(canvas.height * 0.88),
+      y1 = Math.floor(canvas.height * 0.98);
+    const { data } = context.getImageData(
+      0,
+      y0,
+      canvas.width,
+      Math.max(1, y1 - y0),
+    );
+    let count = 0;
+    for (let i = 0; i < data.length; i += 4)
+      if (data[i] > 150 && data[i + 1] > 150 && data[i + 2] < 110) count++;
+    return count;
+  });
+  assert.ok(
+    yellowPixels > 30,
+    `second cue (yellow) not rendered after boundary: ${yellowPixels} yellow pixels`,
+  );
+  await page.evaluate(() => player.pause());
   console.log("stage: long cues");
   // Paused seeks into embedded cues that began long before the read-back
   // window: the first seek after opening, a forward seek past libass's prune

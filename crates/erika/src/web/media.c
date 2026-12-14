@@ -36,7 +36,7 @@ static Cue *cues;
 static int cue_count, cue_capacity;
 static size_t cue_bytes;
 enum { SCAN_IDLE, SCAN_RUNNING, SCAN_COMPLETE, SCAN_UNAVAILABLE };
-static int scan_state, backfill_pending;
+static int scan_state, backfill_pending, demux_eof;
 #define CUE_INDEX_BYTE_LIMIT (64*1024*1024)
 #define SCAN_STEP_BYTES (1024*1024)
 #define SCAN_STEP_PACKETS 4096
@@ -203,7 +203,7 @@ int erika_add_font(char *name, char *data, int length) {
 int erika_read(void) {
     av_packet_unref(packet);
     int result=av_read_frame(format,packet);
-    if (result==AVERROR_EOF) return 0;
+    if (result==AVERROR_EOF) { demux_eof = 1; return 0; }
     if (result<0) return fail(result);
     if (packet->stream_index==subtitle_stream && subtitles) {
         AVStream *s=format->streams[subtitle_stream];
@@ -221,6 +221,7 @@ int erika_seek(double seconds) {
     int result=avformat_seek_file(format,-1,INT64_MIN,(int64_t)((seconds+origin)*AV_TIME_BASE),INT64_MAX,0);
     if (result<0) return fail(result);
     av_packet_unref(packet);
+    demux_eof = 0;
     // ASS events are on an absolute timeline. Keep already observed long events
     // across seeks; libass read-order checking suppresses replayed duplicates.
     // Those that began before the read-back come from the cue index.
@@ -318,17 +319,30 @@ ASS_Image *erika_subtitle_render(double seconds, int width, int height, double s
  * boundaries: at high playback rates a render per tick starves the
  * demux pump on the same thread and audibly gaps stretched audio. */
 long long erika_subtitle_next_change(double seconds) {
-    if (!subtitles) return -1;
+    /* -2: no track loaded right now (e.g. just after a seek, before the
+     * demuxer re-reads subtitle packets). The caller must retry on the
+     * next tick instead of caching "no boundary". */
+    if (!subtitles) return -2;
     /* A pending cue-index backfill must run through a render first;
-     * reporting an immediate boundary forces one. */
-    if (backfill_pending) return 0;
+     * reporting an immediate boundary forces one — but only once the
+     * scan is complete, when the backfill can actually run. */
+    if (backfill_pending && scan_state == SCAN_COMPLETE) return 0;
     long long now = (long long)(seconds * 1000), next = -1;
     for (int i = 0; i < subtitles->n_events; ++i) {
-        long long start = subtitles->events[i].Start,
-                  end = start + subtitles->events[i].Duration;
+        ASS_Event *e = &subtitles->events[i];
+        long long start = e->Start, end = start + e->Duration;
+        if (start <= now && now < end &&
+            (strstr(e->Text, "\\fad") || strstr(e->Text, "\\pos") ||
+             strstr(e->Text, "\\move") || strstr(e->Text, "\\clip") ||
+             strstr(e->Text, "\\k")))
+            return 0; /* animated or karaoke cue: changes per frame */
         if (start > now && (next < 0 || start < next)) next = start;
         if (end > now && (next < 0 || end < next)) next = end;
     }
+    /* No known future boundary, but more subtitle packets may still be
+     * read in (e.g. right after a seek): report "retry" instead of
+     * "no boundary" so the caller does not cache forever. */
+    if (next < 0 && !demux_eof) return -2;
     return next;
 }
 ASS_Image *erika_image_next(ASS_Image *image) { return image->next; }

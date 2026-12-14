@@ -69,6 +69,7 @@ let packet = null,
   lastStats = 0,
   decodeError = null,
   subtitleDirty = true,
+  subtitleNextChange = null,
   subtitleScale = 1,
   subtitleSampling = 2,
   subtitleDelay = 0,
@@ -564,18 +565,21 @@ function draw(t) {
     currentFrame = frames.shift();
     renderer.upload(currentFrame);
   }
-  renderer.begin();
-  try {
-    if (!demuxBusy) {
+    renderer.begin();
+    try {
+      if (!demuxBusy) {
       const renderSeconds = Math.max(0, time - subtitleDelay);
-      const nextChange =
-        !subtitleDirty && typeof media._erika_subtitle_next_change === "function"
-          ? Number(media._erika_subtitle_next_change(renderSeconds))
-          : -1;
+      const renderMs = renderSeconds * 1000;
       // Between cue boundaries the last rendered image stays correct.
       // Rendering libass every tick starves the demux pump on this
-      // thread at high rates and audibly gaps stretched audio.
-      if (subtitleDirty || nextChange < 0 || nextChange <= renderSeconds * 1000) {
+      // thread at high rates and audibly gaps stretched audio. The
+      // next boundary is cached after each render (recomputed when
+      // subtitleDirty forces one); -1 maps to Infinity (no boundary).
+      if (
+        subtitleDirty ||
+        subtitleNextChange === null ||
+        renderMs >= subtitleNextChange
+      ) {
         const head = media._erika_subtitle_render(
           renderSeconds,
           Math.round(renderer.width * subtitleSampling),
@@ -586,6 +590,11 @@ function draw(t) {
           renderer.updateSubtitles(media, head, subtitleSampling);
           subtitleDirty = false;
         }
+        const next =
+          typeof media._erika_subtitle_next_change === "function"
+            ? Number(media._erika_subtitle_next_change(renderSeconds))
+            : -1;
+        subtitleNextChange = next === -2 ? null : next < 0 ? Infinity : next;
       }
     }
     renderer.subtitles();
@@ -731,7 +740,7 @@ const methods = {
     pendingPackets.length = 0;
     eof = false;
     flushed = false;
-    tempoRate = 1;
+    subtitleNextChange = null;
     time = seekTarget = 0;
     subtitleDirty = true;
     renderer.clearSubtitles();
