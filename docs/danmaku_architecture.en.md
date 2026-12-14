@@ -147,6 +147,18 @@ That means the player side can now push NipaPlay-style “danmaku file + user co
 
 The remaining work is to keep aligning remote/cache sources, structured block rules, config persistence, the NipaPlay multi-kernel selection abstraction, and a few behavior switches that are not fully forwarded yet in the DFM+ adapter.
 
+### Painting Danmaku in the Host
+
+The presenter composites danmaku into every frame it renders and exports by default, but the painting can move to the host: after `set_danmaku_composited(false)` no danmaku reaches `RenderFrameContext`, and the host paints the comments itself. Two outlets are all it needs:
+
+- `danmaku_prepared()` hands over the planned window (`Arc<DfmPreparedLayout>` with its generation, replaced only when the window changes). The host calls `DfmPreparedLayout::frame_layout(media_time, generation)` with the `media_time` **it read itself** and gets that instant's layout — text, position, font size, color and outline width of every comment on screen. It is a pure query, so a host painting at display rate asks once per frame and nothing it paints can be a frame behind.
+
+Coordinates belong to `DanmakuFrameLayout::viewport` (the render target's pixel space); a host scales them to its own target.
+
+A host must **not** take those layouts from a per-frame publish (a mailbox written on the render tick and read by the host's own clock): the two clocks drift, the host can read the same `media_time` twice, an identical drawing produces no damage, and the frame is dropped even though the host asked for one every vsync. Ask the window for *your* instant instead.
+
+It is not `set_danmaku_enabled(false)`: that empties the layout and stops planning, while this only drops the compositing step — planning, timing windows and the glyph atlas keep following playback, driven by the video frames the presenter renders and exports. The C ABI and the Flutter wrapper still composite, with no new entry yet.
+
 ## Timing Contract
 
 Danmaku timing is owned by liberika's playback core, not by a separate danmaku timer.

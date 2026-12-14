@@ -18,6 +18,11 @@
   （`ErikaOpenOptions.http_proxy`、JSON 引数 `httpProxy`、`ErikaPlayer.open(httpProxy:)`、
   ArkTS の `ErikaOpenOptions.httpProxy`）。ループバックのホストはプロキシを通りません。
 
+### 弾幕
+
+- `set_danmaku_composited(false)` は、この presenter が描画・書き出しするフレームから弾幕を外します（同じ弾幕をホストが一度だけ描くため）。計画・計画ウィンドウ・グリフアトラスは再生に追随し続け、`set_danmaku_enabled` は弾幕そのもののスイッチのままです。
+- `PresenterRuntime::danmaku_prepared()` は現在の計画ウィンドウそのもの（`Arc<DfmPreparedLayout>` とその世代、ウィンドウが変わるときだけ入れ替わる）を渡します：ホストは**自分が読んだ** `media_time` で `DfmPreparedLayout::frame_layout(media_time, generation)` を呼び、その瞬間のレイアウトを得ます。描くものが 1 フレーム遅れることはなく、位置がスレッド間の publish を通ることもありません。
+
 ## 0.3.9 - 2026-12-09
 
 ### Windows

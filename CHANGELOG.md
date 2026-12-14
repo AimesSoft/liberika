@@ -20,6 +20,11 @@
   `ErikaPlayer.open(httpProxy:)`, ArkTS `ErikaOpenOptions.httpProxy`). Loopback
   hosts are never proxied.
 
+### Danmaku
+
+- `set_danmaku_composited(false)` keeps danmaku out of the frames this presenter renders and exports, so one host paints them once; planning, the planning window and the glyph atlas keep following playback, and `set_danmaku_enabled` stays the danmaku switch itself.
+- `PresenterRuntime::danmaku_prepared()` hands over the current planned window itself (`Arc<DfmPreparedLayout>` with its generation, replaced only when the window changes): the host asks `DfmPreparedLayout::frame_layout(media_time, generation)` for the layout of the `media_time` **it read itself**, so nothing it paints is a frame behind, and no position travels through a cross-thread publish.
+
 ## 0.3.9 - 2026-12-09
 
 ### Windows

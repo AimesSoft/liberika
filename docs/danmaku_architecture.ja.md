@@ -129,6 +129,18 @@ Flutter wrapper は `addDanmakuTrackFile`、`addDanmakuTrackJson`、`removeDanma
 
 残りの作業は、remote/cache source、structured block rules、config persistence、NipaPlay multi-kernel selection 抽象、そして DFM+ adapter にまだ完全に転送されていない挙動スイッチを埋めていくことです。
 
+### ホスト側で弾幕を描く
+
+presenter は既定で、描画・書き出すすべてのフレームに弾幕を合成しますが、描画はホストに移せます：`set_danmaku_composited(false)` の後は弾幕が `RenderFrameContext` に届かなくなり、ホストが自分で描きます。必要な出口は二つだけです：
+
+- `danmaku_prepared()` は計画済みウィンドウ（`Arc<DfmPreparedLayout>` とその世代、ウィンドウが変わるときだけ入れ替わる）を渡します。ホストは**自分が読んだ** `media_time` で `DfmPreparedLayout::frame_layout(media_time, generation)` を呼び、その瞬間のレイアウト（画面上の各コメントのテキスト・位置・フォントサイズ・色・縁取り幅）を得ます。純粋な問い合わせなので、表示フレームごとに描くホストは毎フレーム一度呼ぶだけでよく、描くものが 1 フレーム遅れることはありません。
+
+座標は `DanmakuFrameLayout::viewport`（レンダーターゲットのピクセル空間）に属し、ホストは自分の目標サイズへ拡縮します。
+
+ホストは**フレームごとの publish からレイアウトを取ってはいけません**（レンダー tick がメールボックスに書き、ホストが自分の時計で読む形）：二つの時計はずれ、ホストが同じ `media_time` を二度読むことがあり、同じ描画には damage が無いので、vsync ごとに要求していてもそのフレームは描かれません。ウィンドウに**自分**の瞬間を問い合わせてください。
+
+`set_danmaku_enabled(false)` とは別物です：そちらはレイアウトを空にして計画を止めますが、こちらは合成の一段だけを外します — 計画・計時ウィンドウ・グリフアトラスは presenter が描画・書き出す映像フレームに駆動されて再生に追随し続けます。C ABI と Flutter ラッパーは従来どおり合成し、新しい入口はまだありません。
+
 ## 時間同期契約
 
 弾幕の時間同期は、独立した弾幕タイマーではなく liberika の再生コアが担当します。
