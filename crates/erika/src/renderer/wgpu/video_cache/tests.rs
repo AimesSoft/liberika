@@ -209,6 +209,11 @@ fn unavailable_cache_draws_directly_and_retries_at_another_size() {
 #[test]
 fn switching_upscaling_rebuilds_the_same_upload() {
     let mut renderer = WgpuRenderer::new().unwrap();
+    // A completed tuning job replaces the SR pool and legitimately forces
+    // another tone-map pass. Keep the kernel fixed while testing mode changes.
+    let mut config = renderer.upscaler.selected_config();
+    config.autotune = false;
+    renderer.upscaler = WgpuArtCnn::new_with_config(&renderer.adapter, &renderer.device, config);
     upload_rgb(&mut renderer, ColorPrimaries::Bt709, 100);
     for (index, mode) in [
         LumaUpscalerMode::Off,
