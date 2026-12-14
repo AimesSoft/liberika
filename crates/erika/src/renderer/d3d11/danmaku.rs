@@ -138,16 +138,16 @@ impl D3d11DanmakuBatch {
 
 impl D3d11DanmakuPipeline {
     pub(super) fn new(device: &ID3D11Device) -> Result<Self> {
-        let vertex_blob = compile_shader_source(SHADER, "danmaku_vs_main", "vs_4_0")?;
-        let pixel_blob = compile_shader_source(SHADER, "danmaku_ps_main", "ps_4_0")?;
+        let vertex_blob = builtin_shader!(SHADER, "danmaku_vs_main", "vs_4_0");
+        let pixel_blob = builtin_shader!(SHADER, "danmaku_ps_main", "ps_4_0");
         let mut vertex_shader = None;
         let mut pixel_shader = None;
         unsafe {
             device
-                .CreateVertexShader(blob_bytes(&vertex_blob), None, Some(&mut vertex_shader))
+                .CreateVertexShader(&vertex_blob, None, Some(&mut vertex_shader))
                 .map_err(|error| d3d_error("ID3D11Device::CreateVertexShader(danmaku)", error))?;
             device
-                .CreatePixelShader(blob_bytes(&pixel_blob), None, Some(&mut pixel_shader))
+                .CreatePixelShader(&pixel_blob, None, Some(&mut pixel_shader))
                 .map_err(|error| d3d_error("ID3D11Device::CreatePixelShader(danmaku)", error))?;
         }
         let element = |name: &'static [u8], format, offset| D3D11_INPUT_ELEMENT_DESC {
@@ -167,7 +167,7 @@ impl D3d11DanmakuPipeline {
         let mut input_layout = None;
         unsafe {
             device
-                .CreateInputLayout(&elements, blob_bytes(&vertex_blob), Some(&mut input_layout))
+                .CreateInputLayout(&elements, &vertex_blob, Some(&mut input_layout))
                 .map_err(|error| d3d_error("ID3D11Device::CreateInputLayout(danmaku)", error))?;
         }
         let constants = create_buffer(
