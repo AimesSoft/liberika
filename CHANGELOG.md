@@ -20,6 +20,10 @@
 
 - Rust hosts can draw danmaku on their own display clock with `set_danmaku_composited(false)` and `danmaku_prepared()`. The presenter shares its layout window and keeps preparing glyphs. Explicit captures with danmaku still include enabled comments.
 
+### Browser
+
+- Playback-rate changes preserve pitch. The worker time-stretches audio with SoundTouch compiled into `media.wasm`, like the native backends, and audio no longer gaps at high rates (#306).
+
 ## 0.3.9 - 2026-12-09
 
 ### Windows

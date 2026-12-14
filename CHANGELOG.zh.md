@@ -19,6 +19,10 @@
 
 - Rust 宿主可通过 `set_danmaku_composited(false)` 和 `danmaku_prepared()` 按屏幕刷新率自行绘制弹幕。引擎共享规划窗口并继续准备字形，显式带弹幕截图仍包含已启用的弹幕。
 
+### 浏览器
+
+- 调整播放速度时保持音调。worker 用编译进 `media.wasm` 的 SoundTouch 处理音频，与原生后端一致，高倍速下音频不再断续（#306）。
+
 ## 0.3.9 - 2026-12-09
 
 ### Windows
