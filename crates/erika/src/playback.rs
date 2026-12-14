@@ -1043,11 +1043,21 @@ impl PlaybackSession {
         let mut demuxer = Demuxer::open_source(source)?;
         let mut probe = demuxer.probe().clone();
         let subtitle_fonts = probe.subtitle_fonts.clone();
+        let http = request_uses_http_source(request);
         let codec_parameters = probe
             .tracks
             .iter()
-            .map(|track| demuxer.owned_codec_parameters(track.id as i32))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .map(|track| {
+                let mut parameters = demuxer.owned_codec_parameters(track.id as i32)?;
+                if http && track.kind == TrackKind::Video {
+                    parameters.software_video_threads = http_video_threads(
+                        track,
+                        thread::available_parallelism().map_or(1, |n| n.get()),
+                    );
+                }
+                Ok(parameters)
+            })
+            .collect::<ffmpeg::Result<Vec<_>>>()?;
         let selected_video_track = demuxer
             .probe()
             .tracks
@@ -6480,6 +6490,22 @@ fn buffer_recovery_audio_for_request(request: &MediaRequest) -> Duration {
     }
 }
 
+// Frame threading needs one packet per worker before output starts. Over HTTP
+// a 16-frame queue can stall the first picture while audio is already playing.
+// Keep FFmpeg's automatic sizing for heavier or unclassified streams.
+fn http_video_threads(track: &TrackInfo, parallelism: usize) -> Option<i32> {
+    (parallelism > 4
+        && track.codec.as_deref() == Some("h264")
+        && track.pixel_format.as_deref() == Some("yuv420p")
+        && (1..=1920).contains(&track.width)
+        && (1..=1080).contains(&track.height)
+        && track
+            .frame_rate
+            .as_ref()
+            .is_some_and(|rate| rate.frames_per_second() <= 30.0))
+    .then_some(4)
+}
+
 fn request_uses_http_source(request: &MediaRequest) -> bool {
     match request.source_hint {
         MediaSourceHint::Http => true,
@@ -9449,6 +9475,34 @@ mod tests {
             engine.buffer_recovery_audio(),
             STREAMING_BUFFER_RECOVERY_AUDIO
         );
+    }
+
+    #[test]
+    fn http_video_threads_keep_auto_for_heavy_or_unknown_streams() {
+        use crate::core::FrameRate;
+
+        let mut track = TrackInfo::embedded(0, TrackKind::Video);
+        track.codec = Some("h264".into());
+        track.pixel_format = Some("yuv420p".into());
+        track.width = 1920;
+        track.height = 1080;
+        track.frame_rate = FrameRate::new(24000, 1001);
+        assert_eq!(http_video_threads(&track, 16), Some(4));
+        assert_eq!(http_video_threads(&track, 4), None);
+
+        track.frame_rate = FrameRate::new(60, 1);
+        assert_eq!(http_video_threads(&track, 16), None);
+        track.frame_rate = None;
+        assert_eq!(http_video_threads(&track, 16), None);
+        track.frame_rate = FrameRate::new(30, 1);
+        track.width = 3840;
+        assert_eq!(http_video_threads(&track, 16), None);
+        track.width = 1920;
+        track.pixel_format = Some("yuv420p10le".into());
+        assert_eq!(http_video_threads(&track, 16), None);
+        track.pixel_format = Some("yuv420p".into());
+        track.codec = Some("hevc".into());
+        assert_eq!(http_video_threads(&track, 16), None);
     }
 
     #[test]
