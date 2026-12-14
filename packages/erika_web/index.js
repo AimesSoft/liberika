@@ -250,8 +250,16 @@ export class Player extends EventTarget {
       Math.abs(start - this.nextAudioStart) < 0.25
     ) {
       // Butt-join; on underrun (chain already ended) restart at once
-      // instead of letting the late guard insert a silence hole.
-      start = Math.max(this.nextAudioStart, this.context.currentTime);
+      // instead of letting the late guard insert a silence hole, and
+      // shift the anchor with it so the media clock does not drift
+      // ahead of the audio (which would eventually break the chain
+      // and schedule early on top of the still-playing buffer).
+      if (this.context.currentTime > this.nextAudioStart) {
+        this.audioAnchor += this.context.currentTime - this.nextAudioStart;
+        start = this.context.currentTime;
+      } else {
+        start = this.nextAudioStart;
+      }
       chained = true;
     }
     if (!chained && start < this.context.currentTime) {
