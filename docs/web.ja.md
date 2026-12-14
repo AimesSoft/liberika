@@ -175,7 +175,7 @@ await player.configureSubtitles({ scale: 1, supersampling: true });
 
 埋め込み ASS/SSA と外部 ASS/SSA、SRT、WebVTT に対応します。プレーンな SRT/VTT は ASS テキストに変換され、リッチ VTT の位置指定や HTML マークアップは保持されません。埋め込み ASS の seek は 5 秒のプリロールを使用し、観測済みイベントを保持します。ローカルファイル（または全体を一括取得できる小さなリモートファイル）では、初回 seek 後に Worker の空き時間を使ってファイル内の ASS パケットを少しずつインデックス化します。インデックスが完了すると（`stats.subtitleIndexing` が `false` に戻ると）、プリロールより前に始まり seek 先でも表示中のイベント（看板や歌詞など）も表示されます。完了前や、再読み込みを行わない HTTP Range ソースでは、プリロールより前に始まった長いイベントの途中に seek した場合にそのイベントが欠けることがあります。外部の完全な ASS スクリプトにはこの制限はありません。
 
-ビットマップ字幕、埋め込みの非 ASS 字幕の変換、DRM、長さ不明のライブソース、デスクトップ HDR/EDR/Dolby Vision 処理、ArtCNN は対象外です。出力は SDR。現在、再生速度の変更は Web Audio により音程も変化します。
+ビットマップ字幕、埋め込みの非 ASS 字幕の変換、DRM、長さ不明のライブソース、デスクトップ HDR/EDR/Dolby Vision 処理、ArtCNN は対象外です。出力は SDR です。再生速度の変更は worker 内の SoundTouch タイムストレッチにより音高を保ちます。
 
 ## 検証
 
