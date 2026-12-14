@@ -216,6 +216,15 @@ try {
       return { top: lit(0, third), bottom: lit(bitmap.height - third, bitmap.height) };
     };
   }, base + "/fixtures/long-cues.mkv");
+  // The 1–85 s top cue is known before the 4–18 s bottom packet arrives.
+  // Its cached end must not hide the new cue, whose ASS transform fades
+  // it in from 5 to 5.8 s without another cue boundary or a seek.
+  await page.evaluate(() => player.play());
+  await page.waitForFunction(() => player.currentTime > 2);
+  assert.deepEqual(await page.evaluate(() => subtitleRegions()), { top: true, bottom: false });
+  await page.waitForFunction(() => player.currentTime > 6.5);
+  assert.deepEqual(await page.evaluate(() => subtitleRegions()), { top: true, bottom: true });
+  await page.evaluate(() => player.pause());
   const longCues = [];
   for (const [seconds, expected] of [
     [15, { top: true, bottom: true }],

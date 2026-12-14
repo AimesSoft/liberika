@@ -69,7 +69,7 @@ let packet = null,
   lastStats = 0,
   decodeError = null,
   subtitleDirty = true,
-  subtitleNextChange = null,
+  subtitleNextChange = 0,
   subtitleScale = 1,
   subtitleSampling = 2,
   subtitleDelay = 0,
@@ -433,7 +433,11 @@ async function scan(deadline) {
   while (scanning && loaded && performance.now() < deadline) {
     const more = (await call("erika_scan")) > 0;
     scanning = more;
-    if (!more) scanFinished = true;
+    if (!more) {
+      scanFinished = true;
+      // The next render can now backfill cues that began before a seek.
+      subtitleNextChange = 0;
+    }
   }
 }
 async function pump() {
@@ -502,6 +506,12 @@ async function pump() {
         break;
       }
       stats.packets++;
+      if (result === 2) {
+        // erika_read added a packet to the selected ASS track. It may
+        // overlap the current cue or arrive after the last known boundary.
+        subtitleNextChange = 0;
+        continue;
+      }
       const stream = media._erika_packet_stream(),
         size = media._erika_packet_size(),
         ptr = media._erika_packet_data();
@@ -541,8 +551,29 @@ async function pump() {
   } else if (eof) await scan(deadline);
   else schedulePump();
 }
+// Only cache the boundaries of events already known to libass. The demux
+// pump invalidates them as new subtitle data arrives, even while paused.
+function updateSubtitles() {
+  if (demuxBusy) return;
+  const seconds = Math.max(0, time - subtitleDelay);
+  if (!subtitleDirty && seconds * 1000 < subtitleNextChange) return;
+  const head = media._erika_subtitle_render(
+    seconds,
+    Math.round(renderer.width * subtitleSampling),
+    Math.round(renderer.height * subtitleSampling),
+    subtitleScale,
+  );
+  if (subtitleDirty || media._erika_subtitle_changed()) {
+    renderer.updateSubtitles(media, head, subtitleSampling);
+    subtitleDirty = false;
+  }
+  // A missing boundary API (older WASM) or an animated cue needs every tick.
+  const next = Number(media._erika_subtitle_next_change?.(seconds) ?? 0);
+  subtitleNextChange = next === -1 ? Infinity : next;
+}
 function draw(t) {
   if (!loaded || !renderer || rendererLost) return;
+  if (t < time) subtitleNextChange = 0;
   time = Math.max(seekTarget, t);
   let chosen = null;
   while (frames.length && frames[0].timestamp / 1e6 <= time + 0.008) {
@@ -565,38 +596,9 @@ function draw(t) {
     currentFrame = frames.shift();
     renderer.upload(currentFrame);
   }
-    renderer.begin();
-    try {
-      if (!demuxBusy) {
-      const renderSeconds = Math.max(0, time - subtitleDelay);
-      const renderMs = renderSeconds * 1000;
-      // Between cue boundaries the last rendered image stays correct.
-      // Rendering libass every tick starves the demux pump on this
-      // thread at high rates and audibly gaps stretched audio. The
-      // next boundary is cached after each render (recomputed when
-      // subtitleDirty forces one); -1 maps to Infinity (no boundary).
-      if (
-        subtitleDirty ||
-        subtitleNextChange === null ||
-        renderMs >= subtitleNextChange
-      ) {
-        const head = media._erika_subtitle_render(
-          renderSeconds,
-          Math.round(renderer.width * subtitleSampling),
-          Math.round(renderer.height * subtitleSampling),
-          subtitleScale,
-        );
-        if (subtitleDirty || media._erika_subtitle_changed()) {
-          renderer.updateSubtitles(media, head, subtitleSampling);
-          subtitleDirty = false;
-        }
-        const next =
-          typeof media._erika_subtitle_next_change === "function"
-            ? Number(media._erika_subtitle_next_change(renderSeconds))
-            : -1;
-        subtitleNextChange = next === -2 ? null : next < 0 ? Infinity : next;
-      }
-    }
+  renderer.begin();
+  try {
+    updateSubtitles();
     renderer.subtitles();
     renderer.danmaku(
       danmaku.frame(
@@ -740,7 +742,7 @@ const methods = {
     pendingPackets.length = 0;
     eof = false;
     flushed = false;
-    subtitleNextChange = null;
+    subtitleNextChange = 0;
     time = seekTarget = 0;
     subtitleDirty = true;
     renderer.clearSubtitles();
