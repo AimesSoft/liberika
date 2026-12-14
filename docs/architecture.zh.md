@@ -153,6 +153,7 @@ Windows 平台的原生渲染器（`renderer/d3d11.rs`）：
 - Android 通过 AHardwareBuffer/Vulkan 导入 MediaCodec Surface；原生互操作不可用时明确切到 ByteBuffer/CPU upload。
 - 公共 `renderer/frame.rs` 边界统一携带尺寸/色彩元数据，以及 FFmpeg 解码帧或独立的 prepared AHardwareBuffer。MediaCodec Surface 的 AVFrame 会在 playback worker 上、decoder callback context 仍存活时释放；presenter 与 GPU recovery 不再持有 decoder-owned AVFrame。
 - 色彩空间转换、tone mapping（与 Metal 保持同一流水线模型）。
+- HDR 转 SDR 时，wgpu 在叠加字幕和弹幕之前保留一张 GPU 纹理。视频帧、输出参数、视口、超分结果或色域 LUT 变化时会重新绘制。每次 tick 仍执行后处理，MAIN 读取纯视频，OUTPUT 读取当次合成结果。比较两次诊断快照中 `hdr.tonemapPasses` 和 `hdr.tonemapCacheHits` 的增量即可查看实际映射次数与复用次数。
 - 超分辨率（`renderer/wgpu_sr.rs` 与 `renderer/sr/wgsl.rs`）：支持全部网络模式（ArtCNN 1-7、Anime4K 16-25、`Custom`）以及 `Fsr1`，与 D3D11、Metal 共用同一份 `SrModel` IR。网络输出是源分辨率的 `Rgba16Float` texture，存放 packed 2x2 depth-to-space 四元组；FSR1 输出呈现分辨率的 luma texture。既支持原生 luma plane，也支持 Android 已转换的 nonlinear RGB texture，并通过 `rgb + (Y_sr - Y)` 保持色度。`PlatformVideo` 与 `MetalFxSpatial` 为 `Inactive`。GLES 3.0 不尝试 compute，而是明确报告 `Inactive` 和 `native_luma_sampling` 回退。
 - 字幕/弹幕合成、截图，以及可用于无头验证的离屏 render target。即使显示 surface 是 extended-linear，截图也始终离屏渲染到 SDR RGBA8 target，避免把未映射的 scRGB 值当成 SDR 像素输出。
 - 表面句柄模型覆盖 macOS NSView、iOS UIView、Windows HWND、X11/Wayland、Android native window、OpenHarmony `OHNativeWindow`。

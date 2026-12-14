@@ -7,6 +7,7 @@
 ### Renderer
 
 - The wgpu, D3D11 and Metal shaders skip the costly IPT round trip for SDR video with matching source and output primaries. Cross-gamut conversion is preserved.
+- wgpu reuses the tone-mapped video image across display ticks. Subtitles, danmaku and post-processing still update on every tick (#303).
 
 ### HTTP sources
 

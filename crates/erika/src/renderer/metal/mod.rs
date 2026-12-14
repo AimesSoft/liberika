@@ -1164,6 +1164,8 @@ impl RendererBackend for MetalRenderer {
             hdr_source_frames: stats.hdr_source_frames,
             hdr10_output_frames: 0,
             sdr_tonemap_frames: stats.sdr_tonemap_frames,
+            tonemap_passes: 0,
+            tonemap_cache_hits: 0,
             hdr10_metadata_updates: 0,
             hdr10_metadata_failures: 0,
             hdr10_output_failures: 0,

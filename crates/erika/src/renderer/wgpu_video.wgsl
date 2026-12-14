@@ -738,3 +738,10 @@ fn erika_video_fragment(in: VertexOut) -> @location(0) vec4<f32> {
     }
     return final_output(rgb, alpha);
 }
+
+// The cache has the same size and format as the composite target, including
+// letterbox bars. Read one texel without scaling or another video conversion.
+@fragment
+fn erika_cached_video_fragment(in: VertexOut) -> @location(0) vec4<f32> {
+    return textureLoad(luma_texture, vec2<i32>(in.position.xy), 0);
+}
