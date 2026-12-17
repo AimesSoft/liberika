@@ -37,6 +37,10 @@ Rust Player Core
 
 The HTTP Range source manages read-ahead and rewind caches with byte budgets. `http_read_ahead_bytes` defaults to 2 MiB (overridable with `ERIKA_HTTP_READAHEAD_BYTES`); `http_back_buffer_bytes` defaults to 16 MiB. C `ErikaOpenOptions` and Dart `open()` can override these per request. Stop, reopen, and close cancel the previous session's network tasks and release its resources.
 
+For an HTTP(S) HLS input, FFmpeg parses the playlist and opens each child through Erika's `io_open` callback. Nested playlists, initialization sections, segments and AES-128 keys must share the entry URL's scheme, host and port. This restriction also applies to child redirects. Child requests use the session proxy and headers, with their own byte ranges and cancellation handles. FFmpeg's HTTP keepalive is off because the HTTP client pools these connections.
+
+Bundled builds need the HLS demuxer (`full`, `common` or `slim,streaming`) and the FFmpeg patch in `third_party/patches/ffmpeg-8.1.2`. Rebuild the native dependencies when updating from an older SDK. Unpatched system FFmpeg must recognize the requested HTTP(S) protocol before it will call the host for segments.
+
 The iOS Flutter bridge uses `CADisplayLink.targetTimestamp` and a mailbox that retains only the latest tick, avoiding a rendering queue backlog. `render_tick_with_timing` samples video, subtitles, and danmaku for one display target while preserving audio-master clock progression. See the [C ABI reference](capi_reference.md).
 
 ## Native Dependencies

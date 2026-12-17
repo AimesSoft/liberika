@@ -1,3 +1,4 @@
+mod hls;
 mod p010;
 
 use std::collections::BTreeSet;
@@ -332,6 +333,9 @@ impl Demuxer {
     pub(crate) fn release_source_buffer(&mut self) {
         if let Some(avio) = &mut self.context.avio {
             avio.source.release_buffer();
+            if let Some(children) = &mut avio.hls {
+                children.release_buffers();
+            }
         }
     }
 
@@ -554,12 +558,9 @@ impl Demuxer {
     }
 
     fn check_source_cancelled(&self) -> Result<()> {
-        if self
-            .context
-            .avio
-            .as_ref()
-            .is_some_and(|avio| avio.read_cancelled)
-        {
+        if self.context.avio.as_ref().is_some_and(|avio| {
+            avio.read_cancelled || avio.hls.as_ref().is_some_and(hls::Children::interrupted)
+        }) {
             Err(FfmpegError::SourceCancelled)
         } else {
             Ok(())
@@ -4648,6 +4649,7 @@ impl Drop for FormatContext {
 }
 
 struct CustomAvio {
+    hls: Option<hls::Children>,
     context: *mut sys::AVIOContext,
     source: Box<dyn MediaSource>,
     offset: u64,
@@ -4675,6 +4677,7 @@ impl CustomAvio {
         }
 
         let mut avio = Box::new(Self {
+            hls: None,
             context: ptr::null_mut(),
             source,
             offset: 0,
@@ -4882,7 +4885,7 @@ fn open_format_context(uri: &str) -> Result<FormatContext> {
 fn open_source_format_context(source: Box<dyn MediaSource>) -> Result<FormatContext> {
     install_ffmpeg_log_capture();
     let uri = CString::new(source.uri()).map_err(|_| FfmpegError::InteriorNul)?;
-    let avio = CustomAvio::new(source)?;
+    let mut avio = CustomAvio::new(source)?;
     let format_context = unsafe { sys::avformat_alloc_context() };
     if format_context.is_null() {
         return Err(FfmpegError::NullPointer("avformat_alloc_context"));
@@ -4892,18 +4895,33 @@ fn open_source_format_context(source: Box<dyn MediaSource>) -> Result<FormatCont
         (*format_context).flags |= sys::AVFMT_FLAG_CUSTOM_IO as c_int;
     }
 
+    let mut options = ptr::null_mut();
+    if crate::source::is_http_uri(avio.source.uri()) {
+        // FFmpeg's HLS keepalive path requires its own URLContext, which
+        // custom AVIOs do not have. Reqwest pools connections instead.
+        let status = unsafe {
+            sys::av_dict_set(&mut options, c"http_persistent".as_ptr(), c"0".as_ptr(), 0)
+        };
+        if let Err(error) = check(status, "av_dict_set(http_persistent)") {
+            unsafe {
+                sys::av_dict_free(&mut options);
+                sys::avformat_free_context(format_context);
+            }
+            return Err(error);
+        }
+        unsafe { hls::install(format_context, &mut avio) };
+    }
     let mut opened_context = format_context;
-    match check(
-        unsafe {
-            sys::avformat_open_input(
-                &mut opened_context,
-                uri.as_ptr(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        },
-        "avformat_open_input(custom_io)",
-    ) {
+    let status = unsafe {
+        sys::avformat_open_input(
+            &mut opened_context,
+            uri.as_ptr(),
+            ptr::null_mut(),
+            &mut options,
+        )
+    };
+    unsafe { sys::av_dict_free(&mut options) };
+    match check(status, "avformat_open_input(custom_io)") {
         Ok(()) => FormatContext::new_with_custom_io(opened_context, avio),
         Err(error) => {
             if !opened_context.is_null() {

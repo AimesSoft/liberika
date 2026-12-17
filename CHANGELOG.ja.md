@@ -11,6 +11,7 @@
 
 ### HTTP ソース
 
+- ネイティブプレイヤーでオンラインの m3u8 を読み込んでもセグメントを開けない問題を修正しました。同一オリジンの HTTP(S) プレイリスト、セグメント、AES-128 鍵を Erika が取得します（#309）。
 - 1 回の open の HTTP(S) リクエストを `http://host:port` プロキシ経由にできます
   （`ErikaOpenOptions.http_proxy`、JSON 引数 `httpProxy`、`ErikaPlayer.open(httpProxy:)`、
   ArkTS の `ErikaOpenOptions.httpProxy`）。ループバックのホストはプロキシを通りません。

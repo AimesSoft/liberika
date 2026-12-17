@@ -33,6 +33,10 @@ Rust Player Core
 
 HTTP Range source は byte budget で先読みと巻き戻し cache を管理します。`http_read_ahead_bytes` の既定は 2 MiB（`ERIKA_HTTP_READAHEAD_BYTES` で指定可能）、`http_back_buffer_bytes` は 16 MiB です。C の `ErikaOpenOptions` と Dart `open()` で request ごとに指定できます。stop、再 open、close は旧 session の network task を cancel して resource を解放します。
 
+HTTP(S) の HLS 再生では FFmpeg がプレイリストを解析し、Erika の `io_open` コールバックで子リソースを開きます。子プレイリスト、初期化セグメント、メディアセグメント、AES-128 鍵、子リクエストのリダイレクト先は、最初の URL とスキーム、ホスト、ポートが一致する必要があります。子リクエストはセッションのプロキシとヘッダーを引き継ぎ、バイト範囲とキャンセルを個別に管理します。HTTP クライアントが接続を再利用するため、FFmpeg の HTTP キープアライブを無効にしています。
+
+同梱版には HLS デマルチプレクサー（`full`、`common` または `slim,streaming`）と `third_party/patches/ffmpeg-8.1.2` のパッチが必要です。旧 SDK からの更新時はネイティブ依存ライブラリを再ビルドしてください。未修正のシステム版 FFmpeg は、対象の HTTP(S) プロトコルを認識できる場合にのみセグメントのコールバックを呼び出します。
+
 iOS Flutter bridge は `CADisplayLink.targetTimestamp` と最新 tick だけを保持する mailbox を使い、render queue の蓄積を避けます。`render_tick_with_timing` は映像・字幕・弾幕を同じ表示目標で sample し、audio master clock の進行を維持します。[C ABI reference](capi_reference.ja.md)。
 
 ## ネイティブ依存関係

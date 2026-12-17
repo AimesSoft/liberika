@@ -32,6 +32,10 @@ Rust Player Core
 
 HTTP Range 数据源使用字节预算管理预读和回看缓存。`http_read_ahead_bytes` 默认 2 MiB（可由 `ERIKA_HTTP_READAHEAD_BYTES` 设置），`http_back_buffer_bytes` 默认 16 MiB；C 的 `ErikaOpenOptions` 和 Dart `open()` 可逐次覆盖。stop、重新 open、close 会取消旧会话的网络任务并释放其资源。
 
+播放 HTTP(S) HLS 时，FFmpeg 解析播放列表，通过 Erika 的 `io_open` 回调打开子资源。子播放列表、初始化段、媒体分片、AES-128 密钥及子请求的重定向地址都必须与入口地址同源，即协议、主机和端口相同。子请求沿用本次打开的代理和请求头，独立管理字节范围和取消句柄。HTTP 客户端负责复用连接，因此关闭了 FFmpeg 的 HTTP 长连接选项。
+
+内置 FFmpeg 需要包含 HLS 解封装器（`full`、`common` 或 `slim,streaming`）并应用 `third_party/patches/ffmpeg-8.1.2` 中的补丁。从旧版 SDK 升级时请重新构建原生依赖。未打补丁的系统 FFmpeg 必须能识别对应的 HTTP(S) 协议，才会调用分片回调。
+
 iOS Flutter 桥接使用 `CADisplayLink.targetTimestamp` 作为显示目标，并通过只保留最新 tick 的 mailbox 避免渲染队列积压。`render_tick_with_timing` 让视频、字幕和弹幕按同一目标取样；音频主时钟保持原来的推进规则。接口与参数见 [C ABI 参考](capi_reference.zh.md)。
 
 ## 原生依赖
