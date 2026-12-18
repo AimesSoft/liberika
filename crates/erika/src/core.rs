@@ -2517,12 +2517,24 @@ fn run_playback_worker(
         loop_count = loop_count.saturating_add(1);
         let loop_started = std::time::Instant::now();
         let mut command_count = 0usize;
-        match commands.recv_timeout(playback_poll_interval(
+        let poll = playback_poll_interval(
             engine.state(),
             // A quiesced output cannot present the pending preview frame, so
             // fast polling for it would never terminate.
             engine.has_pending_paused_seek_frame() && !frame_output_quiesced,
-        )) {
+        );
+        // Windows can round a 2 ms channel timeout up to a 15.6 ms clock
+        // tick. That limits this worker to ~64 pictures/s. For faster video
+        // use Rust's high-resolution sleep only while the queue is empty.
+        #[cfg(target_os = "windows")]
+        let poll =
+            if !frame_output_quiesced && commands.is_empty() && engine.needs_precise_video_poll() {
+                thread::sleep(poll);
+                Duration::ZERO
+            } else {
+                poll
+            };
+        match commands.recv_timeout(poll) {
             Ok(command) => {
                 command_count += 1;
                 observe_audio_pump_command(engine.state(), &mut last_audio_observation, &command);

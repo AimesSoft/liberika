@@ -48,6 +48,10 @@ fn main() {
         .compile("erika_ffmpeg_log_bridge");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").ok();
+    println!("cargo:rustc-check-cfg=cfg(erika_d3d11_precompiled)");
+    if cfg!(windows) && target_os.as_deref() == Some("windows") {
+        compile_d3d11_shaders();
+    }
     if target_os.as_deref() == Some("linux")
         && env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("ohos")
     {
@@ -314,6 +318,44 @@ fn main() {
             println!("cargo:rustc-link-lib=iconv");
         }
     }
+}
+
+/// DXBC is independent of the rendering adapter. Embed only complete sets.
+fn compile_d3d11_shaders() {
+    // A regular Cargo shell need not have the Windows SDK on PATH.
+    let fxc = cc::windows_registry::find_tool(&env::var("HOST").unwrap(), "fxc.exe")
+        .map(|tool| tool.path().to_owned())
+        .unwrap_or_else(|| PathBuf::from("fxc.exe"));
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let dir = PathBuf::from("src/renderer/d3d11");
+    let shaders = [
+        ("video", "vs_main", "vs_4_0"),
+        ("video", "ps_main", "ps_4_0"),
+        ("video", "encode_ps_main", "ps_4_0"),
+        ("overlay", "overlay_vs_main", "vs_4_0"),
+        ("overlay", "overlay_ps_main", "ps_4_0"),
+        ("danmaku", "danmaku_vs_main", "vs_4_0"),
+        ("danmaku", "danmaku_ps_main", "ps_4_0"),
+    ];
+    for (source, entry, profile) in shaders {
+        let path = dir.join(format!("{source}.hlsl"));
+        println!("cargo:rerun-if-changed={}", path.display());
+        let result = Command::new(&fxc)
+            .args(["/nologo", "/T", profile, "/E", entry, "/Fo"])
+            .arg(out.join(format!("{entry}.cso")))
+            .arg(&path)
+            .status();
+        match result {
+            Ok(status) if status.success() => (),
+            Ok(status) => panic!("D3D11 shader compilation failed for {entry} with {status}"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                println!("cargo:rerun-if-env-changed=PATH");
+                return;
+            }
+            Err(error) => panic!("could not start fxc.exe for {entry}: {error}"),
+        }
+    }
+    println!("cargo:rustc-cfg=erika_d3d11_precompiled");
 }
 
 fn compile_android_vulkan_shaders() {

@@ -32,6 +32,12 @@ Rust Player Core
 
 HTTP Range 数据源使用字节预算管理预读和回看缓存。`http_read_ahead_bytes` 默认 2 MiB（可由 `ERIKA_HTTP_READAHEAD_BYTES` 设置），`http_back_buffer_bytes` 默认 16 MiB；C 的 `ErikaOpenOptions` 和 Dart `open()` 可逐次覆盖。stop、重新 open、close 会取消旧会话的网络任务并释放其资源。
 
+使用默认预读窗口从文件开头小块读取时，可从首次 GET 获得文件大小，并把剩余响应交给预读线程。HTTP AVIO 每次最多返回 64 KiB。seek 后，只有已知文件大小并持有用于 `If-Range` 的强 ETag，才能从目标位置发起新的 GET 并继续预读。调用方自行指定 `Range` 或 `If-Range` 时，跳过上述 GET 复用优化。
+
+当可用逻辑 CPU 超过 4 个时，分辨率不超过 1920×1080、帧率不超过 30 fps 的 H.264 `yuv420p` 视频经 HTTP 软解播放时默认使用 4 个解码线程，以减少起播等待。显式设置的 `ERIKA_VIDEO_DECODE_THREADS` 优先。
+
+Windows 上，视频帧率乘以播放倍速超过 60 fps 时，正在播放视频的工作线程会在命令队列为空时使用高精度休眠等待下一次轮询。进程的定时器分辨率保持不变。
+
 iOS Flutter 桥接使用 `CADisplayLink.targetTimestamp` 作为显示目标，并通过只保留最新 tick 的 mailbox 避免渲染队列积压。`render_tick_with_timing` 让视频、字幕和弹幕按同一目标取样；音频主时钟保持原来的推进规则。接口与参数见 [C ABI 参考](capi_reference.zh.md)。
 
 ## 原生依赖
@@ -139,6 +145,7 @@ Apple 平台的主渲染器：
 
 Windows 平台的原生渲染器（`renderer/d3d11.rs`）：
 
+- 在 Windows 上原生构建时，通过 Windows SDK 的 `fxc.exe` 预编译并嵌入视频、字幕和弹幕的内置着色器。在其他系统上构建或找不到 `fxc.exe` 时，运行期间编译同一份 HLSL。
 - 零拷贝 D3D11VA 解码纹理互操作：解码出的 `ID3D11Texture2D` 表面共享进渲染设备，不经过 CPU。
 - YCbCr 采样与色彩空间转换（HLSL shader），与 Metal 保持同一流水线模型。
 - 在零拷贝 D3D11VA luma plane 上通过生成的 compute kernel 执行神经超分与平台超分，包含实测后端选择、RTX/Intel VSR，以及可选的 Vulkan / D3D12 加速器 sidecar（见[超分](#超分)）。放大后的亮度是普通的 2x `R16_FLOAT` 纹理，按解码帧缓存。无法运行的模式会明确报告 `Inactive` 回退并给出原因。

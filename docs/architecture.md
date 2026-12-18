@@ -37,6 +37,12 @@ Rust Player Core
 
 The HTTP Range source manages read-ahead and rewind caches with byte budgets. `http_read_ahead_bytes` defaults to 2 MiB (overridable with `ERIKA_HTTP_READAHEAD_BYTES`); `http_back_buffer_bytes` defaults to 16 MiB. C `ErikaOpenOptions` and Dart `open()` can override these per request. Stop, reopen, and close cancel the previous session's network tasks and release its resources.
 
+With default read-ahead, a small read at offset zero can learn the file size from the first GET and pass the remaining response to the prefetch worker. HTTP AVIO reads return up to 64 KiB at a time. After a seek, continuing a new GET from the seek offset requires a known size and a strong ETag for `If-Range`. Caller-supplied `Range` or `If-Range` headers disable these optimizations for GET reuse.
+
+On systems with more than four available logical CPUs, HTTP software playback of H.264 `yuv420p` up to 1920×1080 at 30 fps or less defaults to four decoder threads to reduce startup buffering. `ERIKA_VIDEO_DECODE_THREADS` takes precedence.
+
+On Windows, when the video frame rate multiplied by playback speed exceeds 60 fps, the active playback worker uses a high-resolution sleep between polls if the command queue is empty. The process timer resolution stays unchanged.
+
 The iOS Flutter bridge uses `CADisplayLink.targetTimestamp` and a mailbox that retains only the latest tick, avoiding a rendering queue backlog. `render_tick_with_timing` samples video, subtitles, and danmaku for one display target while preserving audio-master clock progression. See the [C ABI reference](capi_reference.md).
 
 ## Native Dependencies
@@ -231,6 +237,7 @@ The primary renderer for Apple platforms:
 
 The native renderer for Windows (`renderer/d3d11.rs`):
 
+- Native Windows builds use the Windows SDK's `fxc.exe` to embed the built-in video, subtitle and danmaku shaders. Builds on other hosts or without `fxc.exe` compile the same HLSL at runtime.
 - Zero-copy D3D11VA decode-texture interop: decoded `ID3D11Texture2D` surfaces
   are shared into the render device, no CPU round-trip.
 - YCbCr sampling and color space conversion (HLSL shaders), same pipeline model
