@@ -33,7 +33,8 @@ pub mod iosaudio {
 
     use crate::audio::{
         AudioClockSnapshot, AudioOutputBackend, AudioOutputState, AudioPushResult, AudioRingBuffer,
-        AudioRingBufferConfig, AudioRingBufferStats, apply_volume_ramp, normalize_volume,
+        AudioRingBufferConfig, AudioRingBufferStats, AudioTempoStage, apply_volume_ramp,
+        audio_output_queue_has_capacity, normalize_volume,
     };
     use crate::ffmpeg::{PcmAudioFrame, PcmFormat, PcmSampleFormat};
 
@@ -164,6 +165,7 @@ pub mod iosaudio {
         buffers: Vec<AudioQueueBufferRef>,
         callback_state: Option<NonNull<CallbackState>>,
         buffer: Arc<Mutex<AudioRingBuffer>>,
+        tempo: AudioTempoStage,
         volume: Arc<AtomicU32>,
     }
 
@@ -176,12 +178,14 @@ pub mod iosaudio {
                 buffers: Vec::new(),
                 callback_state: None,
                 buffer: Arc::new(Mutex::new(AudioRingBuffer::new(config.ring_buffer))),
+                tempo: AudioTempoStage::new(),
                 volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             }
         }
 
         pub fn configure(&mut self, format: PcmFormat) -> Result<()> {
             self.dispose_queue(true)?;
+            self.tempo.reset();
             configure_buffer(&self.buffer, format)?;
             let description = audio_stream_description(format);
             let buffer_frames = audio_queue_buffer_frames(format);
@@ -279,18 +283,35 @@ pub mod iosaudio {
 
         pub fn stop(&mut self) -> Result<()> {
             self.dispose_queue(true)?;
+            self.tempo.reset();
             clear_buffer(&self.buffer)?;
             self.format = None;
             self.state = AudioOutputState::Stopped;
             Ok(())
         }
 
+        pub fn set_playback_rate(&mut self, rate: f64) {
+            self.tempo.set_playback_rate(rate);
+            if let Ok(mut buffer) = self.buffer.lock() {
+                buffer.set_playback_rate(rate);
+            }
+        }
+
+        pub fn can_accept_audio_frame(&self) -> bool {
+            self.buffer.lock().is_ok_and(|buffer| {
+                buffer.format().is_none_or(|format| {
+                    audio_output_queue_has_capacity(buffer.queued_frames(), format.sample_rate)
+                })
+            })
+        }
+
         pub fn push(&mut self, frame: PcmAudioFrame) -> Result<AudioPushResult> {
+            let prepared = self.tempo.process(frame);
             let mut buffer = self
                 .buffer
                 .lock()
                 .map_err(|_| IosAudioQueueOutputError::LockPoisoned)?;
-            Ok(buffer.push_frame(frame)?)
+            Ok(buffer.push_prepared_frame(prepared)?)
         }
 
         pub fn state(&self) -> AudioOutputState {
@@ -381,9 +402,11 @@ pub mod iosaudio {
         }
 
         fn set_playback_rate(&mut self, rate: f64) {
-            if let Ok(mut buffer) = self.buffer.lock() {
-                buffer.set_playback_rate(rate);
-            }
+            IosAudioQueueOutput::set_playback_rate(self, rate);
+        }
+
+        fn can_accept_audio_frame(&self) -> bool {
+            IosAudioQueueOutput::can_accept_audio_frame(self)
         }
 
         fn push(&mut self, frame: PcmAudioFrame) -> crate::audio::Result<AudioPushResult> {
@@ -550,8 +573,8 @@ pub mod coreaudio {
 
     use crate::audio::{
         AudioClockSnapshot, AudioOutputBackend, AudioOutputState, AudioPushResult, AudioReadResult,
-        AudioRingBuffer, AudioRingBufferConfig, AudioRingBufferStats, apply_volume_ramp,
-        normalize_volume,
+        AudioRingBuffer, AudioRingBufferConfig, AudioRingBufferStats, AudioTempoStage,
+        apply_volume_ramp, audio_output_queue_has_capacity, normalize_volume,
     };
     use crate::ffmpeg::{PcmAudioFrame, PcmFormat, PcmSampleFormat};
 
@@ -589,6 +612,7 @@ pub mod coreaudio {
         state: AudioOutputState,
         audio_unit: Option<AudioUnit>,
         buffer: Arc<Mutex<AudioRingBuffer>>,
+        tempo: AudioTempoStage,
         volume: Arc<AtomicU32>,
     }
 
@@ -598,11 +622,13 @@ pub mod coreaudio {
                 state: AudioOutputState::Stopped,
                 audio_unit: None,
                 buffer: Arc::new(Mutex::new(AudioRingBuffer::new(config.ring_buffer))),
+                tempo: AudioTempoStage::new(),
                 volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             }
         }
 
         pub fn configure(&mut self, format: PcmFormat) -> Result<()> {
+            self.tempo.reset();
             configure_buffer(&self.buffer, format)?;
             let mut audio_unit = AudioUnit::new_uninitialized(IOType::DefaultOutput)?;
             audio_unit.set_stream_format(
@@ -651,17 +677,34 @@ pub mod coreaudio {
             if let Some(audio_unit) = &mut self.audio_unit {
                 audio_unit.stop()?;
             }
+            self.tempo.reset();
             clear_buffer(&self.buffer)?;
             self.state = AudioOutputState::Stopped;
             Ok(())
         }
 
+        pub fn set_playback_rate(&mut self, rate: f64) {
+            self.tempo.set_playback_rate(rate);
+            if let Ok(mut buffer) = self.buffer.lock() {
+                buffer.set_playback_rate(rate);
+            }
+        }
+
+        pub fn can_accept_audio_frame(&self) -> bool {
+            self.buffer.lock().is_ok_and(|buffer| {
+                buffer.format().is_none_or(|format| {
+                    audio_output_queue_has_capacity(buffer.queued_frames(), format.sample_rate)
+                })
+            })
+        }
+
         pub fn push(&mut self, frame: PcmAudioFrame) -> Result<AudioPushResult> {
+            let prepared = self.tempo.process(frame);
             let mut buffer = self
                 .buffer
                 .lock()
                 .map_err(|_| CoreAudioOutputError::LockPoisoned)?;
-            Ok(buffer.push_frame(frame)?)
+            Ok(buffer.push_prepared_frame(prepared)?)
         }
 
         pub fn read_for_test(&mut self, output: &mut [f32]) -> Result<AudioReadResult> {
@@ -729,9 +772,11 @@ pub mod coreaudio {
         }
 
         fn set_playback_rate(&mut self, rate: f64) {
-            if let Ok(mut buffer) = self.buffer.lock() {
-                buffer.set_playback_rate(rate);
-            }
+            CoreAudioOutput::set_playback_rate(self, rate);
+        }
+
+        fn can_accept_audio_frame(&self) -> bool {
+            CoreAudioOutput::can_accept_audio_frame(self)
         }
 
         fn push(&mut self, frame: PcmAudioFrame) -> crate::audio::Result<AudioPushResult> {
@@ -872,7 +917,16 @@ pub mod coreaudio {
             ring.lock().unwrap().push_frame(frame).unwrap();
             let flags = render_output_buffer(&ring, &mut output[..4], 2, 0.5, &mut gain).unwrap();
             assert!(!flags.contains(render_callback::ActionFlags::OUTPUT_IS_SILENCE));
-            assert_eq!(output[..4], [0.6, -0.6, 0.2, -0.2]);
+            // Underflow recovery fades in over the 2-frame segment (cosine weights 0.25, 0.75)
+            // before the volume ramp (0.75, 0.5) applies: [0.8*0.25*0.75, ..., 0.4*0.75*0.5, ...].
+            let expected = [0.15f32, -0.15, 0.15, -0.15];
+            for (actual, expected) in output[..4].iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 1e-6,
+                    "expected {expected}, got {actual} in {:?}",
+                    &output[..4]
+                );
+            }
             assert_eq!(gain, 0.5);
         }
 
@@ -891,6 +945,37 @@ pub mod coreaudio {
             let mut samples = [1.0, -0.5, 0.25, 0.0];
             apply_volume(&mut samples, 0.5);
             assert_eq!(samples, [0.5, -0.25, 0.125, 0.0]);
+        }
+
+        #[test]
+        fn coreaudio_output_enforces_queue_high_water_backpressure() {
+            let mut output = CoreAudioOutput::default();
+            assert!(output.can_accept_audio_frame());
+
+            let format = PcmFormat::f32_interleaved(48_000, 2);
+            output
+                .push(PcmAudioFrame {
+                    format,
+                    pts: Some(std::time::Duration::ZERO),
+                    frames: 11_999,
+                    samples: vec![0.0; 11_999 * 2],
+                })
+                .unwrap();
+            assert!(output.can_accept_audio_frame());
+
+            output
+                .push(PcmAudioFrame {
+                    format,
+                    pts: Some(std::time::Duration::from_millis(250)),
+                    frames: 1,
+                    samples: vec![0.0; 2],
+                })
+                .unwrap();
+            assert!(!output.can_accept_audio_frame());
+
+            let mut drain = [0.0f32; 2];
+            output.read_for_test(&mut drain).unwrap();
+            assert!(output.can_accept_audio_frame());
         }
     }
 }

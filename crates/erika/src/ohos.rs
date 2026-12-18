@@ -623,8 +623,16 @@ pub mod ohaudio {
 
         pub fn set_playback_rate(&self, rate: f64) {
             if let Ok(mut control) = self.control.lock() {
-                control.playback_rate = normalize_playback_rate(rate);
-                let playback_rate = control.playback_rate;
+                let playback_rate = normalize_playback_rate(rate);
+                if (control.playback_rate - playback_rate).abs() <= 0.001 {
+                    return;
+                }
+                control.playback_rate = playback_rate;
+                // The SPSC output ring already holds the bounded old-rate bridge
+                // (capped by can_accept_audio_frame). Clear any leftover staging
+                // samples so they cannot be tagged with the new playback_rate on
+                // the next push, while still arming the boundary fade-in.
+                control.processor.clear();
                 control.processor.set_playback_rate(playback_rate);
             }
         }
@@ -651,6 +659,12 @@ pub mod ohaudio {
             control.processor.push_frame(frame)?;
             let prepared = control.processor.clock_snapshot();
             let frames = prepared.queued_frames;
+            if frames == 0 {
+                return Ok(AudioPushResult {
+                    accepted_frames: 0,
+                    dropped_frames: 0,
+                });
+            }
             let sample_count = frames.checked_mul(callback.ring.channels()).ok_or(
                 OHAudioOutputError::InvalidRingCapacity {
                     capacity_frames: frames,

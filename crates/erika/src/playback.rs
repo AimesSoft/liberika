@@ -74,7 +74,10 @@ const D3D11VA_VIDEO_FRAME_QUEUE_LIMIT: usize = 8;
 const AVCODEC_SURFACE_VIDEO_FRAME_QUEUE_LIMIT: usize = 2;
 const SUBTITLE_FRAME_QUEUE_LIMIT: usize = 32;
 const EXTERNAL_SUBTITLE_LOOKAHEAD: Duration = Duration::from_secs(5);
-const DEFAULT_AUDIO_LEAD_TIME: Duration = Duration::from_millis(120);
+const DEFAULT_AUDIO_LEAD_TIME: Duration = Duration::from_millis(300);
+// Extra media-time headroom for SoundTouch's internal WSOLA analysis buffer
+// (auto sequence + seek window) when non-1.0x tempo scaling is active.
+const SOUNDTOUCH_TEMPO_BUFFER_MARGIN: Duration = Duration::from_millis(120);
 const DEFAULT_BUFFER_RECOVERY_AUDIO: Duration = Duration::from_millis(100);
 const STREAMING_BUFFER_RECOVERY_AUDIO: Duration = Duration::from_millis(250);
 // The worker polls Playing every 2 ms. Pace buffering drains so video cannot
@@ -5679,6 +5682,17 @@ impl VideoPlaybackEngine {
         self.clock.rate()
     }
 
+    pub(crate) fn effective_audio_lead_time(&self) -> Duration {
+        let rate = self.playback_rate();
+        if (rate - 1.0).abs() <= 0.001 {
+            return self.timing.audio_lead_time;
+        }
+        let scale = rate.max(1.0);
+        let scaled_lead = self.timing.audio_lead_time.mul_f64(scale);
+        let tempo_margin = SOUNDTOUCH_TEMPO_BUFFER_MARGIN.mul_f64(scale);
+        scaled_lead.saturating_add(tempo_margin)
+    }
+
     pub fn set_playback_rate(&mut self, rate: f64) {
         self.set_playback_rate_at(rate, Instant::now());
     }
@@ -5838,7 +5852,8 @@ impl VideoPlaybackEngine {
         let pts = frame.pts;
         let now = now();
         let media_time = self.clock.media_time_at(now);
-        if pts.is_some_and(|pts| pts > media_time + self.timing.audio_lead_time) {
+        let audio_lead_time = self.effective_audio_lead_time();
+        if pts.is_some_and(|pts| pts > media_time + audio_lead_time) {
             if self.buffering || self.session.buffering_audio_recovery_suspended {
                 self.session.suspend_buffering_audio_recovery(
                     "future_audio_frame",
@@ -5879,7 +5894,8 @@ impl VideoPlaybackEngine {
         let pts = frame.pts;
         let now = Instant::now();
         let media_time = self.clock.media_time_at(now);
-        if pts.is_some_and(|pts| pts > media_time + self.timing.audio_lead_time) {
+        let audio_lead_time = self.effective_audio_lead_time();
+        if pts.is_some_and(|pts| pts > media_time + audio_lead_time) {
             if self.buffering || self.session.buffering_audio_recovery_suspended {
                 self.session.suspend_buffering_audio_recovery(
                     "future_audio_frame",
@@ -10195,5 +10211,51 @@ mod tests {
             .expect("the cue on at the switch must be there without playing");
         assert_eq!(frame.start, Some(Duration::from_secs(35)));
         assert_eq!(frame.end, Some(Duration::from_secs(45)));
+    }
+
+    #[test]
+    fn effective_audio_lead_time_scales_with_playback_rate_and_tempo_margin() {
+        let mut engine = playback_fixture_engine();
+        let now = Instant::now();
+        engine.play_at(now);
+
+        assert_eq!(DEFAULT_AUDIO_LEAD_TIME, Duration::from_millis(300));
+        assert_eq!(engine.effective_audio_lead_time(), Duration::from_millis(300));
+
+        engine.set_playback_rate_at(0.5, now);
+        assert_eq!(
+            engine.effective_audio_lead_time(),
+            Duration::from_millis(420),
+            "0.5x keeps 1.0x lead window plus SoundTouch internal buffer margin"
+        );
+
+        engine.set_playback_rate_at(2.0, now);
+        assert_eq!(
+            engine.effective_audio_lead_time(),
+            Duration::from_millis(840),
+            "2.0x scales both lead time and SoundTouch margin into media time"
+        );
+
+        engine.set_playback_rate_at(4.0, now);
+        assert_eq!(
+            engine.effective_audio_lead_time(),
+            Duration::from_millis(1_680)
+        );
+
+        // At 2.0x, tick_audio_at should deliver a frame 700 ms ahead in media
+        // time (within the 840 ms effective lead window) and hold back a frame
+        // 900 ms ahead.
+        engine.set_playback_rate_at(2.0, now);
+        engine.pending_audio = Some(pcm_frame(Duration::from_millis(700), 1024));
+        assert!(
+            engine.tick_audio_at(now).unwrap().is_some(),
+            "700 ms media lead must be accepted at 2.0x to prevent audio underrun"
+        );
+
+        engine.pending_audio = Some(pcm_frame(Duration::from_millis(900), 1024));
+        assert!(
+            engine.tick_audio_at(now).unwrap().is_none(),
+            "900 ms media lead exceeds the 840 ms effective lead window at 2.0x"
+        );
     }
 }

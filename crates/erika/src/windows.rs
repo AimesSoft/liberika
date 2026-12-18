@@ -14,8 +14,8 @@ pub mod wasapi {
     use crate::audio::{
         AudioClockSnapshot, AudioOutputBackend, AudioOutputRuntimeStats, AudioOutputState,
         AudioPushResult, AudioReadResult, AudioRingBuffer, AudioRingBufferConfig,
-        AudioRingBufferStats, RecoveryBackoff, RecoverySignals, apply_volume, apply_volume_ramp,
-        normalize_volume,
+        AudioRingBufferStats, AudioTempoStage, RecoveryBackoff, RecoverySignals, apply_volume,
+        apply_volume_ramp, audio_output_queue_has_capacity, normalize_volume,
     };
     use crate::ffmpeg::{PcmAudioFrame, PcmFormat, PcmSampleFormat};
 
@@ -137,6 +137,7 @@ pub mod wasapi {
         format: Option<PcmFormat>,
         render_thread: Option<WasapiRenderThread>,
         buffer: Arc<Mutex<AudioRingBuffer>>,
+        tempo: AudioTempoStage,
         volume: Arc<AtomicU32>,
         endpoint_queued_frames: Arc<AtomicU32>,
         signals: Arc<RecoverySignals>,
@@ -149,6 +150,7 @@ pub mod wasapi {
                 format: None,
                 render_thread: None,
                 buffer: Arc::new(Mutex::new(AudioRingBuffer::new(config.ring_buffer))),
+                tempo: AudioTempoStage::new(),
                 volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
                 endpoint_queued_frames: Arc::new(AtomicU32::new(0)),
                 signals: Arc::new(RecoverySignals::default()),
@@ -157,6 +159,7 @@ pub mod wasapi {
 
         pub fn configure(&mut self, format: PcmFormat) -> Result<()> {
             stop_render_thread(&mut self.render_thread);
+            self.tempo.reset();
             configure_buffer(&self.buffer, format)?;
             self.signals.reset();
             self.endpoint_queued_frames.store(0, Ordering::Release);
@@ -204,17 +207,34 @@ pub mod wasapi {
             if let Some(render_thread) = &self.render_thread {
                 render_thread.send(WasapiRenderCommand::Stop)?;
             }
+            self.tempo.reset();
             clear_buffer(&self.buffer)?;
             self.state = AudioOutputState::Stopped;
             Ok(())
         }
 
+        pub fn set_playback_rate(&mut self, rate: f64) {
+            self.tempo.set_playback_rate(rate);
+            if let Ok(mut buffer) = self.buffer.lock() {
+                buffer.set_playback_rate(rate);
+            }
+        }
+
+        pub fn can_accept_audio_frame(&self) -> bool {
+            self.buffer.lock().is_ok_and(|buffer| {
+                buffer.format().is_none_or(|format| {
+                    audio_output_queue_has_capacity(buffer.queued_frames(), format.sample_rate)
+                })
+            })
+        }
+
         pub fn push(&mut self, frame: PcmAudioFrame) -> Result<AudioPushResult> {
+            let prepared = self.tempo.process(frame);
             let mut buffer = self
                 .buffer
                 .lock()
                 .map_err(|_| WasapiAudioOutputError::LockPoisoned)?;
-            Ok(buffer.push_frame(frame)?)
+            Ok(buffer.push_prepared_frame(prepared)?)
         }
 
         pub fn read_for_test(&mut self, output: &mut [f32]) -> Result<AudioReadResult> {
@@ -298,9 +318,11 @@ pub mod wasapi {
         }
 
         fn set_playback_rate(&mut self, rate: f64) {
-            if let Ok(mut buffer) = self.buffer.lock() {
-                buffer.set_playback_rate(rate);
-            }
+            WasapiAudioOutput::set_playback_rate(self, rate);
+        }
+
+        fn can_accept_audio_frame(&self) -> bool {
+            WasapiAudioOutput::can_accept_audio_frame(self)
         }
 
         fn push(&mut self, frame: PcmAudioFrame) -> crate::audio::Result<AudioPushResult> {

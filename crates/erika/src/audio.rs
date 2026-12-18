@@ -15,9 +15,15 @@ pub(crate) mod spsc;
 // prefill. The presenter commits the media clock at the end of this bridge.
 pub(crate) const AUDIO_OUTPUT_QUEUE_HIGH_WATER: Duration = Duration::from_millis(250);
 const RATE_CHANGE_AUDIO_BRIDGE: Duration = AUDIO_OUTPUT_QUEUE_HIGH_WATER;
-const SOUNDTOUCH_SEQUENCE_MS: i32 = 25;
-const SOUNDTOUCH_SEEK_WINDOW_MS: i32 = 12;
-const SOUNDTOUCH_OVERLAP_MS: i32 = 6;
+const RATE_CHANGE_CROSSFADE_DURATION: Duration = Duration::from_millis(8);
+const UNDERFLOW_FADE_IN_DURATION: Duration = Duration::from_millis(4);
+const SOUNDTOUCH_USE_QUICKSEEK: i32 = 0;
+const SOUNDTOUCH_SEQUENCE_MS: i32 = 0;
+const SOUNDTOUCH_SEEK_WINDOW_MS: i32 = 0;
+const SOUNDTOUCH_OVERLAP_MS: i32 = 8;
+const SOUNDTOUCH_MIN_SAMPLE_RATE: u32 = 8_000;
+const SOUNDTOUCH_MAX_SAMPLE_RATE: u32 = 192_000;
+const SOUNDTOUCH_MAX_CHANNELS: u32 = 16;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum AudioError {
@@ -38,7 +44,6 @@ pub type Result<T> = std::result::Result<T, AudioError>;
 
 /// Whether another decoded frame may enter an output queue without exceeding
 /// the bounded latency budget used for playback-rate transitions.
-#[cfg(any(test, target_os = "android", target_os = "linux", target_env = "ohos"))]
 pub(crate) fn audio_output_queue_has_capacity(queued_frames: usize, sample_rate: u32) -> bool {
     if sample_rate == 0 {
         return true;
@@ -313,12 +318,16 @@ struct AudioTempoProcessor {
 impl AudioTempoProcessor {
     fn new(format: PcmFormat, playback_rate: f64) -> Self {
         let playback_rate = normalize_playback_rate(playback_rate);
+        let clamped_sample_rate = format
+            .sample_rate
+            .clamp(SOUNDTOUCH_MIN_SAMPLE_RATE, SOUNDTOUCH_MAX_SAMPLE_RATE);
+        let clamped_channels = format.channels.clamp(1, SOUNDTOUCH_MAX_CHANNELS);
         let mut processor = SoundTouch::new();
         processor
-            .set_sample_rate(format.sample_rate.max(8_000))
-            .set_channels(format.channels.max(1) as u32)
+            .set_sample_rate(clamped_sample_rate)
+            .set_channels(clamped_channels)
             .set_tempo(playback_rate)
-            .set_setting(Setting::UseQuickseek, 1)
+            .set_setting(Setting::UseQuickseek, SOUNDTOUCH_USE_QUICKSEEK)
             .set_setting(Setting::SequenceMs, SOUNDTOUCH_SEQUENCE_MS)
             .set_setting(Setting::SeekwindowMs, SOUNDTOUCH_SEEK_WINDOW_MS)
             .set_setting(Setting::OverlapMs, SOUNDTOUCH_OVERLAP_MS);
@@ -352,6 +361,7 @@ impl AudioTempoProcessor {
         // directly protects the next frame deadline after a rate change.
         frame.samples.clear();
         self.receive_available_into(&mut frame.samples);
+        sanitize_pcm_samples(&mut frame.samples);
         let start = self.pending_pts;
         let output_frames = frame.samples.len() / channels;
         if output_frames > 0 {
@@ -387,6 +397,87 @@ impl AudioTempoProcessor {
 }
 
 #[derive(Debug)]
+pub(crate) struct PreparedAudioFrame {
+    format: PcmFormat,
+    samples: Vec<f32>,
+    original_pts: Option<Duration>,
+    segment_start: Option<Duration>,
+    original_frames: usize,
+    media_frames_per_output_frame: f64,
+}
+
+#[derive(Debug)]
+pub(crate) struct AudioTempoStage {
+    playback_rate: f64,
+    processor: Option<AudioTempoProcessor>,
+}
+
+impl AudioTempoStage {
+    pub(crate) fn new() -> Self {
+        Self {
+            playback_rate: 1.0,
+            processor: None,
+        }
+    }
+
+    pub(crate) fn set_playback_rate(&mut self, rate: f64) {
+        let rate = normalize_playback_rate(rate);
+        if (self.playback_rate - rate).abs() <= 0.001 {
+            return;
+        }
+        self.playback_rate = rate;
+        self.processor = None;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.processor = None;
+    }
+
+    pub(crate) fn process(&mut self, frame: PcmAudioFrame) -> PreparedAudioFrame {
+        let format = frame.format;
+        let channels = format.channels as usize;
+        if channels == 0 {
+            return PreparedAudioFrame {
+                format,
+                samples: Vec::new(),
+                original_pts: frame.pts,
+                segment_start: frame.pts,
+                original_frames: 0,
+                media_frames_per_output_frame: 1.0,
+            };
+        }
+        let original_frames = frame.samples.len() / channels;
+        let original_pts = frame.pts;
+        if (self.playback_rate - 1.0).abs() <= 0.001 {
+            self.processor = None;
+            return PreparedAudioFrame {
+                format,
+                samples: frame.samples,
+                original_pts,
+                segment_start: original_pts,
+                original_frames,
+                media_frames_per_output_frame: 1.0,
+            };
+        }
+        let processor = self
+            .processor
+            .get_or_insert_with(|| AudioTempoProcessor::new(format, self.playback_rate));
+        if !processor.matches(format, self.playback_rate) {
+            *processor = AudioTempoProcessor::new(format, self.playback_rate);
+        }
+        let (samples, segment_start, media_frames_per_output_frame) = processor.process(frame);
+        PreparedAudioFrame {
+            format,
+            samples,
+            original_pts,
+            segment_start,
+            original_frames,
+            media_frames_per_output_frame,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct AudioRingBuffer {
     config: AudioRingBufferConfig,
     format: Option<PcmFormat>,
@@ -394,7 +485,9 @@ pub struct AudioRingBuffer {
     timeline: VecDeque<AudioTimelineSegment>,
     last_media_time: Option<Duration>,
     playback_rate: f64,
-    tempo_processor: Option<AudioTempoProcessor>,
+    tempo: AudioTempoStage,
+    pending_boundary_fade: bool,
+    pending_underflow_fade_in: bool,
     stats: AudioRingBufferStats,
 }
 
@@ -407,7 +500,9 @@ impl AudioRingBuffer {
             timeline: VecDeque::new(),
             last_media_time: None,
             playback_rate: 1.0,
-            tempo_processor: None,
+            tempo: AudioTempoStage::new(),
+            pending_boundary_fade: false,
+            pending_underflow_fade_in: false,
             stats: AudioRingBufferStats::default(),
         }
     }
@@ -479,7 +574,9 @@ impl AudioRingBuffer {
         self.samples.clear();
         self.timeline.clear();
         self.last_media_time = None;
-        self.tempo_processor = None;
+        self.tempo.reset();
+        self.pending_boundary_fade = false;
+        self.pending_underflow_fade_in = false;
         self.stats.queued_frames = 0;
         self.stats.queued_samples = 0;
     }
@@ -494,8 +591,9 @@ impl AudioRingBuffer {
         // Retain a bounded bridge while SoundTouch warms up for the new rate;
         // the presenter changes the media clock when this bridge has played.
         self.playback_rate = rate;
-        self.tempo_processor = None;
+        self.tempo.set_playback_rate(rate);
         self.trim_queued_to_front_frames(self.rate_change_bridge_frames());
+        self.pending_boundary_fade = true;
     }
 
     pub fn push_frame(&mut self, frame: PcmAudioFrame) -> Result<AudioPushResult> {
@@ -509,14 +607,31 @@ impl AudioRingBuffer {
             Some(_) => {}
             None => self.configure(frame.format)?,
         }
+        let prepared = self.tempo.process(frame);
+        self.push_prepared_frame(prepared)
+    }
+
+    pub(crate) fn push_prepared_frame(
+        &mut self,
+        prepared: PreparedAudioFrame,
+    ) -> Result<AudioPushResult> {
+        match self.format {
+            Some(format) if format != prepared.format => {
+                return Err(AudioError::FormatChanged {
+                    expected: format,
+                    actual: prepared.format,
+                });
+            }
+            Some(_) => {}
+            None => self.configure(prepared.format)?,
+        }
 
         let format = self.format.expect("audio format exists");
         let channels = format.channels as usize;
-        let original_frames = frame.samples.len() / channels;
-        let mut dropped_frames = 0usize;
-        let frame_pts = frame.pts;
-        let (frame_samples, segment_start, media_frames_per_output_frame) =
-            self.prepare_frame_samples(frame, format);
+        let original_frames = prepared.original_frames;
+        let frame_pts = prepared.original_pts;
+        let mut frame_samples = prepared.samples;
+        let mut segment_start = prepared.segment_start;
         let incoming_frames = frame_samples.len() / channels;
         if incoming_frames == 0 {
             return Ok(AudioPushResult {
@@ -524,14 +639,66 @@ impl AudioRingBuffer {
                 dropped_frames: 0,
             });
         }
-        let media_frames_per_output_frame = if media_frames_per_output_frame > 0.0 {
-            media_frames_per_output_frame
+        let media_frames_per_output_frame = if prepared.media_frames_per_output_frame > 0.0 {
+            prepared.media_frames_per_output_frame
         } else {
             original_frames as f64 / incoming_frames.max(1) as f64
         };
 
+        let mut leading_consumed_frames = 0usize;
+        if self.pending_boundary_fade {
+            self.pending_boundary_fade = false;
+            self.pending_underflow_fade_in = false;
+            let crossfade_frames =
+                duration_to_frames(format.sample_rate, RATE_CHANGE_CROSSFADE_DURATION);
+            let queued_frames = self.queued_frames();
+            if queued_frames > 0 && crossfade_frames > 0 {
+                let overlap = queued_frames.min(incoming_frames).min(crossfade_frames);
+                let tail_start = self.samples.len() - overlap * channels;
+                for frame_idx in 0..overlap {
+                    let weight = cosine_fade_weight(frame_idx, overlap);
+                    let inv_weight = 1.0 - weight;
+                    let dst_base = tail_start + frame_idx * channels;
+                    let src_base = frame_idx * channels;
+                    for ch in 0..channels {
+                        let mixed = self.samples[dst_base + ch] * inv_weight
+                            + frame_samples[src_base + ch] * weight;
+                        self.samples[dst_base + ch] = mixed.clamp(-1.0, 1.0);
+                    }
+                }
+                leading_consumed_frames = overlap;
+                segment_start = segment_start.and_then(|pts| {
+                    offset_pts_scaled(
+                        pts,
+                        overlap,
+                        format.sample_rate,
+                        media_frames_per_output_frame,
+                    )
+                });
+            } else if crossfade_frames > 0 {
+                let fade_frames = incoming_frames.min(crossfade_frames);
+                apply_cosine_fade_in(&mut frame_samples, channels, fade_frames);
+            }
+        } else if self.pending_underflow_fade_in {
+            self.pending_underflow_fade_in = false;
+            let fade_frames = incoming_frames.min(duration_to_frames(
+                format.sample_rate,
+                UNDERFLOW_FADE_IN_DURATION,
+            ));
+            apply_cosine_fade_in(&mut frame_samples, channels, fade_frames);
+        }
+
+        let remaining_frames = incoming_frames.saturating_sub(leading_consumed_frames);
+        if remaining_frames == 0 {
+            return Ok(AudioPushResult {
+                accepted_frames: 0,
+                dropped_frames: 0,
+            });
+        }
+
+        let mut dropped_frames = 0usize;
         if self.config.drop_oldest_on_overflow {
-            while self.queued_frames() + incoming_frames > self.config.capacity_frames {
+            while self.queued_frames() + remaining_frames > self.config.capacity_frames {
                 if !self.drop_oldest_frame(channels) {
                     break;
                 }
@@ -539,18 +706,18 @@ impl AudioRingBuffer {
             }
         }
 
-        let skip_incoming_frames = if self.config.drop_oldest_on_overflow {
-            incoming_frames.saturating_sub(self.config.capacity_frames)
+        let skip_remaining_frames = if self.config.drop_oldest_on_overflow {
+            remaining_frames.saturating_sub(self.config.capacity_frames)
         } else {
             0
         };
-        let skipped_incoming_samples = skip_incoming_frames * channels;
+        let skipped_incoming_samples = (leading_consumed_frames + skip_remaining_frames) * channels;
         let free_frames = self
             .config
             .capacity_frames
             .saturating_sub(self.queued_frames());
-        let accepted_frames = incoming_frames
-            .saturating_sub(skip_incoming_frames)
+        let accepted_frames = remaining_frames
+            .saturating_sub(skip_remaining_frames)
             .min(free_frames);
         let accepted_samples = accepted_frames * channels;
         self.samples.extend(
@@ -563,7 +730,7 @@ impl AudioRingBuffer {
             segment_start.and_then(|pts| {
                 offset_pts_scaled(
                     pts,
-                    skip_incoming_frames,
+                    skip_remaining_frames,
                     format.sample_rate,
                     media_frames_per_output_frame,
                 )
@@ -571,13 +738,13 @@ impl AudioRingBuffer {
             accepted_frames,
             media_frames_per_output_frame,
         );
+        let unaccepted_frames = remaining_frames.saturating_sub(accepted_frames);
         self.stats.written_frames += accepted_frames as u64;
-        self.stats.dropped_frames +=
-            (dropped_frames + incoming_frames.saturating_sub(accepted_frames)) as u64;
+        self.stats.dropped_frames += (dropped_frames + unaccepted_frames) as u64;
 
         if trace::enabled()
             && (dropped_frames > 0
-                || accepted_frames < incoming_frames
+                || accepted_frames < remaining_frames
                 || self.queued_frames() >= self.config.capacity_frames.saturating_sub(256))
         {
             trace::log(format!(
@@ -586,9 +753,9 @@ impl AudioRingBuffer {
                     || "-".to_string(),
                     |pts| format!("{:.3}", pts.as_secs_f64())
                 ),
-                incoming_frames,
+                remaining_frames,
                 accepted_frames,
-                dropped_frames + incoming_frames.saturating_sub(accepted_frames),
+                dropped_frames + unaccepted_frames,
                 self.queued_frames(),
                 self.queued_duration().map_or_else(
                     || "-".to_string(),
@@ -605,7 +772,7 @@ impl AudioRingBuffer {
 
         Ok(AudioPushResult {
             accepted_frames,
-            dropped_frames: dropped_frames + incoming_frames.saturating_sub(accepted_frames),
+            dropped_frames: dropped_frames + unaccepted_frames,
         })
     }
 
@@ -633,6 +800,9 @@ impl AudioRingBuffer {
 
         let read_frames = read_samples / channels;
         let underflow_frames = requested_frames.saturating_sub(read_frames);
+        if underflow_frames > 0 {
+            self.pending_underflow_fade_in = true;
+        }
         self.advance_timeline(read_frames, format.sample_rate);
         self.stats.read_frames += read_frames as u64;
         self.stats.underflow_frames += underflow_frames as u64;
@@ -660,24 +830,6 @@ impl AudioRingBuffer {
             samples: read_samples,
             underflow_frames,
         })
-    }
-
-    fn prepare_frame_samples(
-        &mut self,
-        frame: PcmAudioFrame,
-        format: PcmFormat,
-    ) -> (Vec<f32>, Option<Duration>, f64) {
-        if (self.playback_rate - 1.0).abs() <= 0.001 {
-            self.tempo_processor = None;
-            return (frame.samples, frame.pts, 1.0);
-        }
-        let processor = self
-            .tempo_processor
-            .get_or_insert_with(|| AudioTempoProcessor::new(format, self.playback_rate));
-        if !processor.matches(format, self.playback_rate) {
-            *processor = AudioTempoProcessor::new(format, self.playback_rate);
-        }
-        processor.process(frame)
     }
 
     fn drop_oldest_frame(&mut self, channels: usize) -> bool {
@@ -955,6 +1107,44 @@ pub fn apply_volume_ramp(
     // A trailing partial frame cannot ramp; give it the gain we reached.
     apply_volume(&mut samples[frames * channels..], reached);
     reached
+}
+
+fn sanitize_pcm_samples(samples: &mut [f32]) {
+    for sample in samples {
+        if sample.is_finite() {
+            *sample = sample.clamp(-1.0, 1.0);
+        } else {
+            *sample = 0.0;
+        }
+    }
+}
+
+fn duration_to_frames(sample_rate: u32, duration: Duration) -> usize {
+    if sample_rate == 0 {
+        return 0;
+    }
+    ((sample_rate as f64 * duration.as_secs_f64()).round() as usize).max(1)
+}
+
+fn cosine_fade_weight(frame_index: usize, total_frames: usize) -> f32 {
+    let phase = std::f64::consts::PI * (frame_index + 1) as f64 / (total_frames + 1) as f64;
+    (0.5 * (1.0 - phase.cos())) as f32
+}
+
+fn apply_cosine_fade_in(samples: &mut [f32], channels: usize, fade_frames: usize) {
+    if channels == 0 || fade_frames == 0 {
+        return;
+    }
+    for (frame_idx, frame) in samples
+        .chunks_exact_mut(channels)
+        .take(fade_frames)
+        .enumerate()
+    {
+        let gain = cosine_fade_weight(frame_idx, fade_frames);
+        for sample in frame {
+            *sample *= gain;
+        }
+    }
 }
 
 fn offset_pts_scaled(
@@ -1353,6 +1543,274 @@ mod tests {
             buffer.clock_snapshot().media_time,
             Some(Duration::from_nanos(1_000_041_667))
         );
+    }
+
+    #[test]
+    fn tempo_processor_uses_high_quality_settings_and_clamps_sample_rate() {
+        let processor = AudioTempoProcessor::new(stereo_format(), 2.0);
+        assert_eq!(processor.processor.get_setting(Setting::UseQuickseek), 0);
+        assert_eq!(processor.processor.get_setting(Setting::SequenceMs), 0);
+        assert_eq!(processor.processor.get_setting(Setting::SeekwindowMs), 0);
+        assert_eq!(processor.processor.get_setting(Setting::OverlapMs), 8);
+
+        // Sample rates outside SoundTouch's [8 kHz, 192 kHz] range must be
+        // clamped rather than throwing across FFI.
+        for sample_rate in [4_000, 384_000] {
+            let format = PcmFormat::f32_interleaved(sample_rate, 2);
+            let mut stage = AudioTempoStage::new();
+            stage.set_playback_rate(1.5);
+            let mut total_samples = 0usize;
+            for idx in 0..32 {
+                let prepared = stage.process(PcmAudioFrame {
+                    format,
+                    pts: Some(Duration::from_millis(idx * 20)),
+                    frames: 1024,
+                    samples: vec![0.25; 1024 * 2],
+                });
+                assert!(
+                    prepared
+                        .samples
+                        .iter()
+                        .all(|sample| sample.is_finite() && (-1.0..=1.0).contains(sample))
+                );
+                total_samples += prepared.samples.len();
+            }
+            assert!(total_samples > 0);
+        }
+    }
+
+    #[test]
+    fn tempo_output_sanitizer_clamps_overshoot_and_zeroes_non_finite() {
+        let mut samples = [
+            -1.5,
+            -1.0,
+            -0.25,
+            0.0,
+            0.5,
+            1.0,
+            1.75,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        sanitize_pcm_samples(&mut samples);
+        assert_eq!(
+            samples,
+            [-1.0, -1.0, -0.25, 0.0, 0.5, 1.0, 1.0, 0.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn ring_buffer_rate_change_crossfades_boundary_without_step_jump_and_preserves_timeline() {
+        let mut buffer = AudioRingBuffer::with_format(
+            AudioRingBufferConfig {
+                capacity_frames: 48_000,
+                drop_oldest_on_overflow: true,
+            },
+            stereo_format(),
+        )
+        .unwrap();
+
+        let old_frames = 1000usize;
+        let old_start = Duration::from_secs(1);
+        buffer
+            .push_frame(PcmAudioFrame {
+                format: stereo_format(),
+                pts: Some(old_start),
+                frames: old_frames,
+                samples: vec![0.8; old_frames * 2],
+            })
+            .unwrap();
+
+        buffer.set_playback_rate(2.0);
+        let overlap = duration_to_frames(48_000, RATE_CHANGE_CROSSFADE_DURATION);
+        assert_eq!(overlap, 384);
+
+        let new_frames = 1000usize;
+        let new_start = old_start + Duration::from_secs_f64(old_frames as f64 / 48_000.0);
+        let push_result = buffer
+            .push_prepared_frame(PreparedAudioFrame {
+                format: stereo_format(),
+                samples: vec![-0.8; new_frames * 2],
+                original_pts: Some(new_start),
+                segment_start: Some(new_start),
+                original_frames: new_frames * 2,
+                media_frames_per_output_frame: 2.0,
+            })
+            .unwrap();
+
+        assert_eq!(push_result.dropped_frames, 0);
+        assert_eq!(push_result.accepted_frames, new_frames - overlap);
+        let total_frames = old_frames + new_frames - overlap;
+        assert_eq!(buffer.queued_frames(), total_frames);
+
+        // Read the full old-segment length (including the 8 ms crossfade tail)
+        // and verify there is no step discontinuity across the boundary.
+        let mut first_part = vec![0.0; old_frames * 2];
+        let read_first = buffer.read_interleaved(&mut first_part).unwrap();
+        assert_eq!(read_first.frames, old_frames);
+
+        // Timeline at the boundary must reflect the new segment shifted forward
+        // by `overlap` output frames at 2.0x media speed.
+        let boundary_media_time = buffer.clock_snapshot().media_time.unwrap();
+        let expected_boundary =
+            new_start + Duration::from_secs_f64(overlap as f64 * 2.0 / 48_000.0);
+        assert!(
+            duration_abs_diff(boundary_media_time, expected_boundary) < Duration::from_micros(100),
+            "expected {expected_boundary:?}, got {boundary_media_time:?}"
+        );
+
+        let mut second_part = vec![0.0; (new_frames - overlap) * 2];
+        let read_second = buffer.read_interleaved(&mut second_part).unwrap();
+        assert_eq!(read_second.frames, new_frames - overlap);
+
+        let mut left_channel = Vec::with_capacity(total_frames);
+        left_channel.extend(first_part.iter().step_by(2).copied());
+        left_channel.extend(second_part.iter().step_by(2).copied());
+        assert!((left_channel[0] - 0.8).abs() < 1e-6);
+        assert!((left_channel[total_frames - 1] - (-0.8)).abs() < 1e-6);
+
+        let max_step = left_channel
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_step < 0.02,
+            "8 ms cosine crossfade should eliminate the 1.6 step jump, got max_step={max_step}"
+        );
+    }
+
+    #[test]
+    fn ring_buffer_empty_rate_change_and_underflow_recovery_fade_in_smoothly() {
+        let mut buffer = AudioRingBuffer::with_format(
+            AudioRingBufferConfig {
+                capacity_frames: 48_000,
+                drop_oldest_on_overflow: true,
+            },
+            stereo_format(),
+        )
+        .unwrap();
+
+        // Empty-queue rate change should fade in over 8 ms (384 frames at 48 kHz).
+        buffer.set_playback_rate(1.5);
+        buffer
+            .push_prepared_frame(PreparedAudioFrame {
+                format: stereo_format(),
+                samples: vec![0.8; 600 * 2],
+                original_pts: Some(Duration::ZERO),
+                segment_start: Some(Duration::ZERO),
+                original_frames: 900,
+                media_frames_per_output_frame: 1.5,
+            })
+            .unwrap();
+        let mut output = vec![0.0; 600 * 2];
+        buffer.read_interleaved(&mut output).unwrap();
+        let left: Vec<f32> = output.iter().step_by(2).copied().collect();
+        assert!(left[0] > 0.0 && left[0] < 0.01);
+        for pair in left[..384].windows(2) {
+            assert!(pair[1] >= pair[0], "fade-in must be monotonic");
+        }
+        assert!((left[384] - 0.8).abs() < 1e-6);
+
+        // Trigger underflow by reading from the now-empty ring, then verify
+        // subsequent audio fades in smoothly over 4 ms (192 frames at 48 kHz).
+        let mut silence = vec![0.0; 64 * 2];
+        let underflow = buffer.read_interleaved(&mut silence).unwrap();
+        assert_eq!(underflow.underflow_frames, 64);
+
+        buffer
+            .push_prepared_frame(PreparedAudioFrame {
+                format: stereo_format(),
+                samples: vec![0.8; 400 * 2],
+                original_pts: Some(Duration::from_secs(1)),
+                segment_start: Some(Duration::from_secs(1)),
+                original_frames: 600,
+                media_frames_per_output_frame: 1.5,
+            })
+            .unwrap();
+        let mut recovered = vec![0.0; 400 * 2];
+        buffer.read_interleaved(&mut recovered).unwrap();
+        let left: Vec<f32> = recovered.iter().step_by(2).copied().collect();
+        assert!(left[0] > 0.0 && left[0] < 0.01);
+        let max_step = left
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_step < 0.02,
+            "4 ms underflow recovery fade-in should avoid click step, got max_step={max_step}"
+        );
+        assert!((left[192] - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tempo_stage_and_ring_buffer_maintain_smooth_waveform_at_fast_and_slow_rates() {
+        let format = stereo_format();
+        let sample_rate = format.sample_rate as f64;
+        let freq_hz = 440.0;
+        let frame_len = 1024usize;
+
+        for rate in [2.0, 0.5] {
+            let mut stage = AudioTempoStage::new();
+            stage.set_playback_rate(rate);
+            let mut ring = AudioRingBuffer::with_format(
+                AudioRingBufferConfig {
+                    capacity_frames: 192_000,
+                    drop_oldest_on_overflow: true,
+                },
+                format,
+            )
+            .unwrap();
+            ring.set_playback_rate(rate);
+
+            let mut all_left = Vec::new();
+            let mut sample_index = 0usize;
+            for chunk in 0..48 {
+                let mut samples = Vec::with_capacity(frame_len * 2);
+                for _ in 0..frame_len {
+                    let t = sample_index as f64 / sample_rate;
+                    let value = (0.8 * (2.0 * std::f64::consts::PI * freq_hz * t).sin()) as f32;
+                    samples.push(value);
+                    samples.push(value);
+                    sample_index += 1;
+                }
+                let prepared = stage.process(PcmAudioFrame {
+                    format,
+                    pts: Some(Duration::from_secs_f64(
+                        (chunk * frame_len) as f64 / sample_rate,
+                    )),
+                    frames: frame_len,
+                    samples,
+                });
+                ring.push_prepared_frame(prepared).unwrap();
+                let available = ring.queued_frames();
+                if available > 0 {
+                    let mut out = vec![0.0; available * 2];
+                    ring.read_interleaved(&mut out).unwrap();
+                    all_left.extend(out.iter().step_by(2).copied());
+                }
+            }
+
+            assert!(
+                all_left.len() > 8_000,
+                "expected substantial stretched audio at {rate}x, got {} frames",
+                all_left.len()
+            );
+            assert!(
+                all_left
+                    .iter()
+                    .all(|sample| sample.is_finite() && (-1.0..=1.0).contains(sample)),
+                "tempo output must stay finite and within [-1.0, 1.0] at {rate}x"
+            );
+            let max_step = all_left
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_step < 0.25,
+                "unexpected waveform discontinuity at {rate}x: max_step={max_step}"
+            );
+        }
     }
 
     fn duration_abs_diff(a: Duration, b: Duration) -> Duration {

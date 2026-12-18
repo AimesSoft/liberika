@@ -9,8 +9,8 @@ use std::time::Duration;
 use crate::audio::{
     AudioClockSnapshot, AudioError, AudioOutputBackend, AudioOutputRuntimeStats, AudioOutputState,
     AudioPushResult, AudioRecoveryState, AudioRingBuffer, AudioRingBufferConfig,
-    AudioRingBufferStats, Result, apply_volume_ramp, audio_output_queue_has_capacity,
-    normalize_volume,
+    AudioRingBufferStats, AudioTempoStage, Result, apply_volume_ramp,
+    audio_output_queue_has_capacity, normalize_volume,
 };
 use crate::ffmpeg::{PcmAudioFrame, PcmFormat};
 
@@ -47,6 +47,7 @@ pub struct PulseAudioOutput {
     stream_running: bool,
     keep_remote_sink_running: bool,
     callback: Box<CallbackState>,
+    tempo: AudioTempoStage,
     state: AudioOutputState,
 }
 
@@ -68,6 +69,7 @@ impl PulseAudioOutput {
                 volume: AtomicU32::new(1.0_f32.to_bits()),
                 active: AtomicBool::new(false),
             }),
+            tempo: AudioTempoStage::new(),
             state: AudioOutputState::Stopped,
         }
     }
@@ -113,6 +115,7 @@ impl AudioOutputBackend for PulseAudioOutput {
             )));
         }
         self.close_stream();
+        self.tempo.reset();
         {
             let mut buffer = self.callback.buffer.lock().map_err(|_| lock_error())?;
             buffer.ring.configure(format)?;
@@ -172,6 +175,7 @@ impl AudioOutputBackend for PulseAudioOutput {
             Ok(())
         };
         self.state = AudioOutputState::Stopped;
+        self.tempo.reset();
         let mut buffer = self.callback.buffer.lock().map_err(|_| lock_error())?;
         buffer.ring.clear();
         result
@@ -188,6 +192,7 @@ impl AudioOutputBackend for PulseAudioOutput {
     }
 
     fn set_playback_rate(&mut self, rate: f64) {
+        self.tempo.set_playback_rate(rate);
         if let Ok(mut buffer) = self.callback.buffer.lock() {
             buffer.ring.set_playback_rate(rate);
         }
@@ -206,12 +211,13 @@ impl AudioOutputBackend for PulseAudioOutput {
             // SAFETY: status takes the mainloop lock before inspecting the stream.
             pulse_result(unsafe { erika_pulse_status(stream.as_ptr()) })?;
         }
+        let prepared = self.tempo.process(frame);
         self.callback
             .buffer
             .lock()
             .map_err(|_| lock_error())?
             .ring
-            .push_frame(frame)
+            .push_prepared_frame(prepared)
     }
 
     fn state(&self) -> AudioOutputState {
