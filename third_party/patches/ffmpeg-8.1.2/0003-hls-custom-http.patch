@@ -1,0 +1,21 @@
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -673,5 +673,17 @@
+     if (!proto_name)
+         proto_name = avio_find_protocol_name(url);
++
++    // With --disable-network there is no HTTP URLProtocol. A custom
++    // io_open can still service HLS over HTTP(S), including the crypto+
++    // wrapper added by open_input. Keep all checks below intact.
++    if ((s->flags & AVFMT_FLAG_CUSTOM_IO) && (!proto_name || !strcmp(proto_name, "crypto"))) {
++        const char *resource = url;
++        av_strstart(url, "crypto+", &resource);
++        if (av_strstart(resource, "https://", NULL))
++            proto_name = "https";
++        else if (av_strstart(resource, "http://", NULL))
++            proto_name = "http";
++    }
+-
++
+     if (!proto_name)
+         return AVERROR_INVALIDDATA;
