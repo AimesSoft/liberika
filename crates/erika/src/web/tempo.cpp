@@ -9,10 +9,10 @@
 
 namespace {
 
-constexpr int SOUNDTOUCH_MIN_SAMPLE_RATE = 8000;
-constexpr int SOUNDTOUCH_MAX_SAMPLE_RATE = 192000;
-constexpr int SOUNDTOUCH_MIN_CHANNELS = 1;
-constexpr int SOUNDTOUCH_MAX_CHANNELS = 16;
+constexpr int kMinSampleRate = 8000;
+constexpr int kMaxSampleRate = 192000;
+constexpr int kMinChannels = 1;
+constexpr int kMaxChannels = SOUNDTOUCH_MAX_CHANNELS;
 
 int clamp_int(int value, int min_value, int max_value) {
     if (value < min_value) {
@@ -31,9 +31,9 @@ extern "C" {
 void *erika_tempo_create(int sample_rate, int channels) {
     auto *st = new soundtouch::SoundTouch();
     st->setSampleRate(
-        (uint)clamp_int(sample_rate, SOUNDTOUCH_MIN_SAMPLE_RATE, SOUNDTOUCH_MAX_SAMPLE_RATE));
+        (uint)clamp_int(sample_rate, kMinSampleRate, kMaxSampleRate));
     st->setChannels(
-        (uint)clamp_int(channels, SOUNDTOUCH_MIN_CHANNELS, SOUNDTOUCH_MAX_CHANNELS));
+        (uint)clamp_int(channels, kMinChannels, kMaxChannels));
     st->setSetting(SETTING_USE_QUICKSEEK, 0);
     st->setSetting(SETTING_SEQUENCE_MS, 0);
     st->setSetting(SETTING_SEEKWINDOW_MS, 0);
