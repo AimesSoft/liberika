@@ -866,6 +866,7 @@ pub struct PlaybackSession {
     audio_frames: VecDeque<PcmAudioFrame>,
     subtitle_frames: VecDeque<DecodedSubtitleFrame>,
     subtitle_backfill: Option<SubtitleBackfill>,
+    timeline_origin_micros: i64,
     /// After a seek, the cues on at its target were read back (see
     /// [`SubtitleBackfill`]): what the stream delivers that starts at or
     /// before it is already among them.
@@ -1044,6 +1045,7 @@ impl PlaybackSession {
         )?;
         source.set_cold_open_cancellation(cancellation);
         let mut demuxer = Demuxer::open_source(source)?;
+        let timeline_origin_micros = demuxer.timeline_origin_micros();
         let mut probe = demuxer.probe().clone();
         let subtitle_fonts = probe.subtitle_fonts.clone();
         let codec_parameters = probe
@@ -1433,6 +1435,7 @@ impl PlaybackSession {
             audio_frames: VecDeque::new(),
             subtitle_frames: VecDeque::new(),
             subtitle_backfill: None,
+            timeline_origin_micros,
             subtitle_backfilled_until: None,
             subtitle_backfill_catch_up: None,
             pending_video_packets: VecDeque::new(),
@@ -2091,7 +2094,11 @@ impl PlaybackSession {
             .as_ref()
             .is_none_or(|backfill| backfill.stream_index != stream_index)
         {
-            self.subtitle_backfill = SubtitleBackfill::open(&self.info.uri, stream_index);
+            self.subtitle_backfill = SubtitleBackfill::open_with_origin(
+                &self.info.uri,
+                stream_index,
+                Some(self.timeline_origin_micros),
+            );
         }
         let Some(backfill) = self.subtitle_backfill.as_mut() else {
             return;
@@ -3847,9 +3854,23 @@ struct SubtitleBackfill {
 }
 
 impl SubtitleBackfill {
+    #[cfg(test)]
     fn open(uri: &str, stream_index: i32) -> Option<Self> {
+        Self::open_with_origin(uri, stream_index, None)
+    }
+
+    fn open_with_origin(
+        uri: &str,
+        stream_index: i32,
+        timeline_origin_micros: Option<i64>,
+    ) -> Option<Self> {
         let source = source_from_uri_with_hint(uri, crate::core::MediaSourceHint::Auto).ok()?;
-        let mut demuxer = Demuxer::open_source(source).ok()?;
+        let mut demuxer = Demuxer::open_source_for_subtitle_stream(
+            source,
+            stream_index,
+            timeline_origin_micros,
+        )
+        .ok()?;
         let decoder = demuxer.open_subtitle_decoder(stream_index).ok()?;
         demuxer
             .set_stream_selection(StreamSelection::only([stream_index]))
@@ -3858,7 +3879,7 @@ impl SubtitleBackfill {
             demuxer,
             decoder,
             stream_index,
-            index: SubtitleCueIndex::start(uri, stream_index),
+            index: SubtitleCueIndex::start(uri, stream_index, timeline_origin_micros),
         })
     }
 
@@ -4022,7 +4043,11 @@ const SUBTITLE_CUE_INDEX_BYTE_LIMIT: usize = 64 * 1024 * 1024;
 impl SubtitleCueIndex {
     /// Starts the scan of a local file's stream; `None` for any other
     /// source, which is not read a second time.
-    fn start(uri: &str, stream_index: i32) -> Option<Self> {
+    fn start(
+        uri: &str,
+        stream_index: i32,
+        timeline_origin_micros: Option<i64>,
+    ) -> Option<Self> {
         if !subtitle_backfill_source_is_local(uri) {
             return None;
         }
@@ -4035,7 +4060,12 @@ impl SubtitleCueIndex {
         thread::Builder::new()
             .name("erika-subtitle-index".into())
             .spawn(move || {
-                let status = match scan_subtitle_cues(&uri, stream_index, &scan) {
+                let status = match scan_subtitle_cues(
+                    &uri,
+                    stream_index,
+                    timeline_origin_micros,
+                    &scan,
+                ) {
                     Ok(true) => CueScanStatus::Complete,
                     Ok(false) => return,
                     Err(_) => CueScanStatus::Failed,
@@ -4081,10 +4111,12 @@ impl Drop for SubtitleCueIndex {
 fn scan_subtitle_cues(
     uri: &str,
     stream_index: i32,
+    timeline_origin_micros: Option<i64>,
     shared: &SubtitleCueIndexShared,
 ) -> Result<bool> {
     let source = source_from_uri_with_hint(uri, crate::core::MediaSourceHint::Auto)?;
-    let mut demuxer = Demuxer::open_source(source)?;
+    let mut demuxer =
+        Demuxer::open_source_for_subtitle_stream(source, stream_index, timeline_origin_micros)?;
     demuxer.set_stream_selection(StreamSelection::only([stream_index]))?;
     while let Some(packet) = demuxer.read_packet()? {
         if shared.cancelled.load(Ordering::Relaxed) {
@@ -4172,7 +4204,7 @@ impl ExternalSubtitleSession {
             Some(source) => source,
             None => source_from_uri_with_hint(&uri, crate::core::MediaSourceHint::Auto)?,
         };
-        let mut demuxer = Demuxer::open_source(source)?;
+        let mut demuxer = Demuxer::open_source_without_fonts(source)?;
         let stream_index = demuxer
             .probe()
             .tracks

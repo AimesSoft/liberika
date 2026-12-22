@@ -310,12 +310,21 @@ impl Demuxer {
     }
 
     pub fn open_source(source: Box<dyn MediaSource>) -> Result<Self> {
+        Self::open_source_with_options(source, true)
+    }
+
+    pub(crate) fn open_source_without_fonts(source: Box<dyn MediaSource>) -> Result<Self> {
+        Self::open_source_with_options(source, false)
+    }
+
+    fn open_source_with_options(source: Box<dyn MediaSource>, extract_fonts: bool) -> Result<Self> {
         let uri = source.uri().to_string();
         let mut context = open_source_format_context(source)?;
         find_stream_info(&mut context)?;
         let timeline_origin_micros = format_timeline_origin_micros(context.as_ptr());
         trace_timeline_origin(timeline_origin_micros);
-        let (probe, stream_time_bases) = inspect_format_context(&uri, context.as_ptr());
+        let (probe, stream_time_bases) =
+            inspect_format_context_with_options(&uri, context.as_ptr(), extract_fonts);
         Ok(Self {
             context,
             probe,
@@ -323,6 +332,41 @@ impl Demuxer {
             timeline_origin_micros,
             selection: StreamSelection::all(),
         })
+    }
+
+    /// Opens a secondary demuxer for an already-known embedded subtitle stream
+    /// (seek backfill or cue indexing). Skips embedded font extraction and
+    /// skips `avformat_find_stream_info` when the container header already
+    /// populated the stream's codec parameters and time base, avoiding heavy
+    /// multi-stream probe reads on containers with many sparse subtitle tracks.
+    pub(crate) fn open_source_for_subtitle_stream(
+        source: Box<dyn MediaSource>,
+        stream_index: i32,
+        known_timeline_origin_micros: Option<i64>,
+    ) -> Result<Self> {
+        let uri = source.uri().to_string();
+        let mut context = open_source_format_context(source)?;
+        let header_ready = stream_header_ready(context.as_ptr(), stream_index);
+        if !header_ready {
+            find_stream_info(&mut context)?;
+        }
+        let timeline_origin_micros = known_timeline_origin_micros
+            .filter(|_| header_ready)
+            .unwrap_or_else(|| format_timeline_origin_micros(context.as_ptr()));
+        trace_timeline_origin(timeline_origin_micros);
+        let (probe, stream_time_bases) =
+            inspect_format_context_with_options(&uri, context.as_ptr(), false);
+        Ok(Self {
+            context,
+            probe,
+            stream_time_bases,
+            timeline_origin_micros,
+            selection: StreamSelection::all(),
+        })
+    }
+
+    pub(crate) fn timeline_origin_micros(&self) -> i64 {
+        self.timeline_origin_micros
     }
 
     pub fn probe(&self) -> &MediaProbe {
@@ -468,7 +512,9 @@ impl Demuxer {
         let relative_target = position.as_micros().min(i64::MAX as u128) as i64;
         let absolute_target =
             absolute_seek_target_micros(relative_target, self.timeline_origin_micros);
-        let seek_stream = self.selected_video_seek_stream();
+        let seek_stream = self
+            .selected_video_seek_stream()
+            .or_else(|| self.first_video_seek_stream());
         let selected_streams = match &self.selection {
             StreamSelection::All => None,
             StreamSelection::Only(streams) => Some(streams.iter().copied().collect::<Vec<_>>()),
@@ -619,6 +665,15 @@ impl Demuxer {
                         .is_some_and(|stream| self.selection.accepts(stream))
             })
             .and_then(|track| i32::try_from(track.id).ok())
+    }
+
+    fn first_video_seek_stream(&self) -> Option<i32> {
+        self.probe
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Video)
+            .and_then(|track| i32::try_from(track.id).ok())
+            .filter(|&stream| self.stream_time_base(stream).is_some())
     }
 
     fn has_stream(&self, stream_index: i32) -> bool {
@@ -4924,9 +4979,38 @@ fn find_stream_info(context: &mut FormatContext) -> Result<()> {
     )
 }
 
+fn stream_header_ready(raw: *const sys::AVFormatContext, stream_index: i32) -> bool {
+    if raw.is_null() || stream_index < 0 {
+        return false;
+    }
+    let idx = stream_index as usize;
+    let stream_count = unsafe { (*raw).nb_streams as usize };
+    if idx >= stream_count {
+        return false;
+    }
+    let stream = unsafe { *(*raw).streams.add(idx) };
+    if stream.is_null() {
+        return false;
+    }
+    let tb = unsafe { (*stream).time_base };
+    let codecpar = unsafe { (*stream).codecpar };
+    if tb.num <= 0 || tb.den <= 0 || codecpar.is_null() {
+        return false;
+    }
+    unsafe { (*codecpar).codec_id != sys::AVCodecID_AV_CODEC_ID_NONE }
+}
+
 fn inspect_format_context(
     uri: &str,
     raw: *const sys::AVFormatContext,
+) -> (MediaProbe, Vec<Option<TimeBase>>) {
+    inspect_format_context_with_options(uri, raw, true)
+}
+
+fn inspect_format_context_with_options(
+    uri: &str,
+    raw: *const sys::AVFormatContext,
+    extract_fonts: bool,
 ) -> (MediaProbe, Vec<Option<TimeBase>>) {
     let duration = unsafe { duration_from_av((*raw).duration) };
     let stream_count = unsafe { (*raw).nb_streams as usize };
@@ -4952,14 +5036,16 @@ fn inspect_format_context(
         }
 
         if unsafe { (*codecpar).codec_type } == sys::AVMediaType_AVMEDIA_TYPE_ATTACHMENT {
-            let accepted_bytes = subtitle_fonts
-                .iter()
-                .map(SubtitleFontAttachment::byte_len)
-                .sum();
-            if let Some(font) = unsafe {
-                subtitle_font_attachment(stream, codecpar, subtitle_fonts.len(), accepted_bytes)
-            } {
-                subtitle_fonts.push(font);
+            if extract_fonts {
+                let accepted_bytes = subtitle_fonts
+                    .iter()
+                    .map(SubtitleFontAttachment::byte_len)
+                    .sum();
+                if let Some(font) = unsafe {
+                    subtitle_font_attachment(stream, codecpar, subtitle_fonts.len(), accepted_bytes)
+                } {
+                    subtitle_fonts.push(font);
+                }
             }
             continue;
         }
@@ -5331,9 +5417,17 @@ unsafe fn subtitle_font_attachment(
         );
         return None;
     }
-    let bytes = unsafe { slice::from_raw_parts(data, size) }.to_vec();
+    struct SharedFontBytes(Arc<[u8]>);
+    impl AsRef<[u8]> for SharedFontBytes {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    let bytes = Arc::<[u8]>::from(unsafe { slice::from_raw_parts(data, size) });
     let mut database = fontdb::Database::new();
-    database.load_font_data(bytes.clone());
+    database.load_font_source(fontdb::Source::Binary(Arc::new(SharedFontBytes(
+        Arc::clone(&bytes),
+    ))));
     let faces = database.faces().collect::<Vec<_>>();
     if faces.is_empty() {
         log_subtitle_font_rejected(
@@ -5366,12 +5460,7 @@ unsafe fn subtitle_font_attachment(
         })
         .to_string(),
     );
-    Some(SubtitleFontAttachment::new(
-        name,
-        mime_type,
-        families,
-        Arc::<[u8]>::from(bytes),
-    ))
+    Some(SubtitleFontAttachment::new(name, mime_type, families, bytes))
 }
 
 fn is_font_attachment_candidate(name: &str, mime_type: Option<&str>, codec: Option<&str>) -> bool {

@@ -80,7 +80,8 @@ pub fn opening_profile_with_request(
         request.http_proxy.as_deref(),
     )
     .map_err(|error| error.to_string())?;
-    let mut demuxer = Demuxer::open_source(source).map_err(|error| error.to_string())?;
+    let mut demuxer =
+        Demuxer::open_source_without_fonts(source).map_err(|error| error.to_string())?;
     let video = demuxer
         .probe()
         .video
