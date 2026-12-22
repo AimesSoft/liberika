@@ -353,6 +353,7 @@ impl MediaServer {
             http_back_buffer_bytes: Some(64 * 1024),
             http_proxy: None,
             start_position: None,
+            preferred_subtitle_languages: Vec::new(),
         }
     }
 }

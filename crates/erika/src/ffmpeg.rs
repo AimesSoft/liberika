@@ -5066,10 +5066,17 @@ fn inspect_format_context_with_options(
         }
 
         let codec = unsafe { codec_name((*codecpar).codec_id) };
+        let disposition = unsafe { (*stream).disposition };
         let mut track = TrackInfo::embedded(unsafe { (*stream).index as i64 }, kind);
         track.title = metadata_value(unsafe { (*stream).metadata }, "title");
         track.language = metadata_value(unsafe { (*stream).metadata }, "language");
         track.codec = codec.clone();
+        track.is_default = disposition & sys::AV_DISPOSITION_DEFAULT as i32 != 0;
+        track.is_forced = disposition & sys::AV_DISPOSITION_FORCED as i32 != 0;
+        track.is_hearing_impaired =
+            disposition & sys::AV_DISPOSITION_HEARING_IMPAIRED as i32 != 0;
+        track.is_comment = disposition & sys::AV_DISPOSITION_COMMENT as i32 != 0;
+        track.is_dub = disposition & sys::AV_DISPOSITION_DUB as i32 != 0;
         track.bit_rate = u64::try_from(unsafe { (*codecpar).bit_rate })
             .ok()
             .filter(|bit_rate| *bit_rate > 0);

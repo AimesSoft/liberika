@@ -185,6 +185,9 @@ pub struct MediaRequest {
     /// so the first frame presented is the one at this position, not the
     /// media's first. `None` (or zero, or past the end) opens at the start.
     pub start_position: Option<Duration>,
+    /// Ordered BCP-47 / ISO-639 language preferences (e.g. `["zh-Hans", "zh"]`)
+    /// used to select the initial embedded subtitle track when opening media.
+    pub preferred_subtitle_languages: Vec<String>,
 }
 
 /// Hand-written so that credentials carried by custom headers (`Authorization`,
@@ -206,6 +209,7 @@ impl std::fmt::Debug for MediaRequest {
             .field("http_read_ahead_bytes", &self.http_read_ahead_bytes)
             .field("http_back_buffer_bytes", &self.http_back_buffer_bytes)
             .field("http_proxy", &self.http_proxy.as_ref().map(|_| "REDACTED"))
+            .field("preferred_subtitle_languages", &self.preferred_subtitle_languages)
             .finish()
     }
 }
@@ -220,7 +224,24 @@ impl MediaRequest {
             http_back_buffer_bytes: None,
             http_proxy: None,
             start_position: None,
+            preferred_subtitle_languages: Vec::new(),
         }
+    }
+
+    /// Sets ordered BCP-47 / ISO-639 language tags preferred for automatic
+    /// embedded subtitle track selection on open.
+    pub fn with_preferred_subtitle_languages<I, S>(mut self, languages: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.preferred_subtitle_languages = languages
+            .into_iter()
+            .map(Into::into)
+            .map(|tag| tag.trim().to_string())
+            .filter(|tag| !tag.is_empty())
+            .collect();
+        self
     }
 
     /// Opens at [position] instead of the start (see [`Self::start_position`]).
@@ -359,6 +380,11 @@ pub struct TrackInfo {
     /// The Dolby Vision profile the container signals for a video track
     /// (`dvcC`/`dvvC`), `None` when it signals none.
     pub dolby_vision_profile: Option<u8>,
+    pub is_default: bool,
+    pub is_forced: bool,
+    pub is_hearing_impaired: bool,
+    pub is_comment: bool,
+    pub is_dub: bool,
     pub selected: bool,
     pub source: TrackSource,
     pub can_remove: bool,
@@ -383,6 +409,11 @@ impl TrackInfo {
             bit_rate: None,
             frame_rate: None,
             dolby_vision_profile: None,
+            is_default: false,
+            is_forced: false,
+            is_hearing_impaired: false,
+            is_comment: false,
+            is_dub: false,
             selected: false,
             source: TrackSource::Embedded,
             can_remove: false,
@@ -5206,6 +5237,7 @@ mod tests {
             http_back_buffer_bytes: None,
             http_proxy: None,
             start_position: None,
+            preferred_subtitle_languages: Vec::new(),
         };
         let mut engine = VideoPlaybackEngine::open(
             &request,

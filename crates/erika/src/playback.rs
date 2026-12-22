@@ -1066,12 +1066,13 @@ impl PlaybackSession {
             .filter(|track| track.kind == TrackKind::Audio)
             .map(|track| track.id as i32)
             .collect::<Vec<_>>();
-        let selected_subtitle_track = demuxer
-            .probe()
-            .tracks
-            .iter()
-            .find(|track| track.kind == TrackKind::Subtitle)
-            .map(|track| track.id as i32);
+        let subtitle_track_candidates = crate::subtitle_selection::ranked_subtitle_tracks(
+            &demuxer.probe().tracks,
+            &request.preferred_subtitle_languages,
+        )
+        .into_iter()
+        .map(|id| id as i32)
+        .collect::<Vec<_>>();
 
         let mut video_decoder = None;
         let mut video_decoder_fallbacks = 0u64;
@@ -1345,7 +1346,7 @@ impl PlaybackSession {
         }
         let mut subtitle_decoder = None;
         let mut opened_subtitle_track = None;
-        if let Some(stream_index) = selected_subtitle_track {
+        for stream_index in subtitle_track_candidates {
             match codec_parameters_for(&codec_parameters, stream_index).and_then(|parameters| {
                 SubtitleDecoder::open_owned_with_fonts(parameters, subtitle_fonts.clone())
                     .map_err(Into::into)
@@ -1354,11 +1355,14 @@ impl PlaybackSession {
                     selected_streams.push(stream_index);
                     opened_subtitle_track = Some(stream_index);
                     subtitle_decoder = Some(decoder);
+                    break;
                 }
                 Err(error) => {
                     trace::diagnostic_at(
                         trace::LogLevel::Warn,
-                        format!("Erika playback subtitle decoder open failed: {error}"),
+                        format!(
+                            "Erika playback subtitle decoder open failed (stream {stream_index}): {error}"
+                        ),
                     );
                 }
             }
@@ -7249,6 +7253,7 @@ mod tests {
             http_back_buffer_bytes: None,
             http_proxy: None,
             start_position: None,
+            preferred_subtitle_languages: Vec::new(),
         };
         let config = PlaybackSessionConfig {
             video_decode: VideoDecodePreference::Software,
@@ -9487,6 +9492,7 @@ mod tests {
             http_back_buffer_bytes: None,
             http_proxy: None,
             start_position: None,
+            preferred_subtitle_languages: Vec::new(),
         };
         let config = PlaybackSessionConfig {
             video_decode: VideoDecodePreference::Software,

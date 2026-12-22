@@ -57,6 +57,8 @@ pub mod source;
 pub mod subtitle;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod subtitle_charset;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod subtitle_selection;
 pub mod system_font;
 pub mod text;
 #[cfg(target_arch = "wasm32")]
