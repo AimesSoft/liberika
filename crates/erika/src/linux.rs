@@ -9,8 +9,8 @@ use std::time::Duration;
 use crate::audio::{
     AudioClockSnapshot, AudioError, AudioOutputBackend, AudioOutputRuntimeStats, AudioOutputState,
     AudioPushResult, AudioRecoveryState, AudioRingBuffer, AudioRingBufferConfig,
-    AudioRingBufferStats, AudioTempoStage, Result, apply_volume_ramp,
-    audio_output_queue_has_capacity, normalize_volume,
+    AudioRingBufferStats, AudioTempoStage, RecoveryBackoff, RecoverySignals, Result,
+    apply_volume_ramp, normalize_volume,
 };
 use crate::ffmpeg::{PcmAudioFrame, PcmFormat};
 
@@ -19,13 +19,13 @@ unsafe extern "C" {
         rate: u32,
         channels: u8,
         fill: unsafe extern "C" fn(*mut c_void, *mut f32, usize),
+        recovery: unsafe extern "C" fn(*mut c_void, c_int, c_int) -> u64,
         userdata: *mut c_void,
         error: *mut c_int,
     ) -> *mut c_void;
     fn erika_pulse_close(output: *mut c_void);
     fn erika_pulse_control(output: *mut c_void, running: c_int, flush: c_int) -> c_int;
     fn erika_pulse_latency(output: *mut c_void) -> u64;
-    fn erika_pulse_status(output: *mut c_void) -> c_int;
     fn pa_strerror(error: c_int) -> *const c_char;
 }
 
@@ -38,6 +38,41 @@ struct CallbackState {
     buffer: Mutex<CallbackBuffer>,
     volume: AtomicU32,
     active: AtomicBool,
+    recovery: RecoverySignals,
+    backoff: Mutex<RecoveryBackoff>,
+}
+
+// Matches WASAPI's retry policy. The mainloop timer handles all waiting.
+const RECOVERY_INITIAL_DELAY: Duration = Duration::from_millis(200);
+const RECOVERY_MAX_ATTEMPTS: u32 = 5;
+
+// Internal event ABI shared with linux_pulse.c.
+const LOST: c_int = 0;
+const RETRY: c_int = 1;
+const RESTORED: c_int = 2;
+
+unsafe extern "C" fn recovery_event(userdata: *mut c_void, event: c_int, error: c_int) -> u64 {
+    // SAFETY: close joins the mainloop before releasing the callback state.
+    let state = unsafe { &*userdata.cast::<CallbackState>() };
+    let mut backoff = state.backoff.lock().unwrap_or_else(|e| e.into_inner());
+    match event {
+        LOST => {
+            if let Some(delay) = backoff.next_delay() {
+                state.recovery.mark_disconnected(error);
+                return delay.as_micros() as u64;
+            }
+            state.recovery.recovery_failed(error);
+        }
+        RETRY => {
+            state.recovery.begin_recovery();
+        }
+        RESTORED => {
+            backoff.reset();
+            state.recovery.recovery_succeeded();
+        }
+        _ => {}
+    }
+    0
 }
 
 /// A corkable PulseAudio stream. The callback owns no reference to the presenter.
@@ -68,6 +103,11 @@ impl PulseAudioOutput {
                 }),
                 volume: AtomicU32::new(1.0_f32.to_bits()),
                 active: AtomicBool::new(false),
+                recovery: RecoverySignals::default(),
+                backoff: Mutex::new(RecoveryBackoff::new(
+                    RECOVERY_INITIAL_DELAY,
+                    RECOVERY_MAX_ATTEMPTS,
+                )),
             }),
             tempo: AudioTempoStage::new(),
             state: AudioOutputState::Stopped,
@@ -88,6 +128,15 @@ impl PulseAudioOutput {
         let stream = self.stream.ok_or(AudioError::FormatNotConfigured)?;
         // SAFETY: the stream remains alive for this call and locks its mainloop.
         pulse_result(unsafe { erika_pulse_control(stream.as_ptr(), running.into(), flush.into()) })
+    }
+
+    fn check_recovery(&self) -> Result<()> {
+        let stats = self.callback.recovery.snapshot();
+        if stats.recovery_state == AudioRecoveryState::Failed {
+            Err(pulse_error(stats.last_error_code))
+        } else {
+            Ok(())
+        }
     }
 
     fn latency(&self) -> Duration {
@@ -116,6 +165,16 @@ impl AudioOutputBackend for PulseAudioOutput {
         }
         self.close_stream();
         self.tempo.reset();
+        // The old loop has joined. A deliberate format change must never
+        // inherit a pending reconnect or its exhausted retry budget.
+        self.callback
+            .backoff
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+        if self.callback.recovery.snapshot().recovery_state != AudioRecoveryState::Stable {
+            self.callback.recovery.reset();
+        }
         {
             let mut buffer = self.callback.buffer.lock().map_err(|_| lock_error())?;
             buffer.ring.configure(format)?;
@@ -127,6 +186,7 @@ impl AudioOutputBackend for PulseAudioOutput {
                 format.sample_rate,
                 format.channels as u8,
                 fill_audio,
+                recovery_event,
                 (&mut *self.callback as *mut CallbackState).cast(),
                 &mut error,
             )
@@ -139,6 +199,7 @@ impl AudioOutputBackend for PulseAudioOutput {
     }
 
     fn start(&mut self) -> Result<()> {
+        self.check_recovery()?;
         self.callback.active.store(true, Ordering::Release);
         if !self.stream_running {
             if let Err(error) = self.control(true, false) {
@@ -199,17 +260,34 @@ impl AudioOutputBackend for PulseAudioOutput {
     }
 
     fn can_accept_audio_frame(&self) -> bool {
-        self.callback.buffer.lock().is_ok_and(|buffer| {
-            buffer.ring.format().is_none_or(|format| {
-                audio_output_queue_has_capacity(buffer.ring.queued_frames(), format.sample_rate)
-            })
-        })
+        // Surface a terminal error through push even if the frozen queue is
+        // full. While retrying, preserve normal producer backpressure.
+        if self.callback.recovery.snapshot().recovery_state == AudioRecoveryState::Failed {
+            return true;
+        }
+        self.callback
+            .buffer
+            .lock()
+            .is_ok_and(|buffer| buffer.ring.can_accept_frame())
+    }
+
+    fn finish_input(&mut self) -> Result<()> {
+        self.check_recovery()?;
+        if let Some(tail) = self.tempo.finish() {
+            self.callback
+                .buffer
+                .lock()
+                .map_err(|_| lock_error())?
+                .ring
+                .push_prepared_frame(tail)?;
+        }
+        Ok(())
     }
 
     fn push(&mut self, frame: PcmAudioFrame) -> Result<AudioPushResult> {
-        if let Some(stream) = self.stream {
-            // SAFETY: status takes the mainloop lock before inspecting the stream.
-            pulse_result(unsafe { erika_pulse_status(stream.as_ptr()) })?;
+        self.check_recovery()?;
+        if self.stream.is_none() {
+            return Err(AudioError::FormatNotConfigured);
         }
         let prepared = self.tempo.process(frame);
         self.callback
@@ -246,30 +324,21 @@ impl AudioOutputBackend for PulseAudioOutput {
     }
 
     fn runtime_stats(&self) -> AudioOutputRuntimeStats {
-        let error = self
-            .stream
-            .map_or(0, |stream| unsafe { erika_pulse_status(stream.as_ptr()) });
-        AudioOutputRuntimeStats {
-            recovery_state: if error == 0 {
-                AudioRecoveryState::Stable
-            } else {
-                AudioRecoveryState::Failed
-            },
-            last_error_code: error,
-            ..AudioOutputRuntimeStats::default()
-        }
+        self.callback.recovery.snapshot()
     }
 }
 
 unsafe extern "C" fn fill_audio(userdata: *mut c_void, samples: *mut f32, length: usize) {
     // SAFETY: the bridge passes a writable float buffer and retained CallbackState.
     let state = unsafe { &*userdata.cast::<CallbackState>() };
-    let output = unsafe { std::slice::from_raw_parts_mut(samples, length) };
-    output.fill(0.0);
+    let output = unsafe { crate::audio::device_buffer(samples, length) };
     if !state.active.load(Ordering::Acquire) {
         return;
     }
     if let Ok(mut buffer) = state.buffer.lock() {
+        if !state.active.load(Ordering::Acquire) {
+            return;
+        }
         let channels = buffer
             .ring
             .format()
