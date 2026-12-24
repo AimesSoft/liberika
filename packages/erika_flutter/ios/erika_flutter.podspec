@@ -45,7 +45,6 @@ Pod::Spec.new do |s|
     erika_presenter_set_danmaku_track_offset
     erika_presenter_set_playback_rate
     erika_presenter_set_subtitle_scale
-    erika_presenter_set_subtitle_layout
     erika_presenter_set_upscaler
     erika_presenter_set_volume
     erika_presenter_stop
@@ -76,6 +75,7 @@ Pod::Spec.new do |s|
     erika_log_read_json
     erika_presenter_get_diagnostics_json
     erika_presenter_capture_frame_rgba_with_danmaku
+    erika_presenter_set_subtitle_layout
   ]
   erika_cabi_undefined_flags = erika_cabi_symbols
     .map { |symbol| "-Wl,-u,_#{symbol}" }
