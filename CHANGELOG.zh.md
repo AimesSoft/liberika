@@ -11,6 +11,7 @@
 
 ### HTTP 来源
 
+- 修复原生播放器能读取在线 m3u8 却打不开分片的问题。同源的 HTTP(S) 子播放列表、分片和 AES-128 密钥均由 Erika 请求（#309）。
 - 单次打开的 HTTP(S) 请求可以经 `http://host:port` 代理发出（`ErikaOpenOptions.http_proxy`、
   JSON 参数 `httpProxy`、`ErikaPlayer.open(httpProxy:)`、ArkTS 的 `ErikaOpenOptions.httpProxy`）。
   回环地址不走代理。

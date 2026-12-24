@@ -443,14 +443,42 @@ fn is_loopback_origin(url: &reqwest::Url) -> bool {
 /// A client dedicated to one media source, so its connections and its proxy
 /// setting die with it instead of accumulating process-wide.
 fn proxy_client(proxy: &HttpProxy) -> reqwest::Client {
+    proxy_builder(proxy)
+        .build()
+        .expect("build HTTP proxy client")
+}
+
+fn proxy_builder(proxy: &HttpProxy) -> reqwest::ClientBuilder {
     let target = proxy.url.clone();
     let route =
         reqwest::Proxy::custom(move |url| (!is_loopback_origin(url)).then(|| target.clone()));
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .proxy(route)
+}
+
+// The playlist controls every nested URL. Never let a redirect take
+// application-defined headers (including API keys) to a different origin.
+pub(super) fn hls_client(proxy: Option<&HttpProxy>) -> reqwest::Result<reqwest::Client> {
+    let builder = proxy.map_or_else(reqwest::Client::builder, proxy_builder);
+    builder
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let url = attempt.url();
+            if attempt.previous().len() >= 10
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || !attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|root| root.origin() == url.origin())
+            {
+                attempt.error("HLS redirect rejected")
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
-        .expect("build HTTP proxy client")
 }
 
 fn runtime() -> &'static Runtime {
