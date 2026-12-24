@@ -583,6 +583,7 @@ struct Layout {
     halos: Vec<u32>,
     pitches: Vec<u32>,
     slot_channels: u32,
+    #[cfg(test)]
     bytes: u64,
     shared_budget: u32,
     geometry: Vec<Geometry>,
@@ -978,6 +979,7 @@ fn layout_for(model: &SrModel, shared_budget: u32, n8: bool) -> Result<Layout> {
         halos,
         pitches,
         slot_channels: slot_channels.max(1),
+        #[cfg(test)]
         bytes,
         shared_budget,
         geometry,

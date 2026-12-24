@@ -27,7 +27,7 @@
 use std::ffi::c_void;
 use std::mem;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, mpsc};
 
 use objc2::Message;
 use objc2::rc::Retained;
@@ -44,6 +44,7 @@ use crate::core::{LumaUpscalerBackendStatus, PlayerError, Result};
 use crate::renderer::artcnn::{
     self, ArtCnnExecutionPolicy, ArtCnnModel, LayerOffsets, MIDDLE_LAYER_COUNT as MID_LAYERS,
 };
+use crate::renderer::build_worker::{BuildWorker, Cancellation};
 use crate::renderer::pipeline::{LumaUpscalerMode, UpscalerFamily};
 use crate::renderer::sr::catalog;
 use crate::renderer::sr::model::SrModel;
@@ -218,11 +219,9 @@ unsafe impl Send for SendActive {}
 struct SendDevice(Retained<ProtocolObject<dyn MTLDevice>>);
 unsafe impl Send for SendDevice {}
 
-type BuildSlot = Arc<Mutex<Option<Result<SendActive>>>>;
-
 struct PendingBuild {
     target: Target,
-    slot: BuildSlot,
+    result: mpsc::Receiver<Result<SendActive>>,
 }
 
 /// One frame to upscale.
@@ -259,6 +258,7 @@ struct CacheKey {
 }
 
 pub struct LumaUpscaler {
+    compiler: BuildWorker,
     mode: LumaUpscalerMode,
     backend: UpscalerBackend,
     custom_model: Option<Arc<SrModel>>,
@@ -280,6 +280,7 @@ pub struct LumaUpscaler {
 impl Default for LumaUpscaler {
     fn default() -> Self {
         Self {
+            compiler: BuildWorker::new("erika-metal-sr"),
             mode: LumaUpscalerMode::Off,
             backend: UpscalerBackend::Auto,
             custom_model: None,
@@ -300,6 +301,7 @@ fn build_target(
     device: &ProtocolObject<dyn MTLDevice>,
     mode: LumaUpscalerMode,
     target: &Target,
+    cancel: &Cancellation,
 ) -> Result<Active> {
     Ok(match target {
         Target::LegacyScalar => {
@@ -309,9 +311,12 @@ fn build_target(
             device,
             artcnn::model_for_mode(mode)?,
         )?),
-        Target::Network(kind, model) => {
-            Active::Network(NetworkEngine::build(device, model.clone(), *kind)?)
-        }
+        Target::Network(kind, model) => Active::Network(NetworkEngine::build_cancellable(
+            device,
+            model.clone(),
+            *kind,
+            cancel,
+        )?),
         Target::Fsr => Active::Fsr(fsr::FsrUpscaler::build(device)?),
         Target::MetalFx => {
             Active::MetalFx(metalfx::MetalFxSpatial::new(device).map_err(PlayerError::Renderer)?)
@@ -324,6 +329,7 @@ fn build_target(
 
 impl LumaUpscaler {
     fn reset(&mut self) {
+        self.compiler.cancel();
         self.active = None;
         self.pending = None;
         self.failed = None;
@@ -512,52 +518,37 @@ impl LumaUpscaler {
         device: &ProtocolObject<dyn MTLDevice>,
         target: &Target,
     ) -> Result<bool> {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.target != *target)
+        if let Some(pending) = &self.pending
+            && pending.target == *target
         {
-            // Stale build for a previous configuration; its result is dropped.
-            self.pending = None;
-        }
-        if let Some(pending) = self.pending.as_ref() {
-            let finished = pending.slot.lock().expect("build slot poisoned").take();
-            return match finished {
-                Some(Ok(active)) => {
-                    self.pending = None;
-                    self.active = Some((target.clone(), active.0));
-                    Ok(true)
-                }
-                Some(Err(error)) => {
-                    self.pending = None;
-                    Err(error)
-                }
-                None => Ok(false),
+            let finished = match pending.result.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return Ok(false),
+                Err(mpsc::TryRecvError::Disconnected) => Err(PlayerError::Renderer(
+                    "Metal upscaler compiler stopped before delivering a result".into(),
+                )),
             };
+            self.pending = None;
+            self.active = Some((target.clone(), finished?.0));
+            return Ok(true);
         }
-        let slot: BuildSlot = Arc::new(Mutex::new(None));
-        let thread_slot = Arc::clone(&slot);
         let thread_device = SendDevice(device.retain());
         let thread_target = target.clone();
         let mode = self.mode;
-        // Model Arcs are Send + Sync; the target only carries plain data.
-        struct SendTarget(Target);
-        unsafe impl Send for SendTarget {}
-        let thread_target = SendTarget(thread_target);
-        std::thread::Builder::new()
-            .name("erika-upscaler-build".to_string())
-            .spawn(move || {
+        let result = self
+            .compiler
+            .submit(move |cancel| {
                 let device = thread_device;
-                let target = thread_target;
-                let result = build_target(&device.0, mode, &target.0).map(SendActive);
-                *thread_slot.lock().expect("build slot poisoned") = Some(result);
+                objc2::rc::autoreleasepool(|_| {
+                    build_target(&device.0, mode, &thread_target, cancel).map(SendActive)
+                })
             })
             .map_err(|error| {
                 PlayerError::Renderer(format!("upscaler build thread spawn failed: {error}"))
             })?;
         self.pending = Some(PendingBuild {
             target: target.clone(),
-            slot,
+            result,
         });
         Ok(false)
     }
@@ -579,8 +570,9 @@ impl LumaUpscaler {
         {
             return Ok(());
         }
+        self.compiler.cancel();
         self.pending = None;
-        let active = build_target(device, self.mode, &target)?;
+        let active = build_target(device, self.mode, &target, &Cancellation::default())?;
         self.active = Some((target, active));
         Ok(())
     }
@@ -702,7 +694,7 @@ impl LumaUpscaler {
         {
             let ready = if target == Target::MetalFx {
                 // Cheap to create; depends on the frame size anyway.
-                match build_target(device, self.mode, &target) {
+                match build_target(device, self.mode, &target, &Cancellation::default()) {
                     Ok(active) => {
                         self.active = Some((target.clone(), active));
                         Ok(true)

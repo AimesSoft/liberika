@@ -1560,7 +1560,7 @@ impl VideoUniforms {
     }
 }
 
-fn transfer_code(transfer: TransferFunction) -> u32 {
+pub(super) fn transfer_code(transfer: TransferFunction) -> u32 {
     match transfer {
         TransferFunction::Srgb => 1,
         TransferFunction::Bt1886 => 2,
@@ -1570,7 +1570,7 @@ fn transfer_code(transfer: TransferFunction) -> u32 {
     }
 }
 
-fn tone_map_code(operator: ToneMapOperator) -> u32 {
+pub(super) fn tone_map_code(operator: ToneMapOperator) -> u32 {
     match operator {
         ToneMapOperator::Clip => 0,
         ToneMapOperator::Reinhard => 1,

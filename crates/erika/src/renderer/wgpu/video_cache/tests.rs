@@ -128,22 +128,17 @@ fn post_processing_and_subtitles_follow_each_tick_on_cache_hits() {
 fn lut_completion_resize_and_sdr_do_not_reuse_stale_pixels() {
     let mut renderer = WgpuRenderer::new().unwrap();
     upload_rgb(&mut renderer, ColorPrimaries::Bt2020, 100);
+    // Force the initial draw without a gamut texture even if another test
+    // or player already populated the shared CPU cache.
+    let video = renderer.current_video.as_mut().unwrap();
+    let source = video.source_color.take();
+    let uniforms = video.uniforms;
+    video.uniforms.gamut_lut_enabled = 0;
     renderer.render_current_offscreen(None).unwrap().unwrap();
-    let job = renderer.gamut_lut_job.as_ref().unwrap();
-    let params = job.params();
-    let (source, target, black, peak) =
-        gamut_lut_key_of(renderer.current_video.as_ref().unwrap().uniforms).unwrap();
-    // Complete the LUT deterministically without timing the background job.
-    renderer.upload_gamut_lut(
-        GamutLut {
-            params,
-            texels: vec![[0.0, 0.5, 0.5]; LUT_SIZE_I * LUT_SIZE_C * LUT_SIZE_H],
-        },
-        source,
-        target,
-        black,
-        peak,
-    );
+    let video = renderer.current_video.as_mut().unwrap();
+    video.source_color = source;
+    video.uniforms = uniforms;
+    renderer.wait_for_gamut_lut(&uniforms);
     renderer.render_current_offscreen(None).unwrap().unwrap();
     assert_eq!(renderer.stats.tonemap_passes, 2);
     let sized = renderer
@@ -235,4 +230,47 @@ fn switching_upscaling_rebuilds_the_same_upload() {
         assert_eq!(renderer.stats.tonemap_cache_hits, index as u64 + 1);
     }
     assert_eq!(renderer.upscaler.stats().upscaled_frames, 1);
+}
+
+#[test]
+fn full_rate_video_releases_the_private_plane_and_a_pause_recovers_it() {
+    let mut renderer = WgpuRenderer::new().unwrap();
+    let mut previous = None;
+    for tick in 0..40 {
+        upload_rgb(
+            &mut renderer,
+            ColorPrimaries::Bt709,
+            if tick % 2 == 0 { 0 } else { 150 },
+        );
+        let image = renderer.render_current_offscreen(None).unwrap().unwrap();
+        assert_eq!(image.pixel(0, 0)[0] > 50, tick % 2 != 0);
+        assert_eq!(renderer.tone_map_cache.plane.is_some(), tick < 14);
+        previous = Some(image);
+    }
+    let reference = previous.unwrap();
+    for repeat in 0..6 {
+        let image = renderer.render_current_offscreen(None).unwrap().unwrap();
+        assert_eq!(reference, image);
+        assert_eq!(renderer.tone_map_cache.plane.is_some(), repeat >= 1);
+    }
+    assert_eq!(renderer.stats.tonemap_passes, 42);
+    assert_eq!(renderer.stats.tonemap_cache_hits, 4);
+}
+
+#[test]
+fn rejected_cache_texture_leaves_the_same_pipeline_ready_for_playback() {
+    let mut renderer = WgpuRenderer::new().unwrap();
+    renderer.ensure_video_pipeline(OFFSCREEN_FORMAT).unwrap();
+    let pipeline = renderer.video_pipeline.as_ref().unwrap();
+    let width = renderer.device.limits().max_texture_dimension_2d + 1;
+    renderer
+        .tone_map_cache
+        .prepare(&renderer.device, pipeline, 1, width, 4, None);
+    assert!(renderer.tone_map_cache.plane.is_none());
+    assert!(renderer.tone_map_cache.failed.is_some());
+    assert!(pipeline.blit.get().is_none());
+    upload_rgb(&mut renderer, ColorPrimaries::Bt709, 150);
+    let image = renderer.render_current_offscreen(None).unwrap().unwrap();
+    assert!(image.pixel(0, 0)[0] > 50);
+    assert!(renderer.tone_map_cache.failed.is_none());
 }

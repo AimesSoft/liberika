@@ -8,7 +8,7 @@ use std::fmt::Write;
 
 use super::model::{Activation, HeadBase, InputTransform, Padding, SrModel, SubpixelOrder};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Options {
     pub group: [u32; 2],
     pub fsr_group: [u32; 2],

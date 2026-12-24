@@ -77,6 +77,7 @@ pub struct MetalRenderer {
     current_generation: u64,
     upload_counter: u64,
     software_upload_counter: u64,
+    software_scaler: crate::ffmpeg::SoftwareScaler,
     output_mode: MetalOutputMode,
     /// Presents skipped because the drawable pool was drained (nil
     /// `nextDrawable`). Obtaining nil can still take up to one second with
@@ -304,17 +305,11 @@ impl ImportedVideoFrame {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     fn allocated_bytes(&self) -> u64 {
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
-        {
-            self.inner
-                .as_ref()
-                .map_or(0, |inner| inner.allocated_bytes())
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
-        {
-            0
-        }
+        self.inner
+            .as_ref()
+            .map_or(0, |inner| inner.allocated_bytes())
     }
 
     pub fn source_color(&self) -> SourceColorState {
@@ -473,6 +468,7 @@ impl MetalRenderer {
                 current_generation: 1,
                 upload_counter: 0,
                 software_upload_counter: 0,
+                software_scaler: Default::default(),
                 output_mode: _config.output_mode,
                 present_backpressure_skips: 0,
             })
@@ -510,6 +506,7 @@ impl MetalRenderer {
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             let imported = unsafe { self.inner.import_video_frame_textures(source) }?;
+            self.software_scaler.clear();
             let source_color =
                 SourceColorState::new(ColorPrimaries::Unknown, TransferFunction::Unknown)
                     .range(imported.info.color_range.resolve(ColorRange::Limited));
@@ -664,6 +661,9 @@ impl MetalRenderer {
         frame: &Frame,
         unsupported: impl FnOnce() -> PlayerError,
     ) -> Result<ImportedVideoFrame> {
+        let Some(frame) = self.software_scaler.prepare(frame) else {
+            return Err(unsupported());
+        };
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if frame.raw_pixel_format() == erika_ffmpeg_sys::AVPixelFormat_AV_PIX_FMT_YUV420P {
             let Some(planes) = frame.software_yuv420p_upload() else {
@@ -683,11 +683,10 @@ impl MetalRenderer {
             // are gone before the original 8-bit upload path runs below.
         }
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
-        if frame.is_8bit_420_software() {
-            let planes = frame.software_biplanar_upload().ok_or_else(unsupported)?;
+        if let Some(planes) = frame.software_biplanar_upload() {
             let result = self
                 .inner
-                .upload_software_nv12(&planes, frame.color_range() == ColorRange::Full)?;
+                .upload_software_biplanar(&planes, frame.color_range() == ColorRange::Full)?;
             return Ok(ImportedVideoFrame {
                 info: result.info,
                 source_color: SourceColorState::default(),
@@ -713,7 +712,8 @@ impl MetalRenderer {
             // their local resources and use the unchanged packed upload below.
         }
         let planar = frame.to_planar_frame().ok_or_else(unsupported)?;
-        self.import_planar_frame(&planar, frame.color_range())
+        let range = frame.color_range();
+        self.import_planar_frame(&planar, range)
     }
 
     fn import_planar_frame(
@@ -774,8 +774,10 @@ fn inspect_overlay_frame(frame: &OverlayFrame) -> Result<PreparedOverlayFrameInf
     let mut subtitle_bytes = 0usize;
 
     for plane in &frame.subtitle_planes {
-        let pixels = plane.width as usize * plane.height as usize;
-        let bytes = pixels * 4;
+        let bytes = plane.rgba_byte_len().ok_or_else(|| {
+            crate::core::PlayerError::Renderer("subtitle RGBA plane dimensions overflow".into())
+        })?;
+        let pixels = bytes / 4;
         if plane.rgba.len() != bytes {
             return Err(crate::core::PlayerError::Renderer(format!(
                 "subtitle plane has {} bytes, expected {bytes} for {}x{} RGBA",
@@ -856,6 +858,12 @@ pub fn fourcc_string(value: u32) -> String {
 }
 
 impl RendererBackend for MetalRenderer {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+    fn set_subtitle_layout(&mut self, layout: crate::core::SubtitleLayout) -> Result<()> {
+        self.inner.subtitle_layout = layout;
+        Ok(())
+    }
+
     fn upscaler_status_detail(&self) -> (Option<String>, Option<&'static str>) {
         MetalRenderer::upscaler_status_detail(self)
     }
@@ -896,6 +904,7 @@ impl RendererBackend for MetalRenderer {
     }
 
     fn detach_surface(&mut self) -> Result<()> {
+        self.software_scaler.clear();
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             self.inner.detach_surface();
@@ -916,13 +925,14 @@ impl RendererBackend for MetalRenderer {
     }
 
     fn clear_current_frame(&mut self) -> Result<()> {
+        self.software_scaler.clear();
         self.current_frame = None;
         self.current_frame_visible = false;
         self.current_media_time = Duration::ZERO;
         self.current_generation = 1;
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
-            self.inner.clear_video_cache();
+            self.inner.clear_playback_resources();
             if self.inner.has_surface() {
                 skip_on_backpressure(
                     "clear_current_frame",
@@ -1185,8 +1195,10 @@ impl RendererBackend for MetalRenderer {
                 .as_ref()
                 .map_or(0, ImportedVideoFrame::allocated_bytes);
             stats.video_frame_bytes = stats.video_frame_bytes.saturating_add(source_bytes);
-            stats.renderer_tracked_bytes =
-                stats.renderer_tracked_bytes.saturating_add(source_bytes);
+            stats.renderer_tracked_bytes = stats
+                .renderer_tracked_bytes
+                .saturating_add(source_bytes)
+                .saturating_add(self.software_scaler.buffer_bytes());
             stats
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
@@ -1335,6 +1347,32 @@ mod tests {
         assert!(!should_report_present_skip(255));
         assert!(should_report_present_skip(256));
         assert!(should_report_present_skip(4096));
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn hevc_422_renders_a_new_pq_ramp_after_reusing_the_scaler() {
+        let mut renderer = MetalRenderer::new().unwrap();
+        let mut previous = None;
+        for frame in Frame::test_hevc_422() {
+            let imported = renderer.import_player_frame(&frame).unwrap();
+            drop(frame);
+            assert_eq!(imported.info.format, ImportedVideoFormat::P010);
+            assert_eq!(imported.source_color().transfer, TransferFunction::Pq);
+            assert_eq!(imported.info.color_range, ColorRange::Limited);
+            assert!(renderer.software_scaler.buffer_bytes() >= 64 * 48 * 3);
+            let pixels = renderer
+                .capture_video_frame_rgba(VideoRenderFrame::new(&imported), None, None, 64, 48)
+                .unwrap();
+            assert!(pixels[(64 * 48 - 1) * 4] > pixels[0]);
+            let mid = pixels[(24 * 64 + 32) * 4];
+            if let Some(first) = previous {
+                assert!(mid > first);
+            }
+            previous = Some(mid);
+        }
+        renderer.clear_current_frame().unwrap();
+        assert_eq!(renderer.software_scaler.buffer_bytes(), 0);
     }
 
     fn test_imported_frame(

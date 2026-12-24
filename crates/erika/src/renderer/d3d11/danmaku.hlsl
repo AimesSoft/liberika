@@ -22,7 +22,7 @@ struct VsIn {
 struct VsOut {
     float4 position : SV_Position;
     float2 pixel : TEXCOORD0;
-    nointerpolation uint2 glyph_range : TEXCOORD1;
+    nointerpolation uint3 glyph_span : TEXCOORD1;
     nointerpolation float opacity : TEXCOORD2;
 };
 
@@ -38,14 +38,16 @@ VsOut danmaku_vs_main(VsIn input) {
     output.position = float4(pixel.x / safe_viewport.x * 2.0 - 1.0,
                              1.0 - pixel.y / safe_viewport.y * 2.0, 0.0, 1.0);
     output.pixel = pixel;
-    output.glyph_range = input.glyph_range;
+    // The texture width is a multiple of the six-texel glyph record.
+    uint start = input.glyph_range.x * 6u;
+    uint row = start / glyph_texture_width;
+    output.glyph_span = uint3(start - row * glyph_texture_width, row, input.glyph_range.y);
     output.opacity = input.opacity;
     return output;
 }
 
-float4 glyph_field(uint glyph_index, uint field) {
-    uint texel = glyph_index * 6u + field;
-    return glyphData.Load(int3(texel % glyph_texture_width, texel / glyph_texture_width, 0));
+float4 glyph_field(uint2 origin, uint field) {
+    return glyphData.Load(int3(origin.x + field, origin.y, 0));
 }
 
 // SDR uses the existing gamma-space composition; HDR uses the same reference-
@@ -77,19 +79,23 @@ float4 danmaku_ps_main(VsOut input) : SV_Target {
     float4 fill = 0.0;
     float4 outline = 0.0;
     float4 shadow = 0.0;
+    uint2 origin = input.glyph_span.xy;
     [loop]
-    for (uint i = 0u; i < input.glyph_range.y; ++i) {
-        uint glyph = input.glyph_range.x + i;
-        float4 rect = glyph_field(glyph, 0u);
-        float4 tex_rect = glyph_field(glyph, 1u);
-        float4 color = glyph_field(glyph, 2u);
-        float4 outline_color = glyph_field(glyph, 3u);
-        float4 shadow_color = glyph_field(glyph, 4u);
-        float2 shadow_offset = glyph_field(glyph, 5u).xy;
+    for (uint i = 0u; i < input.glyph_span.z; ++i) {
+        float4 rect = glyph_field(origin, 0u);
+        float4 tex_rect = glyph_field(origin, 1u);
+        float4 color = glyph_field(origin, 2u);
+        float4 outline_color = glyph_field(origin, 3u);
+        float4 shadow_color = glyph_field(origin, 4u);
+        float2 shadow_offset = glyph_field(origin, 5u).xy;
         fill = layer_over(fill, color, mask_at(fillAtlas, input.pixel, rect, tex_rect));
         outline = layer_over(outline, outline_color, mask_at(outlineAtlas, input.pixel, rect, tex_rect));
         shadow = layer_over(shadow, shadow_color,
                             mask_at(outlineAtlas, input.pixel - shadow_offset, rect, tex_rect));
+        origin.x += 6u;
+        if (origin.x == glyph_texture_width) {
+            origin = uint2(0u, origin.y + 1u);
+        }
     }
     // All fills cover all outlines, and all outlines cover all shadows, even
     // where neighboring glyphs overlap. Only the completed comment is faded.

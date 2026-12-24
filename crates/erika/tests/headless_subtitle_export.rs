@@ -15,10 +15,10 @@ use objc2_metal::{
     MTLCommandQueue, MTLDevice, MTLOrigin, MTLResource, MTLResourceOptions, MTLSize, MTLTexture,
 };
 
-fn read_export(frame: &erika::ExternalTextureFrame) -> (String, Vec<u8>) {
+fn read_export(frame: &erika::ExternalTextureFrame, expected: (u32, u32)) -> (String, Vec<u8>) {
     let info = frame.info();
     assert_eq!(info.kind, erika::ExternalTextureKind::Metal);
-    assert_eq!((info.width, info.height), (640, 360));
+    assert_eq!((info.width, info.height), expected);
     // Read the exported native handle as an independent Metal consumer. This
     // is test-only readback, not a second presenter capture/render operation.
     let texture = unsafe { &*(info.native_handle as *const ProtocolObject<dyn MTLTexture>) };
@@ -89,7 +89,7 @@ fn real_1080p_ass_playback_exports_subtitles_without_a_surface_overlay() {
             assert_eq!(snapshot.renderer.surface_width, 0);
             assert_eq!(snapshot.renderer.surface_height, 0);
             if snapshot.media_time >= Duration::from_millis(500) {
-                let (name, pixels) = read_export(&frame);
+                let (name, pixels) = read_export(&frame, (640, 360));
                 device_name = name;
                 let white_pixels = pixels
                     .chunks_exact(4)
@@ -157,4 +157,82 @@ fn real_1080p_ass_playback_exports_subtitles_without_a_surface_overlay() {
             .unwrap();
     }
     presenter.stop().unwrap();
+}
+
+/// The #197 fixture with the white cue bottom-centered. A 16:9 video in a
+/// 640-square output occupies rows 140..500. Test real libass rasterization,
+/// native capture and a separate Metal consumer of the wgpu export handle.
+#[test]
+#[ignore = "requires Metal and a bottom-aligned ERIKA_HEADLESS_SUBTITLE_FIXTURE"]
+fn full_canvas_subtitles_switch_while_paused_and_reach_exported_letterbox() {
+    use erika::SubtitleLayout;
+    let fixture = std::env::var("ERIKA_HEADLESS_SUBTITLE_FIXTURE").unwrap();
+    let white_bounds = |rgba: &[u8]| {
+        let mut rows = rgba
+            .chunks_exact(640 * 4)
+            .enumerate()
+            .filter_map(|(row, line)| {
+                line.chunks_exact(4)
+                    .any(|p| p[0] > 200 && p[1] > 200 && p[2] > 200)
+                    .then_some(row)
+            });
+        let top = rows.next().expect("no white subtitle pixels");
+        (top, rows.next_back().unwrap_or(top))
+    };
+    for backend in [
+        RendererBackendPreference::PlatformNative,
+        RendererBackendPreference::WgpuFallback,
+    ] {
+        let mut config = PresenterConfig::default();
+        config.player.renderer = backend;
+        config.player.playback.video_decode = VideoDecodePreference::Software;
+        let mut presenter = PresenterRuntime::new(config).unwrap();
+        presenter.open(MediaRequest::new(fixture.clone())).unwrap();
+        let id = presenter
+            .tracks()
+            .into_iter()
+            .find(|track| track.kind == TrackKind::Subtitle)
+            .unwrap()
+            .id;
+        presenter.select_subtitle_track(Some(id)).unwrap();
+        presenter.play().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while presenter.runtime_snapshot().media_time < Duration::from_millis(500) {
+            assert!(Instant::now() < deadline);
+            presenter.capture_frame_rgba(640, 640).unwrap();
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        presenter.pause().unwrap();
+        assert_eq!(presenter.subtitle_layout(), SubtitleLayout::Picture);
+        let mut previous = None;
+        for layout in [
+            SubtitleLayout::Picture,
+            SubtitleLayout::Output,
+            SubtitleLayout::Picture,
+        ] {
+            presenter.set_subtitle_layout(layout).unwrap();
+            let rgba = presenter.capture_frame_rgba(640, 640).unwrap().unwrap();
+            let bounds = white_bounds(&rgba);
+            eprintln!("{backend:?} {layout:?} subtitle rows {bounds:?}");
+            match layout {
+                SubtitleLayout::Picture => {
+                    assert!(bounds.0 >= 140 && bounds.1 < 500);
+                    if let Some(first) = previous {
+                        assert_eq!(bounds, first);
+                    }
+                    previous = Some(bounds);
+                }
+                SubtitleLayout::Output => assert!(bounds.0 >= 500 && bounds.1 < 640),
+            }
+            if backend == RendererBackendPreference::WgpuFallback {
+                let frame = presenter
+                    .export_frame_texture(640, 640, 1.)
+                    .unwrap()
+                    .unwrap();
+                let (_, pixels) = read_export(&frame, (640, 640));
+                assert_eq!(white_bounds(&pixels), bounds);
+            }
+        }
+        presenter.stop().unwrap();
+    }
 }

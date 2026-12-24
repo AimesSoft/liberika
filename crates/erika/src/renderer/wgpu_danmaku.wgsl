@@ -14,7 +14,7 @@ struct Uniforms {
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
     @location(0) pixel: vec2<f32>,
-    @location(1) @interpolate(flat) glyph_range: vec2<u32>,
+    @location(1) @interpolate(flat) glyph_span: vec3<u32>,
     @location(2) @interpolate(flat) opacity: f32,
 };
 
@@ -32,14 +32,16 @@ fn danmaku_vertex(
         pixel.x / max(uniforms.viewport.x, 1.0) * 2.0 - 1.0,
         1.0 - pixel.y / max(uniforms.viewport.y, 1.0) * 2.0,
     );
-    return VertexOut(vec4<f32>(ndc, 0.0, 1.0), pixel, glyph_range, opacity);
+    // Strip vertices share the first glyph's texture coordinates. A complete
+    // six-texel record always fits on one row, even in a partially filled texture.
+    let start = glyph_range.x * 6u;
+    let row = start / uniforms.glyph_width;
+    let span = vec3<u32>(start - row * uniforms.glyph_width, row, glyph_range.y);
+    return VertexOut(vec4<f32>(ndc, 0.0, 1.0), pixel, span, opacity);
 }
 
-fn glyph_field(glyph: u32, field: u32) -> vec4<f32> {
-    let index = glyph * 6u + field;
-    return textureLoad(glyph_data, vec2<i32>(
-        i32(index % uniforms.glyph_width), i32(index / uniforms.glyph_width),
-    ), 0);
+fn glyph_field(origin: vec2<i32>, field: i32) -> vec4<f32> {
+    return textureLoad(glyph_data, origin + vec2<i32>(field, 0), 0);
 }
 
 fn coverage(mask: texture_2d<f32>, pixel: vec2<f32>, rect: vec4<f32>, uv: vec4<f32>) -> f32 {
@@ -54,9 +56,7 @@ fn coverage(mask: texture_2d<f32>, pixel: vec2<f32>, rect: vec4<f32>, uv: vec4<f
 }
 
 fn over(color: vec4<f32>, mask: f32, below: vec4<f32>) -> vec4<f32> {
-    // Keep identical to wgpu_overlay.wgsl, not Metal's EDR color transform.
-    let rgb = select(color.rgb, pow(max(color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)),
-        uniforms.output_encoding == 1u);
+    let rgb = ui_rgb(color.rgb, uniforms.output_encoding);
     let alpha = color.a * mask;
     return vec4<f32>(rgb * alpha, alpha) + below * (1.0 - alpha);
 }
@@ -66,15 +66,19 @@ fn danmaku_fragment(in: VertexOut) -> @location(0) vec4<f32> {
     var fill = vec4<f32>(0.0);
     var outline = vec4<f32>(0.0);
     var shadow = vec4<f32>(0.0);
-    let end = in.glyph_range.x + in.glyph_range.y;
-    for (var glyph = in.glyph_range.x; glyph < end; glyph += 1u) {
-        let rect = glyph_field(glyph, 0u);
-        let uv = glyph_field(glyph, 1u);
-        let offset = glyph_field(glyph, 5u).xy;
-        fill = over(glyph_field(glyph, 2u), coverage(fill_texture, in.pixel, rect, uv), fill);
-        outline = over(glyph_field(glyph, 3u), coverage(outline_texture, in.pixel, rect, uv), outline);
-        shadow = over(glyph_field(glyph, 4u), coverage(outline_texture, in.pixel,
+    var origin = vec2<i32>(in.glyph_span.xy);
+    for (var i = 0u; i < in.glyph_span.z; i += 1u) {
+        let rect = glyph_field(origin, 0);
+        let uv = glyph_field(origin, 1);
+        let offset = glyph_field(origin, 5).xy;
+        fill = over(glyph_field(origin, 2), coverage(fill_texture, in.pixel, rect, uv), fill);
+        outline = over(glyph_field(origin, 3), coverage(outline_texture, in.pixel, rect, uv), outline);
+        shadow = over(glyph_field(origin, 4), coverage(outline_texture, in.pixel,
             vec4<f32>(rect.xy + offset, rect.zw), uv), shadow);
+        origin.x += 6;
+        if (origin.x == i32(uniforms.glyph_width)) {
+            origin = vec2<i32>(0, origin.y + 1);
+        }
     }
     let composed = fill + (outline + shadow * (1.0 - outline.a)) * (1.0 - fill.a);
     // The render target uses straight-alpha blending. Apply comment opacity only

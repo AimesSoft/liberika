@@ -1,5 +1,4 @@
 use std::ffi::c_void;
-use std::fmt;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 
@@ -28,87 +27,27 @@ impl AndroidNativeWindow {
         self.raw
     }
 
-    /// Verifies the dataspace installed by Android Vulkan WSI for an FP16
-    /// extended-linear swapchain. API 28 symbols are resolved dynamically so
-    /// liberika still loads on its API 26 minimum; callers must fall back to SDR
-    /// when this verification is unavailable or fails.
-    pub(crate) fn ensure_scrgb_linear_data_space(
-        &self,
-    ) -> Result<AndroidDataSpaceVerification, AndroidDataSpaceError> {
-        let api = native_window_data_space_api().map_err(AndroidDataSpaceError::api_unavailable)?;
-        let before = unsafe { (api.get)(self.raw.as_ptr()) };
-        if before == ADATASPACE_SCRGB_LINEAR {
-            return Ok(AndroidDataSpaceVerification {
-                before,
-                after: before,
-                corrected: false,
-            });
-        }
-
-        let result = unsafe { (api.set)(self.raw.as_ptr(), ADATASPACE_SCRGB_LINEAR) };
-        if result != 0 {
-            return Err(AndroidDataSpaceError::verification_failed(format!(
-                "ANativeWindow_setBuffersDataSpace(SCRGB_LINEAR) failed with {result}; observed_before=0x{before:08x}"
-            )));
-        }
-        let after = unsafe { (api.get)(self.raw.as_ptr()) };
-        if after != ADATASPACE_SCRGB_LINEAR {
-            return Err(AndroidDataSpaceError::verification_failed(format!(
-                "ANativeWindow SCRGB_LINEAR readback mismatch: expected=0x{ADATASPACE_SCRGB_LINEAR:08x} observed_before=0x{before:08x} observed_after=0x{after:08x}"
-            )));
-        }
-        Ok(AndroidDataSpaceVerification {
-            before,
-            after,
-            corrected: true,
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AndroidDataSpaceErrorKind {
-    ApiUnavailable,
-    VerificationFailed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AndroidDataSpaceError {
-    pub(crate) kind: AndroidDataSpaceErrorKind,
-    message: String,
-}
-
-impl AndroidDataSpaceError {
-    fn api_unavailable(message: String) -> Self {
-        Self {
-            kind: AndroidDataSpaceErrorKind::ApiUnavailable,
-            message,
-        }
+    // Resolve the API 28 symbols dynamically. API 26/27 devices can still
+    // load the library and render the SDR fallback.
+    pub(crate) fn data_space(&self) -> Result<i32, String> {
+        let api = native_window_data_space_api()?;
+        // SAFETY: the window reference is held for the lifetime of self.
+        Ok(unsafe { (api.get)(self.raw.as_ptr()) })
     }
 
-    fn verification_failed(message: String) -> Self {
-        Self {
-            kind: AndroidDataSpaceErrorKind::VerificationFailed,
-            message,
+    pub(crate) fn set_data_space(&self, value: i32) -> Result<(), String> {
+        let api = native_window_data_space_api()?;
+        // SAFETY: the window reference is held for the lifetime of self.
+        let result = unsafe { (api.set)(self.raw.as_ptr(), value) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "ANativeWindow_setBuffersDataSpace(0x{value:08x}) failed with {result}"
+            ))
         }
     }
 }
-
-impl fmt::Display for AndroidDataSpaceError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for AndroidDataSpaceError {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AndroidDataSpaceVerification {
-    pub(crate) before: i32,
-    pub(crate) after: i32,
-    pub(crate) corrected: bool,
-}
-
-pub(crate) const ADATASPACE_SCRGB_LINEAR: i32 = 0x1841_0000;
 
 type SetBuffersDataSpace = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type GetBuffersDataSpace = unsafe extern "C" fn(*mut c_void) -> i32;

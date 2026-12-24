@@ -314,18 +314,16 @@ fn selected(mode: Mode) -> bool {
 struct BenchmarkLock(std::path::PathBuf);
 impl BenchmarkLock {
     fn acquire() -> Self {
-        let path = std::path::PathBuf::from(if cfg!(target_os = "windows") {
-            r"C:\Users\rgliang\erika-sr\_gpu.lock"
-        } else if std::path::Path::new("/dev/dxg").exists() {
-            "/mnt/c/Users/rgliang/erika-sr/_gpu.lock"
-        } else {
-            "/tmp/sr/gpu.lock"
-        });
+        let path = std::env::var_os("ERIKA_WGPU_SR_TUNE_LOCK")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("erika-sr-gpu.lock"));
+        let deadline = Instant::now() + std::time::Duration::from_secs(120);
         loop {
             match std::fs::create_dir(&path) {
                 Ok(()) => break,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    std::thread::sleep(std::time::Duration::from_secs(5))
+                    assert!(Instant::now() < deadline, "GPU lock {path:?} is still held");
+                    std::thread::sleep(std::time::Duration::from_millis(100))
                 }
                 Err(e) => panic!("GPU lock {path:?}: {e}"),
             }
@@ -945,16 +943,6 @@ fn autotuner_installs_between_submissions_and_reuses_cache() {
     let Some((a, d, q)) = gpu() else {
         return;
     };
-    let path = if cfg!(target_os = "windows") {
-        r"C:\Users\rgliang\erika-sr\_gpu.lock"
-    } else if std::path::Path::new("/dev/dxg").exists() {
-        "/mnt/c/Users/rgliang/erika-sr/_gpu.lock"
-    } else {
-        "/tmp/sr/gpu.lock"
-    };
-    unsafe {
-        std::env::set_var("ERIKA_WGPU_SR_TUNE_LOCK", path);
-    }
     let m = custom();
     let p = reference::test_pattern(17, 11, 31);
     let (t, luma) = upload(&d, &q, &p, 17, 11, 0);
@@ -1011,10 +999,122 @@ fn autotuner_installs_between_submissions_and_reuses_cache() {
             &expected,
         );
         assert!(!sr.is_tuning());
+
+        // Measure just the CPU path used by repeated display ticks after the
+        // renderer has committed a tuned output for a stationary video image.
+        submit(
+            &mut sr,
+            &d,
+            &q,
+            &view,
+            0,
+            17,
+            11,
+            [34, 22],
+            LumaRange::Limited,
+            Some(1),
+        );
+        let mut encoder = d.create_command_encoder(&Default::default());
+        let start = Instant::now();
+        const TICKS: u32 = 100_000;
+        for _ in 0..TICKS {
+            let hit = sr
+                .encode(
+                    &d,
+                    &q,
+                    &mut encoder,
+                    input(&view, 0),
+                    17,
+                    11,
+                    [34, 22],
+                    LumaRange::Limited,
+                    Some(1),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(hit.cache_hit);
+            sr.commit_encoded_output(&hit).unwrap();
+        }
+        eprintln!(
+            "tuned output reuse={reuse} ns/tick={:.1}",
+            start.elapsed().as_nanos() as f64 / f64::from(TICKS)
+        );
+        assert!(!sr.is_tuning());
     }
-    unsafe {
-        std::env::remove_var("ERIKA_WGPU_SR_TUNE_LOCK");
+
+    // The same model, adapter and video with a smaller memory allowance
+    // must not import the previous renderer's budget.
+    let budget = 8 << 20;
+    let mut sr = WgpuSr::new_with_config(
+        &a,
+        &d,
+        Config {
+            autotune: true,
+            budget,
+            bounds_checks: true,
+            ..test_adapter_config(&a)
+        },
+    );
+    sr.set_custom_model(&d, Some(m));
+    sr.set_mode(&d, Mode::Custom).unwrap();
+    sr.wait_ready().unwrap();
+    submit(
+        &mut sr,
+        &d,
+        &q,
+        &view,
+        0,
+        17,
+        11,
+        [34, 22],
+        LumaRange::Limited,
+        None,
+    );
+    assert!(sr.is_tuning());
+    let deadline = Instant::now() + std::time::Duration::from_secs(120);
+    while sr.is_tuning() {
+        sr.poll_build();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
+    assert_eq!(sr.selected_config().budget, budget);
+    assert!(sr.selected_config().bounds_checks);
+    let out = submit(
+        &mut sr,
+        &d,
+        &q,
+        &view,
+        0,
+        17,
+        11,
+        [3840, 2160],
+        LumaRange::Limited,
+        Some(2),
+    );
+    compare("tuner budget", &read(&d, &q, &out), &expected);
+    assert!(
+        !sr.is_tuning(),
+        "the network output size is independent of the viewport"
+    );
+    let (t10, _) = upload(&d, &q, &p, 17, 11, 2);
+    let view10 = t10.create_view(&Default::default());
+    submit(
+        &mut sr,
+        &d,
+        &q,
+        &view10,
+        2,
+        17,
+        11,
+        [34, 22],
+        LumaRange::Limited,
+        Some(3),
+    );
+    assert!(sr.is_tuning(), "packed P010 needs its own sample");
+    sr.set_mode(&d, Mode::Off).unwrap();
+    assert!(!sr.is_tuning());
+    sr.poll_build();
+    assert_eq!(sr.status(), Status::Off);
 }
 
 #[test]

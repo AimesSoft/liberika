@@ -17,7 +17,8 @@ pub enum OutputMode {
     ExtendedLinear {
         headroom: f32,
     },
-    /// Selects SDR or Apple EDR from the decoded source color state. The
+    /// Selects the native HDR encoding supported by the display (Apple EDR,
+    /// Android HDR10 or Linux scRGB) for HDR video. The
     /// renderer starts with an 8-bit SDR surface and promotes it only for a
     /// genuine HDR source (PQ, HLG, or HDR luminance metadata).
     Auto {
@@ -197,6 +198,9 @@ pub enum OutputFallbackReason {
     ScrgbDataSpaceVerificationFailed = 6,
     SurfaceConfigureFailed = 7,
     LegacyAppleEdrUnsupported = 8,
+    Hdr10SurfaceFormatUnavailable = 9,
+    Bt2020PqDataSpaceVerificationFailed = 10,
+    Hdr10OpaqueSurfaceRequired = 11,
 }
 
 impl OutputFallbackReason {
@@ -210,6 +214,9 @@ impl OutputFallbackReason {
             6 => Self::ScrgbDataSpaceVerificationFailed,
             7 => Self::SurfaceConfigureFailed,
             8 => Self::LegacyAppleEdrUnsupported,
+            9 => Self::Hdr10SurfaceFormatUnavailable,
+            10 => Self::Bt2020PqDataSpaceVerificationFailed,
+            11 => Self::Hdr10OpaqueSurfaceRequired,
             _ => Self::None,
         }
     }
@@ -225,6 +232,9 @@ impl OutputFallbackReason {
             Self::ScrgbDataSpaceVerificationFailed => "scrgb_dataspace_verification_failed",
             Self::SurfaceConfigureFailed => "surface_configure_failed",
             Self::LegacyAppleEdrUnsupported => "legacy_apple_edr_unsupported",
+            Self::Hdr10SurfaceFormatUnavailable => "hdr10_surface_format_unavailable",
+            Self::Bt2020PqDataSpaceVerificationFailed => "bt2020_pq_dataspace_verification_failed",
+            Self::Hdr10OpaqueSurfaceRequired => "hdr10_opaque_surface_required",
         }
     }
 }
@@ -574,6 +584,21 @@ mod tests {
                 OutputFallbackReason::LegacyAppleEdrUnsupported,
                 8,
                 "legacy_apple_edr_unsupported",
+            ),
+            (
+                OutputFallbackReason::Hdr10SurfaceFormatUnavailable,
+                9,
+                "hdr10_surface_format_unavailable",
+            ),
+            (
+                OutputFallbackReason::Bt2020PqDataSpaceVerificationFailed,
+                10,
+                "bt2020_pq_dataspace_verification_failed",
+            ),
+            (
+                OutputFallbackReason::Hdr10OpaqueSurfaceRequired,
+                11,
+                "hdr10_opaque_surface_required",
             ),
         ];
 

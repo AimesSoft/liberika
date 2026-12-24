@@ -295,8 +295,8 @@ fn d3d11_danmaku_loads_glyph_texture_rows_on_feature_level_10() {
             ._texture
             .GetDesc(&mut desc);
     }
-    assert!(desc.Height > 1);
-    assert!(desc.Width <= 8192);
+    assert_eq!(desc.Height, 2);
+    assert_eq!(desc.Width, 701 * 6);
     gpu.clear([0.0, 0.0, 0.0, 1.0]);
     gpu.renderer
         .state

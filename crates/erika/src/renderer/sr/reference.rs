@@ -10,7 +10,7 @@ use super::model::{
 };
 
 /// Range of the luma handed to the upscaler.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LumaRange {
     Full,
     /// 16..235 (8-bit) and its higher bit depth equivalents, normalized.

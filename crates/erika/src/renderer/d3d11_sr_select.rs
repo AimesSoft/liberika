@@ -18,6 +18,7 @@ use ::windows::Win32::Graphics::Direct3D11::{
 };
 
 use crate::core::{LumaUpscalerBackendStatus, PlayerError, Result};
+use crate::renderer::build_worker::BuildWorker;
 use crate::renderer::d3d11_sr::{D3d11SrEngine, UpscaledLuma};
 use crate::renderer::pipeline::LumaUpscalerMode;
 use crate::renderer::sr::model::SrModel;
@@ -77,6 +78,7 @@ struct PreparedSet {
 }
 
 pub(crate) struct D3d11Upscaler {
+    setup: BuildWorker,
     scalar: D3d11SrEngine,
     factory: AcceleratorFactory,
     accelerators: Option<Vec<Box<dyn SrAccelerator>>>,
@@ -99,6 +101,7 @@ pub(crate) struct D3d11Upscaler {
 impl D3d11Upscaler {
     pub(crate) fn new(factory: AcceleratorFactory) -> Self {
         Self {
+            setup: BuildWorker::new("erika-sr-accelerators"),
             scalar: D3d11SrEngine::default(),
             factory,
             accelerators: None,
@@ -174,7 +177,8 @@ impl D3d11Upscaler {
         device: &ID3D11Device,
         mode: LumaUpscalerMode,
     ) -> Result<()> {
-        // A pending job holds accelerators of the old device; drop it.
+        // A pending job holds accelerators of the old device.
+        self.setup.cancel();
         self.pending = None;
         self.accelerators = None;
         self.created = false;
@@ -359,44 +363,41 @@ impl D3d11Upscaler {
         let factory = self.factory;
         let device = device.clone();
         let job_model = model.clone();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("erika-sr-accelerators".to_string())
-            .spawn(move || {
-                let mut unavailable = Vec::new();
-                let mut accelerators = existing.unwrap_or_default();
-                if create {
-                    for candidate in factory(&device) {
-                        match candidate {
-                            Ok(accelerator) => accelerators.push(accelerator),
-                            Err(reason) => unavailable.push(reason),
-                        }
+        let spawned = self.setup.submit(move |cancel| {
+            let mut unavailable = Vec::new();
+            let mut accelerators = existing.unwrap_or_default();
+            if create {
+                for candidate in factory(&device) {
+                    match candidate {
+                        Ok(accelerator) => accelerators.push(accelerator),
+                        Err(reason) => unavailable.push(reason),
                     }
                 }
-                let accepted = accelerators
-                    .iter_mut()
-                    .map(|accelerator| {
-                        if !accelerator.supports(&job_model) {
-                            return false;
+            }
+            let accepted = accelerators
+                .iter_mut()
+                .map(|accelerator| {
+                    if cancel.cancelled() || !accelerator.supports(&job_model) {
+                        return false;
+                    }
+                    match accelerator.prepare(job_model.clone()) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            unavailable.push(format!("{}: {error}", accelerator.label()));
+                            false
                         }
-                        match accelerator.prepare(job_model.clone()) {
-                            Ok(()) => true,
-                            Err(error) => {
-                                unavailable.push(format!("{}: {error}", accelerator.label()));
-                                false
-                            }
-                        }
-                    })
-                    .collect();
-                let _ = sender.send(PreparedSet {
-                    model: job_model,
-                    accelerators,
-                    accepted,
-                    unavailable,
-                });
-            });
+                    }
+                })
+                .collect();
+            PreparedSet {
+                model: job_model,
+                accelerators,
+                accepted,
+                unavailable,
+            }
+        });
         match spawned {
-            Ok(_) => self.pending = Some(receiver),
+            Ok(receiver) => self.pending = Some(receiver),
             Err(error) => {
                 self.unavailable
                     .push(format!("cannot spawn accelerator setup: {error}"));
