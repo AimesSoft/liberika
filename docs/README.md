@@ -36,6 +36,7 @@ Linux 预编译包、mode 7 弹幕和 dma-buf 输出见[更新日志](../CHANGEL
 | 主题 / Topic | 中文 | English | 日本語 |
 |---|---|---|---|
 | 架构 / Architecture | [架构总览](architecture.zh.md) | [Architecture](architecture.md) | [アーキテクチャ](architecture.ja.md) |
+| 显示输出与字幕 / Rendering | [输出、色调映射与字幕](rendering.zh.md) | [Rendering guide](rendering.md) | [レンダリングガイド](rendering.ja.md) |
 | 弹幕 / Danmaku | [弹幕架构](danmaku_architecture.md) | [Danmaku](danmaku_architecture.en.md) | [弾幕](danmaku_architecture.ja.md) |
 | Dolby Vision / HDR 色彩处理 | [HDR 映射](dolby-vision.zh.md) | [HDR mapping](dolby-vision.md) | [HDR マッピング](dolby-vision.ja.md) |
 | WSL D3D12 GPU 帧复制（实验性） | [GPU 帧复制](wsl-gpu-copy.zh.md) | [GPU-copy bridge](wsl-gpu-copy.md) | [GPU コピー](wsl-gpu-copy.ja.md) |
@@ -53,6 +54,8 @@ Linux 预编译包、mode 7 弹幕和 dma-buf 输出见[更新日志](../CHANGEL
 
 [investigations/](investigations/README.md) 保存问题排查、性能实验与特定环境的验证记录，
 并标明其时间和代码基线。它们用于追踪实现依据；当前安装、接口和发布步骤由上面的指南维护。
+
+- [2026-12-25 · 播放与渲染验证](investigations/2026-12-25-playback-performance.md)
 
 ## 文档维护
 

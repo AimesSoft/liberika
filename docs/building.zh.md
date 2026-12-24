@@ -351,21 +351,30 @@ cargo test --workspace               # 单元 + 集成测试
 - Android:每 ABI 一个 `liberika_capi.so` 与匹配的 NDK
   `libc++_shared.so`;同时保留 `liberika_capi.a` 供原生嵌入方使用。
 
-Android FFmpeg 明确保留 H.264、HEVC、MPEG-2、MPEG-4、VP8、VP9、AV1 的
-MediaCodec decoder。主路径让 MediaCodec 输出软件可读 YUV,继续复用共享 wgpu 上传、
-字幕、弹幕和截图合成。这是“硬解 + CPU upload”,不是 Surface 零拷贝,统计与日志必须
-如实区分。AV1 MediaCodec 无法打开或解码失败时,软件路径会显式选择 FFmpeg 的
-`libdav1d` decoder。`xtask` 为所有目标(包括 Windows 与 OpenHarmony)从源码构建 dav1d 1.5.1,同时支持
-8-bit 与高位深;32 位 x86 为保证 PIC 安全会禁用汇编。
+Android 的 FFmpeg 启用 H.264、HEVC、MPEG-2、MPEG-4、VP8、VP9 和 AV1 MediaCodec 解码器。
+设备支持时，Vulkan 通过 AHardwareBuffer 导入 Surface 帧。ByteBuffer 输出走 CPU 上传，统计单独记录。
+H.264 MediaCodec 路径将长度前缀转换为四字节起始码，通用码流过滤器保留原有默认行为。
+AV1 软解使用 dav1d 1.5.1，支持 8 位与高位深。32 位 Android x86 为满足 PIC 要求禁用汇编。
+在 ARM64 上，内置 FFmpeg 和 dav1d 只在基础 SVE 可用时选择 SVE2。
+
+### 运行 Android 内核测试
+
+在 Linux 或 macOS 上安装对应的 Rust 目标，设置 `ANDROID_NDK_HOME`，把 `adb` 加入 PATH。
+有多台设备时通过 `ANDROID_SERIAL` 选择。脚本构建依赖，将 Rust 测试程序和素材放入设备临时目录，
+退出时清理该目录。可传入 Rust 测试过滤条件。
+
+```sh
+python3 scripts/check_android.py renderer::wgpu::
+python3 scripts/check_android.py
+```
 
 ### 验证 Android 输出协商
 
-Android 可选的高 headroom 模式是 `ExtendedLinear`，实现为 FP16 extended-linear
-scRGB；它不是 HDR10/PQ，也不会输出 HDR10 metadata。SDR 使用普通 `TextureView`；请求
-extended-linear 时使用由 Flutter Hybrid Composition 承载的 `SurfaceView`。真正激活还要求
-HDR 显示器、Vulkan、wgpu surface capabilities 包含 `Rgba16Float`，并在 configure 后成功
-回读 `ADATASPACE_SCRGB_LINEAR`（`406913024`、`0x18410000`）。最低版本仍是 API 26，
-但 API 26/27 没有 native-window dataspace API，因此会以原因 `5` 明确回退 SDR。
+HDR10 自动选择和 SDR 回退的验证步骤见[渲染指南](rendering.zh.md)。
+SDR 使用 `TextureView`。对于不透明视频，`Auto` 和 `ExtendedLinear` 通过 Flutter Hybrid Composition
+使用 `SurfaceView`。`ExtendedLinear` 需要 HDR 显示器、Vulkan `Rgba16Float` 表面，以及成功回读的
+`ADATASPACE_SCRGB_LINEAR`（`406913024`、`0x18410000`）。API 26/27 缺少原生窗口 dataspace API，
+因此以原因 `5` 回退 SDR。
 
 Flutter harness 应调用 `getOutputStatus()`，原生 harness 应调用
 `erika_presenter_get_output_status()`；不能只根据请求模式判断实际输出。在非 HDR

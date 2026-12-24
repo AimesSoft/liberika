@@ -8,6 +8,21 @@
 
 - The wgpu, D3D11 and Metal shaders skip the costly IPT round trip for SDR video with matching source and output primaries. Cross-gamut conversion is preserved.
 - Metal, D3D11 and wgpu reuse the HDR-to-SDR video image across display ticks. Subtitles, danmaku and post-processing still update on every tick (#303).
+- Added an optional 65³ wgpu tone-mapping table and adaptive reuse of the clean video image. Shared gamut generation now coalesces identical requests.
+- Android `Auto` can present opaque HDR video as HDR10 through Vulkan. SDR remains the default. Android and OpenHarmony reuse private Vulkan conversion targets.
+- Added `setSubtitleLayout` for placing subtitles relative to the full output, including black bars (#313). wgpu caches subtitle images and batches mask and emoji draws.
+- Native wgpu now reuses software upload buffers, specializes common SDR draws and delivers Linux Flutter pixels directly from the readback buffer.
+- Software playback on Metal, D3D11 and wgpu preserves up to ten bits for supported 4:2:2, 4:4:4 and high-depth RGB sources. HDR10 scene measurements now average PQ codes directly.
+- Reuse libass text state and bitmap subtitle textures. Open-ended text avoids rebuilding a script on every tick. Metal and D3D11 refresh changed pixels independently of placement.
+- Fixed Android H.264 MediaCodec startup stalls and ARM64 AV1 software decoding on devices reporting SVE2 without SVE. Rebuild bundled dependencies with `xtask deps build`. See the [rendering guide](docs/rendering.md).
+
+### Playback
+
+- Keep local and Android file handles open for positional reads. Cached HTTP and in-memory subtitle reads can borrow data. Preserve the FFmpeg seek buffer on short reads, EOF and interruption.
+- Speed up indexed subtitle seeks and restore long bitmap displays, including palette updates that refer to earlier objects.
+- Android and HarmonyOS now share audio callbacks, rate conversion and recovery. Bulk PCM transfers reduce queue overhead and keep timestamps independent of callback size.
+- Native audio delivery and clock feedback continue between display ticks. Audio-only and background playback start without a video frame. Natural completion waits for the final PCM, including short clips and SoundTouch tails at non-unit speeds.
+- Linux retries a lost PulseAudio connection up to five times, preserving queued audio and pause state.
 
 ### HTTP sources
 
@@ -18,10 +33,20 @@
 
 ### Danmaku
 
+- Import XML and JSON one row at a time and convert typed plugin comments directly. Mode 7 supports multiline text, Z rotation, motion delays, quadratic ease-out and polyline paths with an independent opacity ramp. Filtering and merging preserve each animation.
+- Merge tracks by playback or capture window and refresh the background atlas when memory fonts change. Web accepts duplicate and large source IDs and skips out-of-range live timestamps.
+- Reuse danmaku timelines, atlases and on-screen glyphs. Include merge counts in layout, retain long animations across seeks and restore comments when re-enabled while paused in the browser.
 - Rust hosts can draw danmaku on their own display clock with `set_danmaku_composited(false)` and `danmaku_prepared()`. The presenter shares its layout window and keeps preparing glyphs. Explicit captures with danmaku still include enabled comments.
 
 ### Browser
 
+- Batch danmaku masks in WebGPU and WebGL2, reuse upload buffers and update active animations without rebuilding later comments.
+- Play embedded PGS, DVD and DVB bitmap subtitles. Reuse GPU textures for recurring ASS masks and update colors during fades.
+- Play embedded SubRip, WebVTT, UTF-8 and MP4 timed text. Use `track.subtitleSupported` to list usable subtitle tracks.
+- Play Annex B H.264 or HEVC and ADTS AAC from MPEG-TS when supported by WebCodecs. Native and browser demuxers share verified TS seek points.
+- Keep high-rate and video-only playback moving between statistics updates. Bound packet and picture queues and avoid extra seek preroll when embedded subtitles no longer need it.
+- Adapt H.264 transport streams for WebCodecs and reuse a canvas when WebGPU cannot copy a frame directly. Browser regression now also runs on Firefox and WebKit.
+- Keep preroll off screen during seeks and resume decoding as soon as there is room. PNG capture waits for a picture at the new position. `stats.presentedVideoTime` reports the displayed timestamp.
 - Playback-rate changes preserve pitch. The worker time-stretches audio with SoundTouch compiled into `media.wasm`, like the native backends, and audio no longer gaps at high rates (#306).
 
 ## 0.3.9 - 2026-12-09

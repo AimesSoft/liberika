@@ -36,7 +36,7 @@ The fourth layer is presentation. NipaPlay currently uses its own Flutter/Textur
 
 ## NipaPlay DFM+ I/O Contract
 
-The key NipaPlay DFM+ Rust API lives in `/Users/sakiko/Desktop/NipaPlay-Reload/rust/src/api/dfm_plus.rs`. It exposes a prepare + frame-query contract.
+The key NipaPlay DFM+ Rust API lives in `NipaPlay-Reload/rust/src/api/dfm_plus.rs`. It exposes a prepare + frame-query contract.
 
 Prepare takes normalized danmaku items plus viewport and user config. Key fields include `time_seconds`, `text`, `type_code`, `color_argb`, `is_me`, and collision-related `paint_width` / `paint_height`. Config includes `width`, `height`, `font_size`, `display_area`, `scroll_duration_seconds`, `allow_stacking`, `merge_danmaku`, `max_quantity`, `max_lines_per_type`, `track_gap_ratio`, `outline_width`, `block_words`.
 
@@ -50,7 +50,9 @@ This contract matters because DFM+'s power comes from preparing the full track o
 
 liberika already has a native danmaku path in these files:
 
-- `crates/erika/src/danmaku.rs`: public data model, parser, timeline, DFM adapter, frame layout, render plan, text rasterizer, glyph atlas.
+- `crates/erika/src/danmaku.rs` defines the model, rasterizer and render plans.
+- `danmaku/timeline.rs` owns tracks and timelines. `danmaku/timeline/window.rs` selects rows for playback and capture.
+- `presenter/danmaku_planner.rs` merges windows and prepares layouts on a worker thread.
 - `crates/erika/src/danmaku/dfm.rs`: adapter between liberika and the NipaPlay DFM+ prepare/frame-query contract.
 - `crates/erika/src/danmaku/dfm_core/*`: model, retainer, filters, measure, factory, timer, types migrated from NipaPlay DFM+.
 - `crates/erika/src/presenter.rs`: connects player media time, generation, viewport, and the danmaku engine.
@@ -65,44 +67,37 @@ The current data flow is:
 flowchart LR
   A["JSON / JSONL / Bilibili XML"] --> B["DanmakuTimeline per track"]
   B --> C["DanmakuSession tracks + offsets + enable state"]
-  C --> D["Active DanmakuTimeline"]
-  D --> E["DfmLayoutEngine"]
+  C --> D["DanmakuLayoutSource"]
+  D --> W["layout_window"]
+  W --> E["DfmLayoutEngine"]
   E --> F["dfm.rs adapter"]
   F --> G["dfm_core retainer + filters"]
   G --> H["DfmPreparedLayout"]
-  H --> I["DanmakuFrameLayout(media_time, generation)"]
-  I --> J["DanmakuRenderPlan glyph atlas + instances"]
+  H --> I["DanmakuFrameLayout for host queries"]
+  H --> M["DanmakuPresentation for playback"]
+  M --> J["DanmakuRenderPlan glyph atlas + instances"]
   J --> K["RenderFrameContext"]
-  K --> L["Metal / WGPU video + subtitle + danmaku composition"]
+  K --> L["Metal / wgpu / D3D11 video + subtitle + danmaku composition"]
 ```
 
 `dfm_core` is already a migrated version of NipaPlay DFM+ core, not a new algorithm written from scratch. The important boundary is that `DanmakuSession` is liberika's input session layer, while `dfm.rs` is the adapter that maps active timelines and `DanmakuLayoutConfig` into a DFM+ prepare request and back into liberika's `DanmakuFrameLayout`.
 
-### Mode 7 (advanced) comments
+### Import and mode 7 comments
 
-Bilibili mode 7 comments store a JSON array instead of plain text in `<d>`.
-`parse_bilibili_xml` extracts the display text, a linear path from `(x1,y1)` to
-`(x2,y2)`, a duration and an alpha ramp; both the 14-element new format and the
-7/5-element legacy formats are accepted. Plain-text mode 7 degrades to a fixed
-top comment, while code (8) and BAS (9) entries are dropped. JSON timelines
-accept the same payload in `content` when `type` is `"7"`.
+`danmaku/timeline/json.rs` reads JSON arrays and JSONL one row at a time. Object keys take precedence in the order `comments`, `danmaku`, `items`. `timeline/xml.rs` accepts XML fragments, CDATA, numeric references and predefined entities. Plugin comments enter the timeline directly. The C API borrows UTF-8 input for the duration of the call. The resulting timeline owns its text.
 
-`DanmakuItem.special` carries the animation into the DFM+ adapter. The layout
-scales coordinates to the viewport: fractions in `[0,1]` are treated as
-viewport ratios; absolute pixels use the historical player base selected by the
-comment's `date` (545x388 before 2013-11-10, 862x568 afterwards). Mode 7
-comments bypass collision tracks: `for_each_frame_item` interpolates their
-position over their own `[start,end)` lifetime and multiplies the alpha ramp
-into `DanmakuPlacedItem.opacity`, so no shader change is needed on any GPU
-backend. The frame look-behind window (`PreparedLayout.max_duration_seconds`)
-includes those custom durations. `zRotate` is parsed but not applied because
-the instanced renderers draw axis-aligned quads; source `/n` escapes are folded
-into spaces for the single-line glyph layout.
+A Bilibili mode 7 `<d>` element contains an array. JSON tracks accept `type` 7 with either a nested array or a JSON string in `content`. Five fields describe a stationary comment. The last two fields of the legacy seven-field form specify the endpoint. Plain mode 7 text becomes a top comment in XML only. Import skips code and BAS entries (8 and 9).
 
-Payloads with non-finite numbers are dropped, and durations are clamped to
-`[0.1, 60]` seconds. The look-behind window is shared by every item, so one
-malformed comment must not be able to widen it without bound; the same check
-runs again at layout time for hand-built `DanmakuSpecial` values.
+```xml
+<d p="0,7,25,16777215,1291190667,0,x,7">[10,20,"1-0.5",4,"A/nB",90,0,20,30,3000,500,true,"",1,"M120,50L220,50L220,250"]</d>
+```
+
+On the original 545×388 grid both lines turn 90° clockwise about their shared top left. The comment stays at (120, 50) for 500 ms and traverses the path in three seconds. It reaches (220, 50) at 1.5 s and (220, 250) at 3.5 s. Opacity drops from 1 to 0.5 over the full four seconds. The comment disappears at exactly 4 s.
+
+- Use `DanmakuTimeline::from_bilibili_xml` to retain the entire animation. The list returned by `parse_bilibili_xml` retains only the basic `DanmakuItem.special` fields. `special_motion(i)` looks up extra data by row within the timeline. This preserves distinct animations across duplicate IDs, equal timestamps, filtering and track merges.
+- `mode7.rs` clamps the lifetime to 0.1–60 seconds and samples `[start,end)`. At zero-based indices 9 and 10, motion duration and delay are in milliseconds. A zero at index 13 selects quadratic ease-out for straight lines. Index 14 optionally supplies an absolute `M/L` polyline. Layout assigns time by screen distance, and seeks use binary search to locate the segment. A malformed optional path falls back to the two endpoints.
+- Endpoints or paths with every coordinate in `[0,1]` use viewport ratios. Otherwise the source date selects a pixel grid of 545×388 before 2013-11-10 and 862×568 thereafter. Advanced comments bypass collision tracks.
+- `rotation.rs` turns outlines and color pictures at atlas preparation time with 0.01° resolution. Both `/n` and line breaks preserve blank lines. Y-axis perspective, per-comment fonts and stroke toggles are unsupported.
 
 ## Replacement Boundary
 
@@ -110,7 +105,7 @@ The part that should be replaced “as close as possible to the original DFM+ co
 
 Its input should stay aligned with NipaPlay DFM+: normalized items, viewport, font metrics, and user config. liberika may use its own Rust types, but field semantics should match NipaPlay: time, text, type_code, color, is_me, paint_width/paint_height, display_area, scroll_duration, allow_stacking, merge, max_quantity, max_lines, track_gap, outline, block_words, and so on.
 
-Before DFM+, liberika adds `DanmakuSession`. It does not participate in layout; it only prepares an active timeline that DFM+ can consume. Multiple tracks may be enabled at once, and per-track and global offsets are applied when building the active timeline. After merging, the session allocates unique layout item IDs for that content revision instead of packing host business IDs into layout identity. Consecutive planner windows carry both completed track assignments and rejection decisions forward; timeline/session content, viewport, or layout-config changes rebuild that planning history. Generation only gates current-frame output for the renderer.
+`DanmakuSession` stores each track’s visibility and offset. After an edit, the presenter hands read-only views of the enabled tracks to the worker. It binary-searches the original timelines and merges only the rows needed by the requested window. Global delay applies to imported tracks. Live comments keep their media time. Calling `active_timeline()` explicitly still produces the entire merged timeline.
 
 The output should also stay close to NipaPlay DFM+: prepared layout stores stable results, and frame query returns only the visible items and their positions for the current media time. liberika can then map `item_index` to text, colors, font size, outline, and so on to build `DanmakuFrameLayout` and `DanmakuRenderPlan`.
 
@@ -167,6 +162,28 @@ The renderer gates out mismatched danmaku plans. Both Metal and WGPU require the
 
 This means danmaku position is not just “frozen while paused.” At any moment it is driven by the video media timeline. While playback advances, scrolling danmaku move continuously with media time; during pause, media time stays unchanged so positions stay fixed; after seek, the new media time is queried directly, and the old plan is discarded because the generation no longer matches.
 
+### Playback windows and draw reuse
+
+Cloning a `DanmakuTimeline` or taking a contiguous window shares the sorted comments. Editing a view detaches only the comments it contains. Native playback, capture and the browser use `layout_window` to include enough history for both scrolling and fixed comments. A separate index picks up earlier mode 7 animations still running at the start of the window. Measuring the final text after filtering and merging includes the count suffix in centering, collision checks and scroll speed.
+
+Layout IDs follow the same track order and row positions as a full merge. Rows shifted before zero consume no IDs. Ties keep their original order. Web assigns IDs as tracks are mounted, so appending rows preserves existing IDs. Large or duplicate source IDs cannot join unrelated paint groups.
+
+The native worker keeps one pending request and one completed window. Settings travel with the loaded fonts, so changing only the in-memory font selection refreshes the atlas too. The presenter validates generation, viewport and time before applying the latest colors and opacity to a new window.
+
+`DfmPreparedLayout` freezes both mask and color atlases. `DanmakuPresentation` in `danmaku/presentation.rs` tracks draw order by index in that window. An unchanged window, media time, generation, font scale and viewport reuse the previous plan. As time advances, scrolling comments update their X positions from absolute media time and fixed comments stay put. Mode 7 animations update their own instances in place. Membership changes and transitions to or from zero opacity rebuild the suffix starting at the affected comment. Paint edits, font changes and window replacement invalidate the cached plan.
+
+Native renderers use `renderer/danmaku_batch.rs` to divide a comment into disjoint strips. The first and last glyph positions suggest a sweep along X or Y so vertical runs can also query nearby glyphs. When the two edge lists on that axis are each sorted, merging them yields the strips directly. Other layouts use a general sweep. wgpu and D3D11 use six RGBA32Float texels per glyph and balance the rows so only the last row needs padding.
+
+WebGPU and WebGL2 share `danmaku_batch.js`. Each 80-byte instance covers disjoint columns or rows of pixels. Normal horizontal runs use a boundary every four glyphs. Longer rotated, wrapped or unordered runs are divided along a visible axis. Each strip retains the first and last relevant indices and the bounds of the touching glyphs, including shadows. Text masks use one instanced draw and color emoji use a separate draw.
+
+The worker reads the geometry arrays from `WebDanmaku.frameForRenderer()` and uploads them synchronously. JavaScript owns their storage, which survives WASM memory growth. The next call may overwrite the arrays. Use `frame()` to keep an independent geometry snapshot. Both methods return incremental atlas updates by version.
+
+`bench_danmaku_track_edits` uses two tracks with 50,000 comments in total. It measures time to submit and receive a layout after changing the delay or sending a comment. Other tests cover window preparation, frame updates, CPU batching and 4K offscreen drawing. GPU timings include upload and completion waits, excluding video decoding and display.
+
+```sh
+cargo test --locked --release -p erika --features wgpu --lib bench_danmaku_ -- --ignored --nocapture --test-threads=1
+```
+
 ## Fonts, Measurement, and Glyph Atlas
 
 DFM+ collision results depend on text width and height. If measurement and actual drawing use different font metrics, lane allocation will diverge from the final image. For that reason liberika keeps `DanmakuTextRasterizer` inside the layout engine: prepare measures text with the same font set, and render-plan generation uses the same glyph rasterization / atlas data.
@@ -177,7 +194,7 @@ liberika's render plan does not pack the whole danmaku line into a single bitmap
 
 The atlas contains separate fill and outline alpha masks; the outline includes the dilated glyph interior. Its version, size, and stride determine GPU texture reuse, avoiding needless full-atlas uploads.
 
-Metal, D3D11, and WGPU share `renderer/danmaku_batch.rs` to partition each comment into disjoint vertical strips. Each fragment accumulates the neighboring glyphs into separate premultiplied fill, outline, and shadow layers, composites them, and applies comment opacity once. Adjacent glyphs share this composition; different comments still overlap in their original order. This prevents translucent white text from showing its own black outline, without per-comment render targets or extra passes. Existing SDR and linear HDR/EDR color conversions remain unchanged. Shared GPU pixel assertions cover SDR/floating-point targets, 1×/2× glyphs, opacity, outlines, shadows, antialiasing, transparent targets, and moving overlap boundaries. D3D11/WGPU use instanced vertices and an RGBA32Float glyph-data texture, without fragment storage buffers, float filtering, or Shader Model 5 requirements. Color emoji retain their separate picture path.
+Metal, D3D11, and WGPU share `renderer/danmaku_batch.rs` to partition each comment into disjoint strips. Each fragment accumulates the neighboring glyphs into separate premultiplied fill, outline, and shadow layers, composites them, and applies comment opacity once. Adjacent glyphs share this composition; different comments still overlap in their original order. This prevents translucent white text from showing its own black outline, without per-comment render targets or extra passes. Existing SDR and linear HDR/EDR color conversions remain unchanged. Shared GPU pixel assertions cover SDR/floating-point targets, 1×/2× glyphs, opacity, outlines, shadows, antialiasing, transparent targets, and moving overlap boundaries. D3D11/WGPU use instanced vertices and an RGBA32Float glyph-data texture, without fragment storage buffers, float filtering, or Shader Model 5 requirements. Color emoji retain their separate picture path.
 
 ## Renderer Composition Point
 

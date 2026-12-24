@@ -160,9 +160,24 @@ CXXFLAGS_aarch64_unknown_linux_gnu = "-fPIC"
 
 `erika_presenter_attach_wgpu_surface` では、`XlibWindow` に X11 の `Window` ID と `Display*`、`WaylandSurface` に `wl_surface*` と `wl_display*` を渡します。ポインタは `uintptr_t` を経由して `uint64_t` にキャストします。detach または presenter の破棄が完了するまで、両方のホスト所有ハンドルを有効に保ってください。ウィンドウのイベントループスレッドで attach / render / resize / detach を行い、presenter ごとの呼び出しを直列化し、表示フレームごとに `render_tick` を実行します。幅と高さは物理ピクセル、scale は独立した DPI 係数です。`.so` 依存関係は rpath または `LD_LIBRARY_PATH` で解決し、`ldd` で確認します。
 
-通常の Cargo ビルドは既定でシステムの FFmpeg 共有ライブラリと、静的 PIC の**パッチ適用済み libass 0.17.5**、システムのフォントライブラリを使います。スクリプトは SHA256 を検証し、liberika のメモリフォントの順序付きフォールバックパッチを適用します。標準 libass は代替できません。手動ビルドでは `ERIKA_LIBASS_DIR` に同等のパッチ済み prefix、`ERIKA_FFMPEG_DIR` に静的 FFmpeg prefix を指定できます。統一パッケージ入口はこれらの上書きを拒否し、`ERIKA_LINUX_DEPENDENCIES=bundled|system` に対応する依存と環境を準備します。両モードの環境を混在させないでください。クロスコンパイルと musl は対象外です。外部 FFmpeg のコーデックとライセンスはその構成に依存し、`ERIKA_NATIVE_PROFILE=lgpl` は変更しません。PulseAudio 切断時はエラーを報告し、自動再接続は未実装です。
+通常の Cargo ビルドは既定でシステムの FFmpeg 共有ライブラリと、静的 PIC の**パッチ適用済み libass 0.17.5**、システムのフォントライブラリを使います。スクリプトは SHA256 を検証し、liberika のメモリフォントの順序付きフォールバックパッチを適用します。標準 libass は代替できません。手動ビルドでは `ERIKA_LIBASS_DIR` に同等のパッチ済み prefix、`ERIKA_FFMPEG_DIR` に静的 FFmpeg prefix を指定できます。統一パッケージ入口はこれらの上書きを拒否し、`ERIKA_LINUX_DEPENDENCIES=bundled|system` に対応する依存と環境を準備します。両モードの環境を混在させないでください。クロスコンパイルと musl は対象外です。外部 FFmpeg のコーデックとライセンスはその構成に依存し、`ERIKA_NATIVE_PROFILE=lgpl` は変更しません。
+
+PulseAudio は初回の接続後に切断されると、200、400、800、1,600、3,200 ミリ秒の間隔で
+最大 5 回再接続します。接続ごとのタイムアウトは 5 秒です。一時停止中や PCM キューが満杯の
+場合もメインループのタイマーが動作します。復旧時は最新の再生状態、音量、速度、キュー内の PCM を
+引き継ぎます。停止するとキューは空になります。初回接続に失敗した場合や再試行を使い切った場合は
+エラーを返します。出力を再設定すると新しい接続を開始できます。
+
+`pulseaudio` と `pactl` がある環境では、`scripts/check_linux.sh` が null sink を持つ専用サーバーで
+再起動、キャンセル、再試行を検証します。デスクトップの音声サービスはそのまま動作します。
 
 ## 検証
+
+通常の検証では同梱の再生サンプルをソフトウェアデコードし、Flutter テクスチャへの出力を確認します。
+一時停止後の音声、シーク、サーフェス交換、バッファ不足、481×271 へのリサイズと行パディングを検証します。
+ラスタースレッドがフレームを解放してから回収するテストもあります。プラグインの予備 RGBA バッファは
+最大 32 MiB の 1 個です。別のハードウェア検証ではハードウェアデコードが必要です。
+アップロードと読み戻しの計測は[描画ガイド](rendering.ja.md)を参照してください。
 
 ```bash
 bash scripts/check_linux.sh
