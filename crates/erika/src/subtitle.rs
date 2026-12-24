@@ -323,6 +323,12 @@ impl SubtitleBitmapPlane {
         }
     }
 
+    /// A GPU upload row pitch must fit u32 even on 64-bit hosts.
+    pub(crate) fn rgba_byte_len(&self) -> Option<usize> {
+        let row = self.width.checked_mul(4)?;
+        (row as usize).checked_mul(self.height as usize)
+    }
+
     pub fn with_canvas(mut self, width: u32, height: u32) -> Self {
         self.canvas_width = width;
         self.canvas_height = height;
@@ -432,7 +438,13 @@ impl SubtitleAlphaBitmap {
     }
 
     pub fn is_valid(&self) -> bool {
-        self.alpha.len() >= self.required_len()
+        validate_ass_bitmap(
+            self.placement.width,
+            self.placement.height,
+            self.stride,
+            self.alpha.len(),
+        )
+        .is_ok()
     }
 
     pub fn to_rgba_plane(&self) -> Option<SubtitleBitmapPlane> {
@@ -446,14 +458,15 @@ impl SubtitleAlphaBitmap {
         }
 
         let color = AssColor::from_libass_rgba(self.color_rgba);
-        let mut rgba = vec![0u8; width * height * 4];
+        let len = width.checked_mul(height)?.checked_mul(4)?;
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(len).ok()?;
         for y in 0..height {
             let row_start = y * self.stride;
             for x in 0..width {
                 let coverage = self.alpha[row_start + x];
                 let alpha = multiply_u8(color.alpha, coverage);
-                let pixel = &mut rgba[(y * width + x) * 4..][..4];
-                pixel.copy_from_slice(&[color.red, color.green, color.blue, alpha]);
+                rgba.extend_from_slice(&[color.red, color.green, color.blue, alpha]);
             }
         }
 
@@ -1484,6 +1497,40 @@ impl LibassSubtitleRenderer {
         }
     }
 
+    /// The generated plain-text style is constant across cues. Keep its
+    /// libass renderer, font provider and glyph cache alive until it changes.
+    pub(crate) fn from_plain_text_style(style: &SubtitleAssStyle) -> Result<Self> {
+        Self::from_ass_script_with_style_and_fonts(
+            default_ass_script_header(style),
+            LibassRenderConfig::default(),
+            &style.style,
+            style.memory_fonts.clone(),
+        )
+    }
+
+    pub(crate) fn replace_plain_text(&mut self, frames: &[&DecodedSubtitleFrame]) -> Result<()> {
+        self.flush_events();
+        for frame in frames {
+            for segment in &frame.text {
+                let text = segment.text.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                debug_assert_eq!(segment.format, SubtitleTextFormat::PlainText);
+                // Matroska ASS packets use a unique read order, then layer,
+                // style and margins. The packet time is supplied separately,
+                // including an indefinite duration for an open-ended cue.
+                let chunk = format!(
+                    "{},0,Default,,0,0,0,,{}",
+                    self.chunks.len(),
+                    escape_ass_text(text)
+                );
+                self.process_chunk(&chunk, frame.start.unwrap_or_default(), frame.end)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_ass_track(
         track_id: i64,
         resources: &AssTrackResources,
@@ -1679,6 +1726,9 @@ impl LibassSubtitleRenderer {
     /// style skips libass entirely, so callers can push the current style on
     /// every frame.
     pub fn set_style(&mut self, style: &SubtitleStyleConfig) {
+        if &self.style == style && self.style.font_file_path().is_none() {
+            return;
+        }
         let style = style.clone().normalized();
         let font_path_changed = self.style.font_file_path() != style.font_file_path();
         let loaded_font_changed = style.font_file_path().is_some_and(|path| {
@@ -3182,6 +3232,21 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 32,
             ]
         );
+    }
+
+    #[test]
+    fn subtitle_alpha_bitmap_rejects_overlapping_and_overflowing_rows() {
+        let mut bitmap = SubtitleAlphaBitmap::new(
+            SubtitleBitmapPlacement::new(0, 0, 3, 2),
+            3,
+            0xff00ff00,
+            vec![255; 6],
+        );
+        for stride in [0, 2, usize::MAX] {
+            bitmap.stride = stride;
+            assert!(!bitmap.is_valid());
+            assert!(bitmap.to_rgba_plane().is_none());
+        }
     }
 
     #[test]

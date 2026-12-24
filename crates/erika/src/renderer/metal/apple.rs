@@ -11,7 +11,7 @@ use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
 use crate::core::{PlayerError, Result};
-use crate::ffmpeg::{PlanarFrame, PlanarPixelFormat, SoftwareNv12Upload};
+use crate::ffmpeg::{PlanarFrame, PlanarPixelFormat, SoftwareBiplanarUpload};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::ffmpeg::{SoftwareP010Upload, SoftwareYuv420pUpload};
 use objc2::rc::Retained;
@@ -2551,7 +2551,7 @@ impl MetalRendererImpl {
 
     pub(super) fn upload_software_nv12(
         &self,
-        frame: &SoftwareNv12Upload<'_>,
+        frame: &SoftwareBiplanarUpload<'_>,
         full_range: bool,
     ) -> Result<ImportedVideoFrameResult> {
         let (width, height) = frame.dimensions();

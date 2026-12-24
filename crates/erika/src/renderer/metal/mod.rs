@@ -684,7 +684,7 @@ impl MetalRenderer {
         }
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if frame.is_8bit_420_software() {
-            let planes = frame.software_nv12_upload().ok_or_else(unsupported)?;
+            let planes = frame.software_biplanar_upload().ok_or_else(unsupported)?;
             let result = self
                 .inner
                 .upload_software_nv12(&planes, frame.color_range() == ColorRange::Full)?;
