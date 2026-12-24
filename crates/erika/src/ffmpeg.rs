@@ -723,6 +723,8 @@ pub struct OwnedCodecParameters {
     ptr: *mut sys::AVCodecParameters,
     stream_index: i32,
     time_base: TimeBase,
+    // Retain the playback hint if a hardware decoder later falls back to software.
+    pub(crate) software_video_threads: Option<i32>,
 }
 
 unsafe impl Send for OwnedCodecParameters {}
@@ -748,6 +750,7 @@ impl OwnedCodecParameters {
             ptr,
             stream_index: parameters.stream_index,
             time_base: parameters.time_base,
+            software_video_threads: None,
         })
     }
 
@@ -1213,11 +1216,16 @@ impl Decoder {
         parameters: &OwnedCodecParameters,
         config: DecoderConfig,
     ) -> Result<Self> {
-        Self::open_raw(
+        let threads = parameters.software_video_threads.filter(|_| {
+            config.backend == DecoderBackend::Software
+                && std::env::var_os(VIDEO_DECODE_THREADS_ENV).is_none()
+        });
+        Self::open_raw_with_threads(
             parameters.ptr,
             parameters.stream_index,
             parameters.time_base,
             config,
+            threads,
         )
     }
 
@@ -1271,8 +1279,8 @@ impl Decoder {
         Self::open_raw_with_threads(parameters_ptr, stream_index, time_base, config, None)
     }
 
-    /// `threads`: the codec context's thread count; `None` keeps FFmpeg's
-    /// default of one.
+    /// With no hint, software video uses `software_video_decode_threads`.
+    /// Other decoders keep their defaults.
     fn open_raw_with_threads(
         parameters_ptr: *const sys::AVCodecParameters,
         stream_index: i32,
@@ -2063,7 +2071,8 @@ impl Decoder {
 /// thread count, or `0`/`auto` for FFmpeg's choice.
 pub const VIDEO_DECODE_THREADS_ENV: &str = "ERIKA_VIDEO_DECODE_THREADS";
 
-/// Thread count for software video decoders, playback included.
+/// Default thread count for software video decoders. HTTP playback can
+/// select a smaller queue for common H.264 streams without an override.
 ///
 /// FFmpeg's own default is one thread, which leaves a 4K stream that falls
 /// back to software short of real time. `0` lets libavcodec pick: frame plus
@@ -4796,7 +4805,14 @@ impl CustomAvio {
         if buffer.is_null() || buffer_size <= 0 {
             return av_error(EINVAL);
         }
-        let length = buffer_size as u64;
+        // The MOV demuxer can grow AVIO to several MiB for interleaved
+        // tracks. A callback may return a short read. Waiting for that
+        // whole buffer on HTTP would block even a single packet on it.
+        let length = if crate::source::is_http_uri(self.source.uri()) {
+            (buffer_size as usize).min(Self::BUFFER_SIZE) as u64
+        } else {
+            buffer_size as u64
+        };
         match self.source.read_range(ByteRange {
             start: self.offset,
             length: Some(length),
@@ -6480,6 +6496,40 @@ mod tests {
     #[test]
     fn linked_ffmpeg_reports_version() {
         assert!(!version().is_empty());
+    }
+
+    #[test]
+    fn large_avio_buffers_read_http_incrementally_without_skipping_bytes() {
+        struct TestSource(&'static str);
+
+        impl MediaSource for TestSource {
+            fn uri(&self) -> &str {
+                self.0
+            }
+
+            fn len(&mut self) -> crate::source::Result<Option<u64>> {
+                Ok(None)
+            }
+
+            fn read_range(&mut self, range: ByteRange) -> crate::source::Result<Vec<u8>> {
+                let block = range.start / CustomAvio::BUFFER_SIZE as u64;
+                Ok(vec![block as u8; range.length.unwrap() as usize])
+            }
+        }
+
+        let chunk = CustomAvio::BUFFER_SIZE;
+        let mut buffer = vec![0xff; 2 * chunk];
+        let mut io =
+            CustomAvio::new(Box::new(TestSource("https://example.invalid/av.mp4"))).unwrap();
+        for i in 0..2 {
+            let n = io.read_packet(buffer.as_mut_ptr(), buffer.len() as c_int);
+            assert_eq!(n as usize, chunk);
+            assert_eq!(buffer[0], i);
+            assert_eq!(buffer[chunk], 0xff);
+        }
+        let mut file = CustomAvio::new(Box::new(TestSource("file:///av.mp4"))).unwrap();
+        let n = file.read_packet(buffer.as_mut_ptr(), buffer.len() as c_int);
+        assert_eq!(n as usize, buffer.len());
     }
 
     #[test]
