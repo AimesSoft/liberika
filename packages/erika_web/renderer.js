@@ -1,3 +1,6 @@
+import { DanmakuBatch, DANMAKU_INSTANCE_BYTES } from "./danmaku_batch.js";
+import { clearSubtitleImages, updateSubtitleImages } from "./subtitle_images.js";
+
 // WebGL2 presentation. VideoFrame stays in the browser; only glyph masks cross
 // the WASM boundary. A comment's masks are unioned before applying opacity once.
 const quad = `const vec2 q[6]=vec2[6](vec2(0,0),vec2(1,0),vec2(0,1),vec2(0,1),vec2(1,0),vec2(1,1));`;
@@ -9,26 +12,92 @@ const fragment = `#version 300 es
 precision highp float; in vec2 uv; uniform sampler2D image; uniform vec4 color; uniform int mode; out vec4 pixel;
 void main(){vec4 t=texture(image,uv); pixel=mode==0?t:vec4(color.rgb*color.a*t.r,color.a*t.r);}`;
 const pictureVertex = `#version 300 es
-precision highp float; ${quad}
-uniform vec2 resolution; uniform vec4 rect; uniform vec4 texRect; out vec2 uv;
-void main(){uv=texRect.xy+q[gl_VertexID]*texRect.zw; vec2 p=rect.xy+q[gl_VertexID]*rect.zw; gl_Position=vec4(p/resolution*vec2(2,-2)+vec2(-1,1),0,1);}`;
+precision highp float;
+layout(location=0) in vec4 box;
+layout(location=1) in vec4 tex;
+layout(location=2) in float alpha;
+uniform vec2 resolution;
+out vec2 uv;
+flat out float opacity;
+void main() {
+  vec2 unit = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+  uv = tex.xy + unit * tex.zw;
+  opacity = alpha;
+  vec2 p = box.xy + unit * box.zw;
+  gl_Position = vec4(p / resolution * vec2(2,-2) + vec2(-1,1), 0, 1);
+}`;
 const pictureFragment = `#version 300 es
-precision highp float; in vec2 uv; uniform sampler2D image; uniform float opacity; out vec4 pixel;
+precision highp float;
+in vec2 uv;
+flat in float opacity;
+uniform sampler2D image;
+out vec4 pixel;
 void main(){pixel=texture(image,uv)*opacity;}`;
-const maskVertex = `#version 300 es
-precision highp float; ${quad}
-layout(location=0) in vec4 box; layout(location=1) in vec4 tex;
-uniform vec2 resolution; out vec2 uv; out vec4 bounds; out vec2 ratio;
-void main(){vec2 p=box.xy+q[gl_VertexID]*box.zw;uv=tex.xy+q[gl_VertexID]*tex.zw; bounds=tex;ratio=tex.zw/box.zw; gl_Position=vec4(p/resolution*vec2(2,-2)+vec2(-1,1),0,1);}`;
-const maskFragment = `#version 300 es
-precision highp float; in vec2 uv; in vec4 bounds; in vec2 ratio;
-uniform sampler2D fillMask; uniform sampler2D outlineMask; uniform vec2 shadowOffset; out vec4 pixel;
-void main(){vec2 p=uv-shadowOffset*ratio;float shadow=0.;if(all(greaterThanEqual(p,bounds.xy))&&all(lessThanEqual(p,bounds.xy+bounds.zw)))shadow=texture(outlineMask,p).r;
-pixel=vec4(texture(fillMask,uv).r,texture(outlineMask,uv).r,shadow,0.);}`;
-const composeFragment = `#version 300 es
-precision highp float; uniform sampler2D image; uniform vec2 resolution;uniform vec2 origin;uniform vec4 fillColor;uniform vec4 outlineColor;uniform float shadowStrength;out vec4 pixel;
-void main(){vec3 m=texture(image,(gl_FragCoord.xy-origin)/resolution).rgb;float s=m.b*shadowStrength;float a=m.r+(1.-m.r)*(m.g+(1.-m.g)*s);
-vec3 rgb=fillColor.rgb*m.r+outlineColor.rgb*m.g*(1.-m.r);pixel=vec4(rgb,a)*fillColor.a;}`;
+const commentVertex = `#version 300 es
+precision highp float;
+precision highp int;
+layout(location=0) in vec4 box;
+layout(location=1) in vec4 fill;
+layout(location=2) in vec4 outline;
+layout(location=3) in vec4 shade;
+layout(location=4) in uvec2 glyphRange;
+uniform vec2 resolution;
+flat out vec4 fillColor;
+flat out vec4 outlineColor;
+flat out vec3 shadow;
+flat out uvec2 span;
+void main() {
+  vec2 unit = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+  vec2 p = box.xy + unit * box.zw;
+  gl_Position = vec4(p / resolution * vec2(2,-2) + vec2(-1,1), 0, 1);
+  fillColor = fill;
+  outlineColor = outline;
+  shadow = shade.xyz;
+  span = glyphRange;
+}`;
+const commentFragment = `#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D glyphData;
+uniform highp sampler2D fillMask;
+uniform highp sampler2D outlineMask;
+uniform vec2 resolution;
+flat in vec4 fillColor;
+flat in vec4 outlineColor;
+flat in vec3 shadow;
+flat in uvec2 span;
+out vec4 pixel;
+bool inside(vec2 p) {
+  return all(greaterThanEqual(p, vec2(0))) && all(lessThanEqual(p, vec2(1)));
+}
+void main() {
+  vec2 p = vec2(gl_FragCoord.x, resolution.y - gl_FragCoord.y);
+  vec3 mask = vec3(0);
+  int stride = textureSize(glyphData, 0).x / 2;
+  for (int i = int(span.x); i < int(span.x + span.y); i++) {
+    ivec2 pos = ivec2((i % stride) * 2, i / stride);
+    vec4 box = texelFetch(glyphData, pos, 0);
+    if (box.z <= 0. || box.w <= 0.) continue;
+    vec4 atlas = texelFetch(glyphData, pos + ivec2(1,0), 0);
+    vec2 local = (p - box.xy) / box.zw;
+    if (inside(local)) {
+      vec2 uv = atlas.xy + local * atlas.zw;
+      mask.r = max(mask.r, textureLod(fillMask, uv, 0.).r);
+      mask.g = max(mask.g, textureLod(outlineMask, uv, 0.).r);
+    }
+    vec2 shifted = (p - (box.xy + shadow.xy)) / box.zw;
+    if (shadow.z > 0. && inside(shifted)) {
+      vec2 uv = atlas.xy + shifted * atlas.zw;
+      mask.b = max(mask.b, textureLod(outlineMask, uv, 0.).r);
+    }
+  }
+  float a = mask.r + (1. - mask.r) * (mask.g + (1. - mask.g) * mask.b * shadow.z);
+  vec3 rgb = fillColor.rgb * mask.r + outlineColor.rgb * mask.g * (1. - mask.r);
+  pixel = vec4(rgb, a) * fillColor.a;
+}`;
+
+// Two adjacent RGBA32F texels per glyph. A row fits the minimum WebGL2 limit.
+const GLYPHS_PER_ROW = 1024;
 export class Renderer {
   constructor(canvas) {
     this.backend = "webgl2";
@@ -42,23 +111,36 @@ export class Renderer {
     }));
     if (!gl) throw new Error("WebGL2 is unavailable");
     this.basic = this.program(vertex, fragment);
-    this.mask = this.program(maskVertex, maskFragment);
-    this.compose = this.program(vertex, composeFragment);
+    this.comment = this.program(commentVertex, commentFragment);
     this.picture = this.program(pictureVertex, pictureFragment);
-    this.video = this.texture();
+    this.video = null;
+    this.hasVideo = false;
     this.fill = this.texture();
     this.outline = this.texture();
-    this.scratch = this.texture();
-    this.sub = this.texture();
+    this.glyphData = this.texture(gl.NEAREST);
+    this.glyphRows = 0;
+    this.danmakuBatch = new DanmakuBatch();
+    this.subtitleImages = [];
     this.emoji = this.texture();
-    this.fbo = gl.createFramebuffer();
     this.instances = gl.createBuffer();
-    this.vao = gl.createVertexArray();
-    gl.bindVertexArray(this.vao);
+    this.pictureInstances = gl.createBuffer();
+    this.commentVao = gl.createVertexArray();
+    gl.bindVertexArray(this.commentVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
-    for (let i = 0; i < 2; i++) {
+    for (let i = 0; i < 4; i++) {
       gl.enableVertexAttribArray(i);
-      gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 32, i * 16);
+      gl.vertexAttribPointer(i, 4, gl.FLOAT, false, DANMAKU_INSTANCE_BYTES, i * 16);
+      gl.vertexAttribDivisor(i, 1);
+    }
+    gl.enableVertexAttribArray(4);
+    gl.vertexAttribIPointer(4, 2, gl.UNSIGNED_INT, DANMAKU_INSTANCE_BYTES, 64);
+    gl.vertexAttribDivisor(4, 1);
+    this.pictureVao = gl.createVertexArray();
+    gl.bindVertexArray(this.pictureVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.pictureInstances);
+    for (let i = 0; i < 3; i++) {
+      gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(i, i === 2 ? 1 : 4, gl.FLOAT, false, 36, i * 16);
       gl.vertexAttribDivisor(i, 1);
     }
     gl.bindVertexArray(null);
@@ -68,7 +150,6 @@ export class Renderer {
     this.uploads = 0;
     this.frames = 0;
     this.glyphs = 0;
-    this.scratchSize = "";
   }
   program(v, f) {
     const g = this.gl,
@@ -90,12 +171,12 @@ export class Renderer {
       throw new Error(g.getProgramInfoLog(p));
     return p;
   }
-  texture() {
+  texture(filter = this.gl.LINEAR) {
     const g = this.gl,
       t = g.createTexture();
     g.bindTexture(g.TEXTURE_2D, t);
-    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.LINEAR);
-    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.LINEAR);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, filter);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, filter);
     g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE);
     g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE);
     return t;
@@ -113,6 +194,8 @@ export class Renderer {
     g.bindTexture(g.TEXTURE_2D, t);
   }
   size(w, h, vw, vh) {
+    this.pictureWidth = vw;
+    this.pictureHeight = vh;
     this.canvas.width = w;
     this.canvas.height = h;
     const ratio = Math.min(w / vw, h / vh);
@@ -123,11 +206,18 @@ export class Renderer {
   }
   upload(frame) {
     const g = this.gl;
+    this.video ??= this.texture();
     this.bind(this.video);
     g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, frame);
     this.hasVideo = true;
   }
-  begin() {
+  clearVideo() {
+    if (this.video) this.gl.deleteTexture(this.video);
+    this.video = null;
+    this.hasVideo = false;
+  }
+  begin(subtitleLayout = "picture") {
+    this.outputSubtitles = subtitleLayout === "output";
     const g = this.gl;
     g.bindVertexArray(null);
     g.bindFramebuffer(g.FRAMEBUFFER, null);
@@ -143,11 +233,11 @@ export class Renderer {
     g.blendFunc(g.ONE, g.ONE_MINUS_SRC_ALPHA);
     this.frames++;
   }
-  draw(texture, rect, color = null) {
+  draw(texture, rect, color = null, viewport = this) {
     const g = this.gl,
       p = this.basic;
     g.useProgram(p);
-    this.uniform(p, "resolution", this.width, this.height);
+    this.uniform(p, "resolution", viewport.width, viewport.height);
     this.uniform(p, "rect", ...rect);
     this.bind(texture);
     g.uniform1i(g.getUniformLocation(p, "image"), 0);
@@ -155,65 +245,43 @@ export class Renderer {
     if (color) this.uniform(p, "color", ...color);
     g.drawArrays(g.TRIANGLES, 0, 6);
   }
-  updateSubtitles(module, head, scale) {
+  updateSubtitles(module, head, scale, change = 2) {
+    updateSubtitleImages(this, module, head, scale, change);
+  }
+  createSubtitleImage(image) {
+    this.gl.activeTexture(this.gl.TEXTURE0);
+    image.texture = this.texture();
+  }
+  uploadSubtitlePixels(image, bytes, stride, allocate) {
     const g = this.gl;
-    this.clearSubtitles();
-    this.subtitleImages = [];
-    let count = 0;
-    for (let i = head; i && count++ < 8192; i = module._erika_image_next(i)) {
-      const w = module._erika_image_width(i),
-        h = module._erika_image_height(i),
-        stride = module._erika_image_stride(i);
-      if (w <= 0 || h <= 0) continue;
-      const ptr = module._erika_image_data(i),
-        length = stride * (h - 1) + w;
-      if (ptr + length > module.HEAPU8.length)
-        throw new Error("Invalid libass bitmap");
-      const packed = new Uint8Array(w * h);
-      for (let y = 0; y < h; y++)
-        packed.set(
-          module.HEAPU8.subarray(ptr + y * stride, ptr + y * stride + w),
-          y * w,
-        );
-      const texture = this.texture();
-      this.bind(texture);
-      g.texImage2D(
-        g.TEXTURE_2D,
-        0,
-        g.R8,
-        w,
-        h,
-        0,
-        g.RED,
-        g.UNSIGNED_BYTE,
-        packed,
-      );
-      const c = module._erika_image_color(i) >>> 0;
-      this.subtitleImages.push({
-        texture,
-        rect: [
-          module._erika_image_x(i) / scale,
-          module._erika_image_y(i) / scale,
-          w / scale,
-          h / scale,
-        ],
-        color: [
-          (c >>> 24) / 255,
-          ((c >>> 16) & 255) / 255,
-          ((c >>> 8) & 255) / 255,
-          1 - (c & 255) / 255,
-        ],
-      });
+    const { texture, width, height } = image;
+    this.bind(texture);
+    const channels = image.rgba ? 4 : 1;
+    const format = image.rgba ? g.RGBA : g.RED;
+    const padded = stride !== width * channels;
+    if (padded) g.pixelStorei(g.UNPACK_ROW_LENGTH, stride / channels);
+    try {
+      if (allocate)
+        g.texImage2D(g.TEXTURE_2D, 0, image.rgba ? g.RGBA8 : g.R8, width, height, 0, format, g.UNSIGNED_BYTE, bytes);
+      else
+        g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, width, height, format, g.UNSIGNED_BYTE, bytes);
+    } finally {
+      // Pixel-store state also applies to the next video and glyph upload.
+      if (padded) g.pixelStorei(g.UNPACK_ROW_LENGTH, 0);
     }
   }
+  releaseSubtitleImage(image) {
+    this.gl.deleteTexture(image.texture);
+  }
   clearSubtitles() {
-    for (const image of this.subtitleImages || [])
-      this.gl.deleteTexture(image.texture);
-    this.subtitleImages = [];
+    clearSubtitleImages(this);
   }
   subtitles() {
-    for (const image of this.subtitleImages || [])
-      this.draw(image.texture, image.rect, image.color);
+    if (!this.subtitleImages?.length) return;
+    const viewport = this.outputSubtitles ? this.canvas : this;
+    if (this.outputSubtitles) this.gl.viewport(0, 0, viewport.width, viewport.height);
+    for (const image of this.subtitleImages)
+      this.draw(image.texture, image.rect, image.rgba ? null : image.color, viewport);
   }
   danmaku(plan) {
     const g = this.gl,
@@ -268,114 +336,70 @@ export class Renderer {
       );
     }
     if (!w || !h) return;
-    if (!plan.glyphs.length) return this.pictures(plan);
-    if (this.scratchSize !== `${w}x${h}`) {
-      this.bind(this.scratch);
-      g.texImage2D(
-        g.TEXTURE_2D,
+    const count = this.danmakuBatch.build(plan, w, h);
+    if (!count && !plan.pictures?.length) return;
+    g.viewport(0, 0, w, h);
+    if (count) {
+      this.uploadGlyphs(plan.glyphs);
+      g.bindBuffer(g.ARRAY_BUFFER, this.instances);
+      g.bufferData(
+        g.ARRAY_BUFFER,
+        this.danmakuBatch.f32,
+        g.DYNAMIC_DRAW,
         0,
-        g.RGBA8,
-        w,
-        h,
-        0,
-        g.RGBA,
-        g.UNSIGNED_BYTE,
-        null,
+        count * (DANMAKU_INSTANCE_BYTES / 4),
       );
-      g.bindFramebuffer(g.FRAMEBUFFER, this.fbo);
-      g.framebufferTexture2D(
-        g.FRAMEBUFFER,
-        g.COLOR_ATTACHMENT0,
-        g.TEXTURE_2D,
-        this.scratch,
-        0,
-      );
-      if (g.checkFramebufferStatus(g.FRAMEBUFFER) !== g.FRAMEBUFFER_COMPLETE)
-        throw new Error("Incomplete mask framebuffer");
-      this.scratchSize = `${w}x${h}`;
-    }
-    g.bindBuffer(g.ARRAY_BUFFER, this.instances);
-    g.bufferData(g.ARRAY_BUFFER, plan.glyphs, g.DYNAMIC_DRAW);
-    for (let n = 0; n < plan.groups.length; n += 16) {
-      const a = plan.groups.subarray(n, n + 16),
-        start = a[0],
-        count = a[1];
-      let x = w,
-        y = h,
-        right = 0,
-        bottom = 0;
-      for (let j = start * 8; j < (start + count) * 8; j += 8) {
-        x = Math.min(x, plan.glyphs[j]);
-        y = Math.min(y, plan.glyphs[j + 1]);
-        right = Math.max(right, plan.glyphs[j] + plan.glyphs[j + 2]);
-        bottom = Math.max(bottom, plan.glyphs[j + 1] + plan.glyphs[j + 3]);
-      }
-      x = Math.max(0, Math.floor(x));
-      y = Math.max(0, Math.floor(y));
-      right = Math.min(w, Math.ceil(right));
-      bottom = Math.min(h, Math.ceil(bottom));
-      if (right <= x || bottom <= y) continue;
-      g.bindFramebuffer(g.FRAMEBUFFER, this.fbo);
-      g.viewport(0, 0, w, h);
-      g.enable(g.SCISSOR_TEST);
-      g.scissor(x, h - bottom, right - x, bottom - y);
-      g.clearColor(0, 0, 0, 0);
-      g.clear(g.COLOR_BUFFER_BIT);
-      g.blendEquation(g.MAX);
-      g.blendFunc(g.ONE, g.ONE);
-      g.useProgram(this.mask);
-      this.uniform(this.mask, "resolution", w, h);
-      this.uniform(this.mask, "shadowOffset", a[14], a[15]);
+      const p = this.comment;
+      g.useProgram(p);
+      this.uniform(p, "resolution", w, h);
       this.bind(this.fill, 0);
       this.bind(this.outline, 1);
-      g.uniform1i(g.getUniformLocation(this.mask, "fillMask"), 0);
-      g.uniform1i(g.getUniformLocation(this.mask, "outlineMask"), 1);
-      g.bindVertexArray(this.vao);
-      for (let j = 0; j < 2; j++)
-        g.vertexAttribPointer(j, 4, g.FLOAT, false, 32, start * 32 + j * 16);
-      g.drawArraysInstanced(g.TRIANGLES, 0, 6, count);
+      g.uniform1i(g.getUniformLocation(p, "fillMask"), 0);
+      g.uniform1i(g.getUniformLocation(p, "outlineMask"), 1);
+      g.uniform1i(g.getUniformLocation(p, "glyphData"), 2);
+      g.bindVertexArray(this.commentVao);
+      g.drawArraysInstanced(g.TRIANGLE_STRIP, 0, 4, count);
       g.bindVertexArray(null);
-      g.bindFramebuffer(g.FRAMEBUFFER, null);
-      g.viewport(0, 0, w, h);
-      g.disable(g.SCISSOR_TEST);
-      g.blendEquation(g.FUNC_ADD);
-      g.blendFunc(g.ONE, g.ONE_MINUS_SRC_ALPHA);
-      g.useProgram(this.compose);
-      this.uniform(this.compose, "resolution", w, h);
-      this.uniform(this.compose, "origin", 0, 0);
-      this.uniform(this.compose, "rect", x, y, right - x, bottom - y);
-      this.uniform(this.compose, "fillColor", ...a.subarray(2, 6));
-      this.uniform(this.compose, "outlineColor", ...a.subarray(6, 10));
-      this.uniform(this.compose, "shadowStrength", a[5] > 0 ? a[13] / a[5] : 0);
-      this.bind(this.scratch, 0);
-      g.uniform1i(g.getUniformLocation(this.compose, "image"), 0);
-      g.drawArrays(g.TRIANGLES, 0, 6);
     }
-    this.pictures(plan);
+    if (plan.pictures?.length) {
+      const p = this.picture;
+      g.bindBuffer(g.ARRAY_BUFFER, this.pictureInstances);
+      g.bufferData(g.ARRAY_BUFFER, plan.pictures, g.DYNAMIC_DRAW);
+      g.useProgram(p);
+      this.uniform(p, "resolution", w, h);
+      this.bind(this.emoji, 0);
+      g.uniform1i(g.getUniformLocation(p, "image"), 0);
+      g.bindVertexArray(this.pictureVao);
+      g.drawArraysInstanced(g.TRIANGLE_STRIP, 0, 4, plan.pictures.length / 9);
+      g.bindVertexArray(null);
+    }
   }
-  /** Emoji go over the text of their comment, in their own colors. */
-  pictures(plan) {
-    if (!plan.pictures?.length) return;
-    const g = this.gl,
-      p = this.picture,
-      w = this.canvas.width,
-      h = this.canvas.height;
-    if (!w || !h) return;
-    g.bindFramebuffer(g.FRAMEBUFFER, null);
-    g.viewport(0, 0, w, h);
-    g.disable(g.SCISSOR_TEST);
-    g.blendEquation(g.FUNC_ADD);
-    g.blendFunc(g.ONE, g.ONE_MINUS_SRC_ALPHA);
-    g.useProgram(p);
-    this.uniform(p, "resolution", w, h);
-    this.bind(this.emoji, 0);
-    g.uniform1i(g.getUniformLocation(p, "image"), 0);
-    for (let n = 0; n < plan.pictures.length; n += 9) {
-      const a = plan.pictures;
-      this.uniform(p, "rect", a[n], a[n + 1], a[n + 2], a[n + 3]);
-      this.uniform(p, "texRect", a[n + 4], a[n + 5], a[n + 6], a[n + 7]);
-      this.uniform(p, "opacity", a[n + 8]);
-      g.drawArrays(g.TRIANGLES, 0, 6);
+
+  uploadGlyphs(glyphs) {
+    const g = this.gl;
+    const width = GLYPHS_PER_ROW * 2;
+    const rows = Math.ceil(this.glyphs / GLYPHS_PER_ROW);
+    this.bind(this.glyphData, 2);
+    if (rows > this.glyphRows) {
+      this.glyphRows = 2 ** Math.ceil(Math.log2(rows));
+      g.texImage2D(
+        g.TEXTURE_2D, 0, g.RGBA32F, width, this.glyphRows,
+        0, g.RGBA, g.FLOAT, null,
+      );
+    }
+    // WebGL2 accepts a source element offset. Upload the last partial row
+    // directly, without a padded copy or a new typed array per frame.
+    const full = Math.floor(this.glyphs / GLYPHS_PER_ROW);
+    if (full) {
+      g.texSubImage2D(
+        g.TEXTURE_2D, 0, 0, 0, width, full, g.RGBA, g.FLOAT, glyphs, 0,
+      );
+    }
+    const tail = this.glyphs % GLYPHS_PER_ROW;
+    if (tail) {
+      g.texSubImage2D(
+        g.TEXTURE_2D, 0, 0, full, tail * 2, 1, g.RGBA, g.FLOAT, glyphs, full * width * 4,
+      );
     }
   }
   end() {}
@@ -403,21 +427,21 @@ export class Renderer {
     };
   }
   destroy() {
+    this.clearVideo();
     this.clearSubtitles();
     const g = this.gl;
     for (const t of [
-      this.video,
       this.fill,
       this.outline,
-      this.scratch,
-      this.sub,
+      this.glyphData,
       this.emoji,
     ])
       g.deleteTexture(t);
-    for (const p of [this.basic, this.mask, this.compose, this.picture])
+    for (const p of [this.basic, this.comment, this.picture])
       g.deleteProgram(p);
-    g.deleteFramebuffer(this.fbo);
     g.deleteBuffer(this.instances);
-    g.deleteVertexArray(this.vao);
+    g.deleteBuffer(this.pictureInstances);
+    g.deleteVertexArray(this.commentVao);
+    g.deleteVertexArray(this.pictureVao);
   }
 }

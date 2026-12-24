@@ -156,6 +156,8 @@ export class Player extends EventTarget {
   message(data) {
     if (data.type === "ticked") {
       this.tickInFlight = false;
+      if (data.generation === this.generation && data.videoBufferedUntil > this.videoBufferedUntil)
+        this.videoBufferedUntil = data.videoBufferedUntil;
       return;
     }
     if (data.type === "reply") {
@@ -172,6 +174,7 @@ export class Player extends EventTarget {
       return;
     }
     if (data.type === "stats") {
+      if (data.generation != null && data.generation !== this.generation) return;
       this.stats = data.stats;
       this.dispatchEvent(new CustomEvent("stats", { detail: data.stats }));
       return;
@@ -212,7 +215,7 @@ export class Player extends EventTarget {
       this.context.currentTime +
       0.1 +
       0.05 * Math.max(0, Math.min(this.rate || 1, 4) - 1);
-    this.audioBufferedUntil = seconds;
+    this.audioBufferedUntil = this.videoBufferedUntil = seconds;
     this.nextAudioStart = null;
     this.eof = false;
   }
@@ -284,10 +287,9 @@ export class Player extends EventTarget {
   get currentTime() {
     if (!this.playing) return this.position;
     let clock = this.context.currentTime;
-    const stamp =
-      this.info?.audioTrack != null
-        ? this.context.getOutputTimestamp?.()
-        : null;
+    // Even without an audio track the context is our running clock. Its
+    // currentTime may change less frequently than the display refreshes.
+    const stamp = this.context.getOutputTimestamp?.();
     if (stamp?.contextTime > 0 && stamp.performanceTime > 0) {
       clock = Math.min(
         clock,
@@ -304,6 +306,7 @@ export class Player extends EventTarget {
         time,
         Math.max(
           this.audioBufferedUntil,
+          this.videoBufferedUntil,
           this.stats.videoBufferedUntil || this.mediaAnchor,
         ),
       );
@@ -370,6 +373,10 @@ export class Player extends EventTarget {
     if (playing) await this.play();
   }
   async selectSubtitle(id) {
+    if (!this.info) throw new Error("Open media before selecting subtitles");
+    if (id === -1) id = null;
+    if (id != null && !this.info.tracks.some((t) => t.id === id && t.subtitleSupported))
+      throw new Error("Unknown or unsupported subtitle track");
     const playing = this.audio.wanted,
       seconds = this.currentTime;
     await this.pause();
@@ -425,7 +432,13 @@ export class Player extends EventTarget {
   configureDanmaku(config) {
     return this.request("configure", { config });
   }
+  setSubtitleLayout(layout) {
+    return this.configureSubtitles({ layout });
+  }
   configureSubtitles(config) {
+    if (config?.layout !== undefined && !["picture", "output"].includes(config.layout)) {
+      throw new Error("Invalid subtitle layout");
+    }
     if (config && Number.isFinite(config.delay)) {
       this._subtitleDelay = Math.max(-600, Math.min(600, config.delay));
     }
@@ -463,6 +476,14 @@ export class Player extends EventTarget {
   async setRate(rate) {
     if (!Number.isFinite(rate) || rate < 0.25 || rate > 4)
       throw new Error("Playback rate must be between 0.25 and 4");
+    if (this.disposed) throw new Error("Player is disposed");
+    // Reapplying the current rate would flush both decoders and seek. Allow
+    // a request restoring it while a previous rate change is still in flight.
+    if (!this.pending.size && rate === this.rate) return;
+    if (!this.pending.size && !this.info) {
+      this.rate = rate;
+      return;
+    }
     const time = this.currentTime;
     try {
       // Older custom workers lack the tempo bridge; their blocks then

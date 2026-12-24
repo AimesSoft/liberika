@@ -12,7 +12,7 @@ import { toASS } from "../index.js";
 const wasmBytes = await readFile(
   new URL("../../../target/web/erika_core_bg.wasm", import.meta.url),
 );
-initSync({ module: wasmBytes });
+const wasm = initSync({ module: wasmBytes });
 
 test("HEVC random access skips only undecodable leading RASL pictures", () => {
   for (const lengthSize of [1, 2, 4]) {
@@ -88,6 +88,129 @@ test("browser danmaku preserves atlas on paint changes and previews size immedia
     d.free();
   }
 });
+test("renderer geometry reuses JS storage while frame snapshots remain independent", () => {
+  const d = new WebDanmaku();
+  const snapshot = t => d.frame(t, 1280, 720, 1, t * 1000);
+  const upload = t => d.frameForRenderer(t, 1280, 720, 1, t * 1000);
+  try {
+    d.load('[{"time":0,"text":"弹幕 B"}]');
+    const first = snapshot(1);
+    const original = first.glyphs.slice();
+    const live = upload(1);
+    assert.deepEqual(live.glyphs, original);
+    assert.deepEqual(live.fill, first.fill, "each consumer gets its first complete atlas");
+    assert.notEqual(live.glyphs.buffer, first.glyphs.buffer);
+    assert.ok(live.glyphs.length);
+    wasm.memory.grow(1);
+    assert.deepEqual(live.glyphs, original, "Wasm growth keeps JS upload views live");
+    const moved = upload(1.5);
+    for (const key of ["glyphs", "pictures", "groups"]) {
+      assert.equal(live[key].buffer, moved[key].buffer);
+    }
+    assert.equal(moved.fill, undefined);
+    assert.ok(moved.glyphs[0] < original[0]);
+    assert.deepEqual(first.glyphs, original);
+    assert.deepEqual(moved.glyphs, snapshot(1.5).glyphs);
+    assert.equal(snapshot(1.5).fill, undefined);
+
+    d.send("A much longer comment testing a change of capacity", 1.51, 0xff8822);
+    const larger = upload(1.8);
+    assert.ok(larger.glyphs.length > original.length);
+    assert.notEqual(larger.glyphs.buffer, live.glyphs.buffer);
+    assert.deepEqual(larger.groups, snapshot(1.8).groups);
+    d.configure('{"enabled":false}', 1900);
+    const hidden = upload(2);
+    assert.equal(hidden.glyphs.length, 0);
+    assert.equal(hidden.groups.length, 0);
+    d.configure('{"enabled":true}', 2100);
+    const restored = upload(2.2);
+    assert.equal(restored.glyphs.buffer, larger.glyphs.buffer);
+    assert.deepEqual(restored.glyphs, snapshot(2.2).glyphs);
+    assert.deepEqual(first.glyphs, original);
+    d.clear();
+    assert.equal(upload(2.3).glyphs.length, 0);
+    assert.deepEqual(first.glyphs, original);
+  } finally {
+    d.free();
+  }
+});
+
+test("re-enabling danmaku rebuilds a hidden window at the same media time", () => {
+  const d = new WebDanmaku();
+  try {
+    d.load('[{"time":0,"text":"Still here"}]');
+    d.configure('{"enabled":false}', 0);
+    assert.equal(d.frame(1, 1280, 720, 1, 1).glyphs.length, 0);
+    d.configure('{"enabled":true}', 2);
+    const first = d.frame(1, 1280, 720, 1, 3);
+    assert.ok(first.glyphs.length > 0);
+    const repeated = d.frame(1, 1280, 720, 1, 4);
+    assert.deepEqual(repeated.glyphs, first.glyphs);
+    assert.equal(repeated.fill, undefined);
+    const moved = d.frame(1.2, 1280, 720, 1, 5);
+    assert.ok(moved.glyphs[0] < first.glyphs[0]);
+    d.configure('{"opacity":0.25}', 6);
+    const changed = d.frame(1.2, 1280, 720, 1, 7);
+    assert.equal(changed.groups[5], 0.25);
+    assert.deepEqual(changed.glyphs, moved.glyphs);
+  } finally {
+    d.free();
+  }
+});
+
+test("tracks with duplicate and maximum source IDs keep independent paint groups", () => {
+  const d = new WebDanmaku();
+  try {
+    const id = "18446744073709551615";
+    assert.equal(d.load(JSON.stringify([
+      { id, time: 0, text: "First", type: "top" },
+      { id, time: 0, text: "Second", type: "top" },
+    ])), 2);
+    assert.equal(d.frame(1, 1280, 720, 1, 0).groups.length, 2 * 16);
+    assert.equal(d.append(JSON.stringify([{ id, time: 0, text: "Third", type: "top" }])), 1);
+    d.send("Fourth", 0.5);
+    const frame = d.frame(1, 1280, 720, 1, 1);
+    // The live comment contributes two groups for its border and text.
+    assert.equal(frame.groups.length, 5 * 16);
+    assert.throws(() => d.append("{"));
+    assert.deepEqual(d.frame(1, 1280, 720, 1, 2).groups, frame.groups);
+  } finally {
+    d.free();
+  }
+});
+
+test("out-of-range live timestamps leave the WASM player usable", () => {
+  const d = new WebDanmaku();
+  try {
+    for (const t of [NaN, Infinity, 1e100]) {
+      d.send("Skip me", t);
+    }
+    assert.throws(() => d.frame(1e100, 1280, 720, 1, 0));
+    d.send("Still here", 0.1);
+    assert.equal(d.frame(1, 1280, 720, 1, 1).groups.length, 2 * 16);
+  } finally {
+    d.free();
+  }
+});
+
+test("seek into an active long mode 7 animation preserves its position and alpha", () => {
+  const d = new WebDanmaku();
+  try {
+    const xml = '<i><d p="0,7,25,16777215,1291190667,0,x,1">[10,15,"0-1",60,"Active",450,100]</d></i>';
+    assert.equal(d.load(xml), 1);
+    d.configure('{"duration":1,"speed":4}', 1);
+    const half = d.frame(30, 1280, 720, 1, 2);
+    assert.ok(half.glyphs.length > 0);
+    assert.equal(half.groups[5], 0.5);
+    const later = d.frame(45, 1280, 720, 1, 3);
+    assert.ok(later.glyphs[0] > half.glyphs[0]);
+    assert.equal(later.groups[5], 0.75);
+    assert.equal(d.frame(60, 1280, 720, 1, 4).glyphs.length, 0);
+  } finally {
+    d.free();
+  }
+});
+
 test("black comments use white outline, saturated red keeps black outline", () => {
   const d = new WebDanmaku();
   try {
