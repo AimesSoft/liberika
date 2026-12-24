@@ -32,6 +32,8 @@ members = [
   "examples/wgpu_overlay_png",
   "xtask",
 ]
+# Keep the vendored HAL independently testable with its own lockfile.
+exclude = ["third_party/wgpu-hal"]
 resolver = "2"
 
 [workspace.package]
@@ -55,6 +57,7 @@ chardetng = "0.1"
 crossbeam-channel = "0.5.15"
 encoding_rs = "0.8"
 fontdb = "0.23.0"
+quick-xml = "0.41.0"
 regex = "1.12.3"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 rustc-hash = "2.1.2"
@@ -86,8 +89,8 @@ codegen-units = 1
 lto = "thin"
 
 [patch.crates-io]
-# Adds OpenHarmony WSI and preserves initialized external Vulkan image contents
-# for Linux direct import. Cargo does not propagate workspace patches through
+# Adds OpenHarmony WSI, Android HDR10 negotiation and initialized external
+# images for Linux direct import. Cargo does not propagate workspace patches through
 # git/path dependencies: external Rust consumers need the patch in their own
 # root manifest too; see docs/linux.md.
 wgpu-hal = { path = "third_party/wgpu-hal" }

@@ -70,6 +70,15 @@ pub mod windows;
 
 mod trace;
 
+/// Android and other cross-compiled test binaries run outside the build
+/// checkout. The runner stages just the fixtures and sets this directory.
+#[cfg(test)]
+pub(crate) fn test_manifest_dir() -> std::path::PathBuf {
+    std::env::var_os("ERIKA_TEST_MANIFEST_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into())
+}
+
 #[cfg(any(test, feature = "embedded-fallback-font"))]
 // A static: a const would be copied into every crate and module that uses it.
 pub(crate) static NIPAPLAY_FALLBACK_FONT: &[u8] = include_bytes!("../assets/subfont.ttf");
