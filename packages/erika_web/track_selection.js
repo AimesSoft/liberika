@@ -344,6 +344,9 @@ export function rankSubtitleTracks(tracks, preferredLanguages = []) {
         });
         score += best;
       }
+      if (track.preferred) {
+        score += 50000;
+      }
       if (track.external) {
         if (!sig.primaryLangs.length && !sig.isForcedOrSigns && !sig.isCommentary) {
           score += 12500;

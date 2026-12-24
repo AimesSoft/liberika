@@ -41,4 +41,26 @@ test("rankSubtitleTracks respects language, script, role, and external sidecars"
     },
   ];
   assert.equal(rankSubtitleTracks(withSidecar, ["zh-Hans", "zh"])[0].id, 1000001);
+
+  // Explicitly preferred external subtitle beats higher-scoring embedded and sidecar tracks.
+  const withPreferredManual = [
+    ...tracks,
+    {
+      id: 1000002,
+      type: "subtitle",
+      external: true,
+      name: "ep01.sc.ass",
+      codec: "ass",
+    },
+    {
+      id: 1000003,
+      type: "subtitle",
+      external: true,
+      preferred: true,
+      name: "custom_manual.srt",
+      language: "eng",
+      codec: "srt",
+    },
+  ];
+  assert.equal(rankSubtitleTracks(withPreferredManual, ["zh-Hans", "zh"])[0].id, 1000003);
 });

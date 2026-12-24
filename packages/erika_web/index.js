@@ -1,5 +1,6 @@
 import { AudioSession } from "./audio.js";
 export { AudioSession } from "./audio.js";
+export { rankAudioTracks, rankSubtitleTracks } from "./track_selection.js";
 
 // A page may only construct a worker from its own origin, so a worker script on
 // another origin (a CDN copy of this package) is started through a same-origin

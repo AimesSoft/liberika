@@ -1338,6 +1338,7 @@ impl PlaybackSession {
             selected_streams.push(stream_index);
         }
         let mut external_subtitles = Vec::new();
+        let mut preferred_external_ids = Vec::new();
         for ext in &request.external_subtitles {
             let id = crate::core::next_external_subtitle_track_id();
             let mut sub_config = SubtitleTrackConfig::external(id, ext.uri.clone());
@@ -1350,6 +1351,13 @@ impl PlaybackSession {
                     info.title = track.title.clone();
                     info.language = track.language.clone();
                     info.codec = session.codec().map(str::to_string);
+                    info.uri = match &track.source {
+                        SubtitleTrackSource::External { uri } => Some(uri.clone()),
+                        SubtitleTrackSource::Embedded { .. } => None,
+                    };
+                    if ext.preferred {
+                        preferred_external_ids.push(track.id);
+                    }
                     probe.tracks.push(info);
                     probe.subtitles.push(track);
                     external_subtitles.push(session);
@@ -1365,9 +1373,12 @@ impl PlaybackSession {
                 }
             }
         }
-        let subtitle_track_candidates = crate::subtitle_selection::ranked_subtitle_tracks(
-            &probe.tracks,
-            &request.preferred_subtitle_languages,
+        let subtitle_track_candidates = crate::subtitle_selection::prioritize_preferred_tracks(
+            crate::subtitle_selection::ranked_subtitle_tracks(
+                &probe.tracks,
+                &request.preferred_subtitle_languages,
+            ),
+            &preferred_external_ids,
         );
         let mut subtitle_decoder = None;
         let mut opened_subtitle_track: Option<i64> = None;
@@ -1881,6 +1892,10 @@ impl PlaybackSession {
         info.title = track.title.clone();
         info.language = track.language.clone();
         info.codec = external.codec().map(str::to_string);
+        info.uri = match &track.source {
+            SubtitleTrackSource::External { uri } => Some(uri.clone()),
+            SubtitleTrackSource::Embedded { .. } => None,
+        };
         info.selected = true;
         self.info.tracks.push(info);
         self.info.subtitle_tracks.push(track.clone());

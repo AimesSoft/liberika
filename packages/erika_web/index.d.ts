@@ -196,3 +196,8 @@ export class Player extends EventTarget {
   destroy(): Promise<void>;
 }
 export function toASS(text: string): string;
+export function rankAudioTracks<T extends Partial<Track>>(tracks: T[], preferredLanguages?: string[]): T[];
+export function rankSubtitleTracks<T extends Partial<Track> & { external?: boolean; preferred?: boolean }>(
+  tracks: T[],
+  preferredLanguages?: string[],
+): T[];

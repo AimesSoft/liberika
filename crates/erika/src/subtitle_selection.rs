@@ -76,6 +76,27 @@ pub fn select_preferred_subtitle_track(
         .next()
 }
 
+/// Promotes explicitly preferred track IDs (e.g. a user's previously attached
+/// external subtitle for the current file) ahead of language-ranked candidates
+/// while keeping fallback order intact.
+pub fn prioritize_preferred_tracks(ranked: Vec<i64>, preferred_ids: &[i64]) -> Vec<i64> {
+    if preferred_ids.is_empty() {
+        return ranked;
+    }
+    let mut out = Vec::with_capacity(ranked.len());
+    for &id in preferred_ids {
+        if ranked.contains(&id) && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    for id in ranked {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 fn score_subtitle_track(track: &TrackInfo, prefs: &[ParsedLanguage]) -> i32 {
     let signals = analyze_track(track);
     let mut score = 0i32;
@@ -920,5 +941,12 @@ mod tests {
             ),
             Some(1_000_003)
         );
+    }
+
+    #[test]
+    fn prioritize_preferred_tracks_promotes_manual_choice_and_preserves_fallback() {
+        let ranked = vec![5, 1_000_002, 1_000_001, 4];
+        let prioritized = prioritize_preferred_tracks(ranked, &[1_000_001, 9_999_999, 1_000_001]);
+        assert_eq!(prioritized, vec![1_000_001, 5, 1_000_002, 4]);
     }
 }

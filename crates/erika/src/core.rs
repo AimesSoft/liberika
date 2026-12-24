@@ -169,6 +169,9 @@ pub struct ExternalSubtitleSource {
     pub uri: String,
     pub title: Option<String>,
     pub language: Option<String>,
+    /// Explicitly chosen by the user for this media (e.g. restored manually
+    /// attached subtitle), taking precedence over language-ranked candidates.
+    pub preferred: bool,
 }
 
 impl ExternalSubtitleSource {
@@ -177,6 +180,7 @@ impl ExternalSubtitleSource {
             uri: uri.into(),
             title: None,
             language: None,
+            preferred: false,
         }
     }
 
@@ -193,6 +197,11 @@ impl ExternalSubtitleSource {
         if !language.trim().is_empty() {
             self.language = Some(language);
         }
+        self
+    }
+
+    pub fn with_preferred(mut self, preferred: bool) -> Self {
+        self.preferred = preferred;
         self
     }
 }
@@ -474,6 +483,7 @@ pub struct TrackInfo {
     pub selected: bool,
     pub source: TrackSource,
     pub can_remove: bool,
+    pub uri: Option<String>,
 }
 
 impl TrackInfo {
@@ -503,6 +513,7 @@ impl TrackInfo {
             selected: false,
             source: TrackSource::Embedded,
             can_remove: false,
+            uri: None,
         }
     }
 
