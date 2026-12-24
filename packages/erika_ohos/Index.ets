@@ -10,6 +10,7 @@ export {
   ErikaOpenOptions,
   ErikaPlayerConfig,
   ErikaSendDanmakuOptions,
+  ErikaSubtitleLayout,
   ErikaSubtitleStyleOptions,
   ErikaSurfaceOptions,
 } from './src/main/ets/ErikaPlayer';

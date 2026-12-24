@@ -109,6 +109,10 @@ struct VideoPage {
 
 `renderTick()` は診断とフレーム状態を表す `ErikaNativeResponse` を返します。音声のみの再生では surface を描画せず `audioOnlyTick()` を使います。
 
+## 字幕の配置
+
+同じパッケージから `ErikaSubtitleLayout` をインポートします。`player.setSubtitleLayout(ErikaSubtitleLayout.Output)` で字幕を黒帯を含む領域に配置できます。`ErikaSubtitleLayout.Picture` で既定の映像基準に戻ります。
+
 ## HTTP オプション
 
 HTTP(S) 再生時、`open` にリクエストヘッダー、先読み範囲、巻き戻し用キャッシュ容量を指定できます。

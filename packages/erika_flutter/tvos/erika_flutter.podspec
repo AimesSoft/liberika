@@ -45,6 +45,7 @@ Pod::Spec.new do |s|
     erika_presenter_set_danmaku_track_offset
     erika_presenter_set_playback_rate
     erika_presenter_set_subtitle_scale
+    erika_presenter_set_subtitle_layout
     erika_presenter_set_upscaler
     erika_presenter_set_volume
     erika_presenter_stop

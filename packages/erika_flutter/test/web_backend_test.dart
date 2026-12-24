@@ -110,6 +110,9 @@ class _FakeHandle implements ErikaWebPlayerHandle {
   @override
   Future<void> setSubtitleDelay(double seconds) async => delay = seconds;
   @override
+  Future<void> setSubtitleLayout(String layout) async =>
+      calls.add('subtitleLayout $layout');
+  @override
   Future<void> configureSubtitles({double? scale}) async =>
       calls.add('subtitleScale $scale');
   @override
@@ -568,6 +571,12 @@ void main() {
 
         expect((await json('setMuted', {'muted': true}))['ok'], isTrue);
         expect((await json('volume'))['value'], {'volume': 1.0, 'muted': true});
+        for (final layout in ErikaSubtitleLayout.values) {
+          final reply = await json('setSubtitleLayout', {'layout': layout.nativeValue});
+          expect(reply['ok'], isTrue);
+          expect(handle.calls.last, 'subtitleLayout ${layout.name}');
+        }
+        expect((await json('setSubtitleLayout', {'layout': 9}))['ok'], isFalse);
         await json('setSubtitleDelay', {'delayMicros': -250000});
         expect(handle.delay, -0.25);
         expect((await json('subtitleDelay'))['value'], {

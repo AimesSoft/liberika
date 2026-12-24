@@ -6,11 +6,11 @@ import java.util.concurrent.atomic.AtomicLong
 internal class AndroidPlayerHost(
     val handle: Long,
     val requestedOutputMode: Int,
+    val videoAlphaMode: Int,
     allowBackgroundPlayback: Boolean,
     private val presenterThread: AndroidPresenterThread,
 ) {
-    val requiresExtendedLinearSurface: Boolean
-        get() = requestedOutputMode == 2
+    val surfaceMode = androidVideoSurfaceMode(requestedOutputMode, videoAlphaMode)
     var attachedView: ErikaAndroidVideoView? = null
     val httpOpens = AndroidHttpOpenCancellation(handle)
     private val playbackTracker = AndroidPlaybackTracker()

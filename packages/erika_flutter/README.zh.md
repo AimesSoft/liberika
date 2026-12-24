@@ -54,6 +54,8 @@ await player.loadDanmakuFile('https://example.com/ep1.xml');
 await player.sendDanmaku('Hello');
 ```
 
+字幕默认按视频画面定位。调用 `await player.setSubtitleLayout(ErikaSubtitleLayout.output)` 可让字幕使用包含黑边的完整输出区域。用 `ErikaSubtitleLayout.picture` 恢复相对画面的 ASS 定位。如果运行库缺少此命令，方法会返回 `false`。
+
 内嵌的 ASS 字幕（包括附带的字体）由引擎渲染。
 
 ## 网络媒体
@@ -84,8 +86,7 @@ final bytes = await player.screenshot(
 
 ## HDR
 
-Apple 平台会自动在 SDR 和 EDR 之间切换。要指定模式，传入 `outputMode`
-（`ErikaOutputMode.sdr`、`appleEdr`，或 Android 上的 `extendedLinear`）：
+Android 默认输出 SDR。不透明视频指定 `ErikaOutputMode.auto` 后使用直接合成的 `SurfaceView`，当显示器、Vulkan 交换链和原生窗口均支持 BT.2020/PQ 时，HDR 视频可以输出 HDR10。SDR 片源保持 SDR。FP16 scRGB 使用 `ErikaOutputMode.extendedLinear`。Apple 平台可自动切换 SDR 和 EDR。
 
 ```dart
 final player = ErikaPlayer(

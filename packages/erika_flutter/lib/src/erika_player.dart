@@ -343,10 +343,27 @@ const int kErikaSubtitleOverrideAll =
     kErikaSubtitleOverrideMargins |
     kErikaSubtitleOverrideBlur;
 
+/// Coordinate space used by subtitles during playback and frame export.
+enum ErikaSubtitleLayout {
+  /// Keep subtitles inside the video picture (default).
+  picture(0),
+
+  /// Use the whole output, including the black bars around the video.
+  output(1);
+
+  const ErikaSubtitleLayout(this.nativeValue);
+
+  final int nativeValue;
+}
+
 enum ErikaOutputMode {
   sdr(0),
   appleEdr(1),
   extendedLinear(2),
+
+  /// Chooses output based on the source and the attached display. On Android,
+  /// opaque HDR content can use a directly composed Vulkan HDR10 SurfaceView.
+  /// SDR content and unsupported HDR paths use SDR output.
   auto(3);
 
   const ErikaOutputMode(this.nativeValue);
@@ -434,6 +451,10 @@ enum ErikaOutputFallbackReason {
   scrgbDataSpaceVerificationFailed(6, 'scrgb_dataspace_verification_failed'),
   surfaceConfigureFailed(7, 'surface_configure_failed'),
   legacyAppleEdrUnsupported(8, 'legacy_apple_edr_unsupported'),
+  hdr10SurfaceFormatUnavailable(9, 'hdr10_surface_format_unavailable'),
+  bt2020PqDataSpaceVerificationFailed(
+      10, 'bt2020_pq_dataspace_verification_failed'),
+  hdr10OpaqueSurfaceRequired(11, 'hdr10_opaque_surface_required'),
   unknown(-1, 'unknown');
 
   const ErikaOutputFallbackReason(this.nativeValue, this.label);
@@ -452,6 +473,9 @@ enum ErikaOutputFallbackReason {
       6 => ErikaOutputFallbackReason.scrgbDataSpaceVerificationFailed,
       7 => ErikaOutputFallbackReason.surfaceConfigureFailed,
       8 => ErikaOutputFallbackReason.legacyAppleEdrUnsupported,
+      9 => ErikaOutputFallbackReason.hdr10SurfaceFormatUnavailable,
+      10 => ErikaOutputFallbackReason.bt2020PqDataSpaceVerificationFailed,
+      11 => ErikaOutputFallbackReason.hdr10OpaqueSurfaceRequired,
       _ => ErikaOutputFallbackReason.unknown,
     };
   }
@@ -1568,6 +1592,19 @@ class ErikaPlayer {
   /// [loadUpscalerModel].
   Future<void> clearUpscalerModel() async {
     await _invokeForPlayer('clearUpscalerModel');
+  }
+
+  /// Changes the subtitle canvas without resizing video or danmaku.
+  /// Returns false if the loaded runtime does not support this setting.
+  Future<bool> setSubtitleLayout(ErikaSubtitleLayout layout) async {
+    try {
+      final reply = await invokeJson('setSubtitleLayout', {
+        'layout': layout.nativeValue,
+      });
+      return reply['ok'] == true;
+    } on UnsupportedError {
+      return false;
+    }
   }
 
   Future<void> setSubtitleScale(double scale) async {

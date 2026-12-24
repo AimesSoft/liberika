@@ -475,18 +475,24 @@ class _ErikaAndroidVideoViewState extends State<_ErikaAndroidVideoView> {
   int _attachmentGeneration = 0;
   int _surfaceGeneration = 0;
 
-  bool _usesExtendedLinearSurface(ErikaPlayer player) =>
-      player.outputMode == ErikaOutputMode.extendedLinear;
+  // TextureView is needed for per-pixel alpha. Auto only negotiates HDR10
+  // on an opaque, directly composed SurfaceView.
+  ErikaOutputMode _surfaceMode(ErikaPlayer player) =>
+      switch (player.outputMode) {
+        ErikaOutputMode.extendedLinear => ErikaOutputMode.extendedLinear,
+        ErikaOutputMode.auto
+            when player.videoAlphaMode == ErikaVideoAlphaMode.opaque =>
+          ErikaOutputMode.auto,
+        _ => ErikaOutputMode.sdr,
+      };
 
-  Object _surfaceConfigurationKey(ErikaPlayer player) {
-    if (!_usesExtendedLinearSurface(player)) {
-      return 'sdr';
-    }
-    final headroom = player.edrHeadroom;
-    return headroom == null
-        ? 'extended-linear:auto'
-        : 'extended-linear:$headroom';
-  }
+  Object _surfaceConfigurationKey(ErikaPlayer player) => (
+        _surfaceMode(player),
+        player.videoAlphaMode,
+        player.outputMode == ErikaOutputMode.extendedLinear
+            ? player.edrHeadroom
+            : null,
+      );
 
   @override
   void didUpdateWidget(covariant _ErikaAndroidVideoView oldWidget) {
@@ -609,22 +615,21 @@ class _ErikaAndroidVideoViewState extends State<_ErikaAndroidVideoView> {
 
   @override
   Widget build(BuildContext context) {
-    final extendedLinear = _usesExtendedLinearSurface(widget.player);
+    final surfaceMode = _surfaceMode(widget.player);
+    final useHdrSurface = surfaceMode != ErikaOutputMode.sdr;
     final surfaceGeneration = _surfaceGeneration;
     final creationParams = <String, Object?>{
       if (widget.debugLabel case final label?) 'debugLabel': label,
-      'outputMode': extendedLinear
-          ? ErikaOutputMode.extendedLinear.nativeValue
-          : ErikaOutputMode.sdr.nativeValue,
-      if (extendedLinear)
+      'outputMode': surfaceMode.nativeValue,
+      if (surfaceMode == ErikaOutputMode.extendedLinear)
         'requestedHdrHeadroom': widget.player.edrHeadroom ?? 0.0,
-      if (extendedLinear) 'composition': 'hybrid',
+      if (useHdrSurface) 'composition': 'hybrid',
       if (widget.player.videoAlphaMode != ErikaVideoAlphaMode.opaque)
         'videoAlphaMode': widget.player.videoAlphaMode.nativeValue,
     };
-    if (!extendedLinear) {
+    if (!useHdrSurface) {
       return AndroidView(
-        key: const ValueKey<String>('erika-android-sdr-texture-view'),
+        key: ValueKey<Object>(_surfaceConfigurationKey(widget.player)),
         viewType: 'erika_flutter/video_view',
         layoutDirection: TextDirection.ltr,
         creationParamsCodec: const StandardMessageCodec(),
