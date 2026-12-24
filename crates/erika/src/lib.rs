@@ -4,6 +4,8 @@ pub mod android;
 pub mod apple;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod audio;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod audio_selection;
 mod color_glyph;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod core;

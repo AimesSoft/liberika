@@ -113,7 +113,7 @@ impl Default for PlayerId {
     }
 }
 
-fn next_external_subtitle_track_id() -> i64 {
+pub(crate) fn next_external_subtitle_track_id() -> i64 {
     let offset = NEXT_EXTERNAL_SUBTITLE_TRACK_ID.fetch_add(1, Ordering::Relaxed);
     EXTERNAL_SUBTITLE_TRACK_ID_BASE.saturating_add(offset.min(i64::MAX as u64) as i64)
 }
@@ -163,6 +163,52 @@ pub enum MediaSourceHint {
     Http,
 }
 
+/// An external sidecar subtitle attached alongside a media request at open time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalSubtitleSource {
+    pub uri: String,
+    pub title: Option<String>,
+    pub language: Option<String>,
+}
+
+impl ExternalSubtitleSource {
+    pub fn new(uri: impl Into<String>) -> Self {
+        Self {
+            uri: uri.into(),
+            title: None,
+            language: None,
+        }
+    }
+
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        let title = title.into();
+        if !title.trim().is_empty() {
+            self.title = Some(title);
+        }
+        self
+    }
+
+    pub fn with_language(mut self, language: impl Into<String>) -> Self {
+        let language = language.into();
+        if !language.trim().is_empty() {
+            self.language = Some(language);
+        }
+        self
+    }
+}
+
+impl From<String> for ExternalSubtitleSource {
+    fn from(uri: String) -> Self {
+        Self::new(uri)
+    }
+}
+
+impl From<&str> for ExternalSubtitleSource {
+    fn from(uri: &str) -> Self {
+        Self::new(uri)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct MediaRequest {
     pub uri: String,
@@ -185,9 +231,15 @@ pub struct MediaRequest {
     /// so the first frame presented is the one at this position, not the
     /// media's first. `None` (or zero, or past the end) opens at the start.
     pub start_position: Option<Duration>,
+    /// Ordered BCP-47 / ISO-639 language preferences (e.g. `["ja", "zh-Hans"]`)
+    /// used to select the initial audio track when opening media.
+    pub preferred_audio_languages: Vec<String>,
     /// Ordered BCP-47 / ISO-639 language preferences (e.g. `["zh-Hans", "zh"]`)
-    /// used to select the initial embedded subtitle track when opening media.
+    /// used to select the initial subtitle track when opening media.
     pub preferred_subtitle_languages: Vec<String>,
+    /// External sidecar subtitles to open alongside the media so they take part
+    /// in initial subtitle ranking without flashing an embedded track first.
+    pub external_subtitles: Vec<ExternalSubtitleSource>,
 }
 
 /// Hand-written so that credentials carried by custom headers (`Authorization`,
@@ -209,7 +261,9 @@ impl std::fmt::Debug for MediaRequest {
             .field("http_read_ahead_bytes", &self.http_read_ahead_bytes)
             .field("http_back_buffer_bytes", &self.http_back_buffer_bytes)
             .field("http_proxy", &self.http_proxy.as_ref().map(|_| "REDACTED"))
+            .field("preferred_audio_languages", &self.preferred_audio_languages)
             .field("preferred_subtitle_languages", &self.preferred_subtitle_languages)
+            .field("external_subtitles", &self.external_subtitles)
             .finish()
     }
 }
@@ -224,12 +278,30 @@ impl MediaRequest {
             http_back_buffer_bytes: None,
             http_proxy: None,
             start_position: None,
+            preferred_audio_languages: Vec::new(),
             preferred_subtitle_languages: Vec::new(),
+            external_subtitles: Vec::new(),
         }
     }
 
     /// Sets ordered BCP-47 / ISO-639 language tags preferred for automatic
-    /// embedded subtitle track selection on open.
+    /// audio track selection on open.
+    pub fn with_preferred_audio_languages<I, S>(mut self, languages: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.preferred_audio_languages = languages
+            .into_iter()
+            .map(Into::into)
+            .map(|tag| tag.trim().to_string())
+            .filter(|tag| !tag.is_empty())
+            .collect();
+        self
+    }
+
+    /// Sets ordered BCP-47 / ISO-639 language tags preferred for automatic
+    /// subtitle track selection on open.
     pub fn with_preferred_subtitle_languages<I, S>(mut self, languages: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -240,6 +312,20 @@ impl MediaRequest {
             .map(Into::into)
             .map(|tag| tag.trim().to_string())
             .filter(|tag| !tag.is_empty())
+            .collect();
+        self
+    }
+
+    /// Attaches external sidecar subtitles to open alongside the media.
+    pub fn with_external_subtitles<I, S>(mut self, subtitles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<ExternalSubtitleSource>,
+    {
+        self.external_subtitles = subtitles
+            .into_iter()
+            .map(Into::into)
+            .filter(|source| !source.uri.trim().is_empty())
             .collect();
         self
     }
@@ -5237,7 +5323,9 @@ mod tests {
             http_back_buffer_bytes: None,
             http_proxy: None,
             start_position: None,
+            preferred_audio_languages: Vec::new(),
             preferred_subtitle_languages: Vec::new(),
+            external_subtitles: Vec::new(),
         };
         let mut engine = VideoPlaybackEngine::open(
             &request,

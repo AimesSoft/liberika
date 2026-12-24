@@ -10,26 +10,26 @@
 //! 4. Container `default` disposition and original stream order as stable
 //!    tie-breakers.
 
-use crate::core::{TrackInfo, TrackKind};
+use crate::core::{TrackInfo, TrackKind, TrackSource};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Script {
+pub(crate) enum Script {
     Hans,
     Hant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RegionVariant {
+pub(crate) enum RegionVariant {
     LatAm,
     Brazil,
     Europe,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedLanguage {
-    primary: String,
-    script: Option<Script>,
-    region: Option<RegionVariant>,
+pub(crate) struct ParsedLanguage {
+    pub(crate) primary: String,
+    pub(crate) script: Option<Script>,
+    pub(crate) region: Option<RegionVariant>,
 }
 
 #[derive(Debug, Default)]
@@ -80,8 +80,9 @@ fn score_subtitle_track(track: &TrackInfo, prefs: &[ParsedLanguage]) -> i32 {
     let signals = analyze_track(track);
     let mut score = 0i32;
 
+    let is_external = track.source == TrackSource::External;
+    let mut best_lang_score = 0i32;
     if !prefs.is_empty() {
-        let mut best_lang_score = 0i32;
         for (rank, pref) in prefs.iter().enumerate() {
             // Preserve priority order across multiple user languages (cap rank
             // decay so any preferred language still beats unmatched tracks).
@@ -100,6 +101,24 @@ fn score_subtitle_track(track: &TrackInfo, prefs: &[ParsedLanguage]) -> i32 {
             }
         }
         score += best_lang_score;
+    }
+
+    if is_external {
+        if signals.primary_langs.is_empty()
+            && !signals.is_forced_or_signs
+            && !signals.is_commentary
+        {
+            // A neutral exact-stem sidecar (e.g. `ep01.ass` with no explicit
+            // language suffix) was intentionally placed beside the video, so
+            // it beats embedded tracks while yielding to an external sidecar
+            // that explicitly matches the user's top language (e.g. `ep01.sc.ass`).
+            score += 12_500;
+        } else {
+            // External sidecars with an explicit language tag beat embedded
+            // tracks of the same language tier without overriding a much
+            // better-matching embedded language.
+            score += 1_500;
+        }
     }
 
     // Role / completeness penalties: full dialogue always beats forced/signs,
@@ -128,7 +147,7 @@ fn score_subtitle_track(track: &TrackInfo, prefs: &[ParsedLanguage]) -> i32 {
     score
 }
 
-fn match_language_score(
+pub(crate) fn match_language_score(
     pref: &ParsedLanguage,
     cand: &ParsedLanguage,
     is_secondary: bool,
@@ -183,7 +202,29 @@ fn analyze_track(track: &TrackInfo) -> TrackSignals {
     };
 
     let meta_lang = track.language.as_deref().and_then(parse_language_tag);
-    let title = track.title.as_deref().unwrap_or("");
+    // For external sidecars, avoid mistaking release-name tags inside the
+    // video stem (such as `[Eng Sub]` or `[Dual Audio]`) for the subtitle's
+    // own language. Trust explicit `track.language` when provided, and
+    // otherwise inspect only the trailing dot-separated suffix before the
+    // subtitle extension (e.g. `ep01.sc.ass` -> `sc`).
+    let external_title_scope: Option<&str> = if track.source == TrackSource::External {
+        if meta_lang.is_some() {
+            Some("")
+        } else {
+            let raw = track.title.as_deref().unwrap_or("");
+            let stem = strip_subtitle_extension(raw);
+            if let Some((_, suffix)) = stem.rsplit_once('.') {
+                Some(suffix)
+            } else if !raw.contains('[') && !raw.contains('(') && raw.len() <= 32 {
+                Some(stem)
+            } else {
+                Some("")
+            }
+        }
+    } else {
+        None
+    };
+    let title = external_title_scope.unwrap_or_else(|| track.title.as_deref().unwrap_or(""));
     let title_lower = title.to_lowercase();
     let tokens = ascii_word_tokens(&title_lower);
     let hyphen_tokens = ascii_hyphen_tokens(&title_lower);
@@ -370,7 +411,7 @@ fn analyze_track(track: &TrackInfo) -> TrackSignals {
     signals
 }
 
-fn region_applies_to_lang(region: Option<RegionVariant>, primary: &str) -> bool {
+pub(crate) fn region_applies_to_lang(region: Option<RegionVariant>, primary: &str) -> bool {
     matches!(
         (region, primary),
         (Some(RegionVariant::LatAm | RegionVariant::Europe), "es")
@@ -378,7 +419,7 @@ fn region_applies_to_lang(region: Option<RegionVariant>, primary: &str) -> bool 
     )
 }
 
-fn detect_other_title_languages(
+pub(crate) fn detect_other_title_languages(
     title_lower: &str,
     tokens: &[&str],
     title_region: Option<RegionVariant>,
@@ -460,7 +501,7 @@ fn detect_other_title_languages(
     out
 }
 
-fn parse_language_tag(raw: &str) -> Option<ParsedLanguage> {
+pub(crate) fn parse_language_tag(raw: &str) -> Option<ParsedLanguage> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -602,31 +643,43 @@ fn normalize_iso_language(code: &str) -> Option<&'static str> {
     }
 }
 
-fn ascii_word_tokens(lower: &str) -> Vec<&str> {
+fn strip_subtitle_extension(name: &str) -> &str {
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "ass" | "ssa" | "srt" | "vtt" | "sup" | "sub" | "idx"
+        ) {
+            return stem;
+        }
+    }
+    name
+}
+
+pub(crate) fn ascii_word_tokens(lower: &str) -> Vec<&str> {
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|part| !part.is_empty())
         .collect()
 }
 
-fn ascii_hyphen_tokens(lower: &str) -> Vec<&str> {
+pub(crate) fn ascii_hyphen_tokens(lower: &str) -> Vec<&str> {
     lower
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
         .filter(|part| part.contains('-') || part.contains('_'))
         .collect()
 }
 
-fn has_token(tokens: &[&str], needle: &str) -> bool {
+pub(crate) fn has_token(tokens: &[&str], needle: &str) -> bool {
     tokens.iter().any(|t| *t == needle)
 }
 
-fn has_any_token(tokens: &[&str], needles: &[&str]) -> bool {
+pub(crate) fn has_any_token(tokens: &[&str], needles: &[&str]) -> bool {
     tokens
         .iter()
         .any(|t| needles.iter().any(|needle| t == needle))
 }
 
-fn contains_any(text: &str, needles: &[&str]) -> bool {
+pub(crate) fn contains_any(text: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| text.contains(needle))
 }
 
@@ -805,6 +858,67 @@ mod tests {
         assert_eq!(
             select_preferred_subtitle_track(&tracks, &["en".into()]),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn external_sidecar_beats_embedded_pgs_and_ignores_release_eng_tag_in_stem() {
+        let mut ext_neutral = TrackInfo::external(1_000_001, TrackKind::Subtitle);
+        ext_neutral.title =
+            Some("[Anime Time] Fullmetal Alchemist [Eng Sub] - 001.ass".into());
+        ext_neutral.codec = Some("ass".into());
+
+        let mut ext_sc = TrackInfo::external(1_000_002, TrackKind::Subtitle);
+        ext_sc.title = Some("[Anime Time] Fullmetal Alchemist - 001.sc.ass".into());
+        ext_sc.codec = Some("ass".into());
+
+        let mut ext_tc = TrackInfo::external(1_000_003, TrackKind::Subtitle);
+        ext_tc.title = Some("[Anime Time] Fullmetal Alchemist - 001.tc.ass".into());
+        ext_tc.codec = Some("ass".into());
+
+        let embedded_en_signs = sub(
+            3,
+            Some("eng"),
+            Some("Signs & Songs"),
+            Some("hdmv_pgs_subtitle"),
+            true,
+            true,
+            false,
+        );
+        let embedded_en_full = sub(
+            4,
+            Some("eng"),
+            Some("Dialogue"),
+            Some("hdmv_pgs_subtitle"),
+            false,
+            false,
+            false,
+        );
+
+        // Neutral exact-stem `.ass` beats embedded English PGS even if the
+        // release filename contains `[Eng Sub]`.
+        assert_eq!(
+            select_preferred_subtitle_track(
+                &[embedded_en_signs.clone(), embedded_en_full.clone(), ext_neutral.clone()],
+                &["zh-Hans".into(), "zh".into()]
+            ),
+            Some(1_000_001)
+        );
+        // Explicit `.sc.ass` beats neutral `.ass` and `.tc.ass` for zh-Hans.
+        assert_eq!(
+            select_preferred_subtitle_track(
+                &[embedded_en_full.clone(), ext_neutral.clone(), ext_tc.clone(), ext_sc.clone()],
+                &["zh-Hans".into(), "zh".into()]
+            ),
+            Some(1_000_002)
+        );
+        // Explicit `.tc.ass` beats `.sc.ass` for zh-Hant.
+        assert_eq!(
+            select_preferred_subtitle_track(
+                &[embedded_en_full, ext_neutral, ext_sc, ext_tc],
+                &["zh-Hant".into(), "zh".into()]
+            ),
+            Some(1_000_003)
         );
     }
 }

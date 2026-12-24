@@ -1059,16 +1059,9 @@ impl PlaybackSession {
             .iter()
             .find(|track| track.kind == TrackKind::Video)
             .map(|track| track.id as i32);
-        let audio_track_candidates = demuxer
-            .probe()
-            .tracks
-            .iter()
-            .filter(|track| track.kind == TrackKind::Audio)
-            .map(|track| track.id as i32)
-            .collect::<Vec<_>>();
-        let subtitle_track_candidates = crate::subtitle_selection::ranked_subtitle_tracks(
+        let audio_track_candidates = crate::audio_selection::ranked_audio_tracks(
             &demuxer.probe().tracks,
-            &request.preferred_subtitle_languages,
+            &request.preferred_audio_languages,
         )
         .into_iter()
         .map(|id| id as i32)
@@ -1344,16 +1337,65 @@ impl PlaybackSession {
         if let Some(stream_index) = selected_audio_track {
             selected_streams.push(stream_index);
         }
+        let mut external_subtitles = Vec::new();
+        for ext in &request.external_subtitles {
+            let id = crate::core::next_external_subtitle_track_id();
+            let mut sub_config = SubtitleTrackConfig::external(id, ext.uri.clone());
+            sub_config.title = ext.title.clone();
+            sub_config.language = ext.language.clone();
+            match ExternalSubtitleSession::open(sub_config) {
+                Ok(session) => {
+                    let track = session.track().clone();
+                    let mut info = TrackInfo::external(track.id, TrackKind::Subtitle);
+                    info.title = track.title.clone();
+                    info.language = track.language.clone();
+                    info.codec = session.codec().map(str::to_string);
+                    probe.tracks.push(info);
+                    probe.subtitles.push(track);
+                    external_subtitles.push(session);
+                }
+                Err(error) => {
+                    trace::diagnostic_at(
+                        trace::LogLevel::Warn,
+                        format!(
+                            "Erika playback initial external subtitle open failed ({}): {error}",
+                            ext.uri
+                        ),
+                    );
+                }
+            }
+        }
+        let subtitle_track_candidates = crate::subtitle_selection::ranked_subtitle_tracks(
+            &probe.tracks,
+            &request.preferred_subtitle_languages,
+        );
         let mut subtitle_decoder = None;
-        let mut opened_subtitle_track = None;
-        for stream_index in subtitle_track_candidates {
+        let mut opened_subtitle_track: Option<i64> = None;
+        for track_id in subtitle_track_candidates {
+            if let Some(ext) = external_subtitles
+                .iter_mut()
+                .find(|session| session.track().id == track_id)
+            {
+                if let Err(error) = ext.seek(Duration::ZERO) {
+                    trace::diagnostic_at(
+                        trace::LogLevel::Warn,
+                        format!(
+                            "Erika playback initial external subtitle seek failed (track {track_id}): {error}"
+                        ),
+                    );
+                    continue;
+                }
+                opened_subtitle_track = Some(track_id);
+                break;
+            }
+            let stream_index = track_id as i32;
             match codec_parameters_for(&codec_parameters, stream_index).and_then(|parameters| {
                 SubtitleDecoder::open_owned_with_fonts(parameters, subtitle_fonts.clone())
                     .map_err(Into::into)
             }) {
                 Ok(decoder) => {
                     selected_streams.push(stream_index);
-                    opened_subtitle_track = Some(stream_index);
+                    opened_subtitle_track = Some(track_id);
                     subtitle_decoder = Some(decoder);
                     break;
                 }
@@ -1399,7 +1441,7 @@ impl PlaybackSession {
             &mut probe.tracks,
             selected_video_track.map(i64::from),
             selected_audio_track.map(i64::from),
-            opened_subtitle_track.map(i64::from),
+            opened_subtitle_track,
         );
         let info = OpenedMediaInfo {
             uri: probe.uri,
@@ -1410,7 +1452,7 @@ impl PlaybackSession {
             video_params,
             selected_video_track: selected_video_track.map(i64::from),
             selected_audio_track: selected_audio_track.map(i64::from),
-            selected_subtitle_track: opened_subtitle_track.map(i64::from),
+            selected_subtitle_track: opened_subtitle_track,
             subtitle_tracks: probe.subtitles,
             video_decode_backend: video_decoder.as_ref().map(Decoder::backend),
             audio_output: audio_decoder.as_ref().map(|_| config.audio_output),
@@ -1429,7 +1471,7 @@ impl PlaybackSession {
             audio_decoder,
             subtitle_decoder,
             subtitle_fonts,
-            external_subtitles: Vec::new(),
+            external_subtitles,
             audio_resampler: None,
             audio_output: config.audio_output,
             audio_output_active: true,
@@ -1838,6 +1880,7 @@ impl PlaybackSession {
         let mut info = TrackInfo::external(track.id, TrackKind::Subtitle);
         info.title = track.title.clone();
         info.language = track.language.clone();
+        info.codec = external.codec().map(str::to_string);
         info.selected = true;
         self.info.tracks.push(info);
         self.info.subtitle_tracks.push(track.clone());
@@ -4192,6 +4235,7 @@ struct ExternalSubtitleSession {
     demuxer: Demuxer,
     decoder: SubtitleDecoder,
     track: SubtitleTrackConfig,
+    codec: Option<String>,
     frames: VecDeque<DecodedSubtitleFrame>,
     eof: bool,
 }
@@ -4209,12 +4253,12 @@ impl ExternalSubtitleSession {
             None => source_from_uri_with_hint(&uri, crate::core::MediaSourceHint::Auto)?,
         };
         let mut demuxer = Demuxer::open_source_without_fonts(source)?;
-        let stream_index = demuxer
+        let (stream_index, codec) = demuxer
             .probe()
             .tracks
             .iter()
             .find(|track| track.kind == TrackKind::Subtitle)
-            .map(|track| track.id as i32)
+            .map(|track| (track.id as i32, track.codec.clone()))
             .ok_or(PlaybackError::NoSubtitleTrack)?;
         let decoder = demuxer.open_subtitle_decoder(stream_index)?;
         demuxer.set_stream_selection(StreamSelection::only([stream_index]))?;
@@ -4236,6 +4280,7 @@ impl ExternalSubtitleSession {
             demuxer,
             decoder,
             track: config,
+            codec,
             frames: VecDeque::new(),
             eof: false,
         })
@@ -4243,6 +4288,10 @@ impl ExternalSubtitleSession {
 
     fn track(&self) -> &SubtitleTrackConfig {
         &self.track
+    }
+
+    fn codec(&self) -> Option<&str> {
+        self.codec.as_deref()
     }
 
     fn pump_until(&mut self, media_time: Duration) -> Result<()> {
@@ -4354,13 +4403,46 @@ fn external_subtitle_source(uri: &str) -> Option<Box<dyn source::MediaSource>> {
     ))
 }
 
+fn percent_decode_uri_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn external_subtitle_title(uri: &str) -> Option<String> {
-    let leaf = uri
-        .rsplit_once('/')
-        .map(|(_, leaf)| leaf)
-        .unwrap_or(uri)
+    let without_query = uri.split(['?', '#']).next().unwrap_or(uri);
+    let leaf = without_query
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(without_query)
         .trim();
-    (!leaf.is_empty()).then_some(leaf.to_string())
+    if leaf.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode_uri_component(leaf);
+    let trimmed = decoded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 fn codec_parameters_for(
@@ -7253,7 +7335,9 @@ mod tests {
             http_back_buffer_bytes: None,
             http_proxy: None,
             start_position: None,
+            preferred_audio_languages: Vec::new(),
             preferred_subtitle_languages: Vec::new(),
+            external_subtitles: Vec::new(),
         };
         let config = PlaybackSessionConfig {
             video_decode: VideoDecodePreference::Software,
@@ -9492,7 +9576,9 @@ mod tests {
             http_back_buffer_bytes: None,
             http_proxy: None,
             start_position: None,
+            preferred_audio_languages: Vec::new(),
             preferred_subtitle_languages: Vec::new(),
+            external_subtitles: Vec::new(),
         };
         let config = PlaybackSessionConfig {
             video_decode: VideoDecodePreference::Software,
@@ -10294,6 +10380,21 @@ mod tests {
         assert!(
             engine.tick_audio_at(now).unwrap().is_none(),
             "900 ms media lead exceeds the 840 ms effective lead window at 2.0x"
+        );
+    }
+
+    #[test]
+    fn external_subtitle_title_percent_decodes_file_uris() {
+        assert_eq!(
+            external_subtitle_title(
+                "file:///C:/Users/x/%5BAnime%20Time%5D%20Fullmetal%20Alchemist%20-%20026.ass"
+            )
+            .as_deref(),
+            Some("[Anime Time] Fullmetal Alchemist - 026.ass")
+        );
+        assert_eq!(
+            external_subtitle_title("file:///tmp/%E9%92%A2%E7%82%BC.sc.ass").as_deref(),
+            Some("钢炼.sc.ass")
         );
     }
 }

@@ -316,3 +316,25 @@ test('WebSrPlanner rejects adversarial mpv shaders and corrupt .esr without trap
     danmaku.free();
   }
 });
+
+test("web track selection picks Japanese audio for dual-audio anime and ranks subtitles", async () => {
+  const { rankAudioTracks, rankSubtitleTracks } = await import("../track_selection.js");
+  const audioTracks = [
+    { id: 1, type: "audio", language: "eng", name: "English", default: true },
+    { id: 2, type: "audio", language: "jpn", name: "Japanese", default: false },
+    { id: 3, type: "audio", language: "jpn", name: "Japanese Commentary", default: false },
+  ];
+  assert.equal(rankAudioTracks(audioTracks, ["ja", "zh-Hans", "zh"])[0].id, 2);
+  assert.equal(rankAudioTracks(audioTracks, ["zh-Hans", "zh", "ja"])[0].id, 2);
+  assert.equal(rankAudioTracks(audioTracks, ["en", "ja"])[0].id, 1);
+
+  const subTracks = [
+    { id: 3, type: "subtitle", language: "eng", name: "Signs & Songs", codec: "ass", default: true },
+    { id: 4, type: "subtitle", language: "eng", name: "Dialogue", codec: "ass", default: false },
+    { id: 5, type: "subtitle", language: "chi", name: "简体中文", codec: "ass", default: false },
+    { id: 6, type: "subtitle", language: "chi", name: "繁體中文", codec: "ass", default: false },
+  ];
+  assert.equal(rankSubtitleTracks(subTracks, ["zh-Hans", "zh"])[0].id, 5);
+  assert.equal(rankSubtitleTracks(subTracks, ["zh-Hant", "zh"])[0].id, 6);
+  assert.equal(rankSubtitleTracks(subTracks, ["en"])[0].id, 4);
+});

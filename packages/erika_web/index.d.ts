@@ -147,7 +147,14 @@ export class Player extends EventTarget {
   readonly info: MediaInfo | null;
   readonly renderer: RendererBackend;
   readonly stats: PlayerStats;
-  open(source: File | Blob | string, options?: { hardwareDecode?: boolean }): Promise<MediaInfo>;
+  open(
+    source: File | Blob | string,
+    options?: {
+      hardwareDecode?: boolean;
+      preferredAudioLanguages?: string[];
+      preferredSubtitleLanguages?: string[];
+    },
+  ): Promise<MediaInfo>;
   /** Requests playback without blocking commands on browser audio permission.
    * The play event confirms the clock started; trusted input retries activation. */
   play(): Promise<void>;

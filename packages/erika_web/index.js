@@ -315,7 +315,18 @@ export class Player extends EventTarget {
     this.resetClock(0);
     this.info = null;
     this.stats = {};
-    const info = await this.request("open", { input, epoch: this.generation, hardwareDecode: options.hardwareDecode !== false, rate: this.rate });
+    const info = await this.request("open", {
+      input,
+      epoch: this.generation,
+      hardwareDecode: options.hardwareDecode !== false,
+      rate: this.rate,
+      preferredAudioLanguages: Array.isArray(options.preferredAudioLanguages)
+        ? options.preferredAudioLanguages
+        : [],
+      preferredSubtitleLanguages: Array.isArray(options.preferredSubtitleLanguages)
+        ? options.preferredSubtitleLanguages
+        : [],
+    });
     this.info = info;
     this.dispatchEvent(new CustomEvent("loaded", { detail: info }));
     return info;

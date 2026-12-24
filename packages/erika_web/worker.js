@@ -10,6 +10,7 @@ import { Renderer } from "./renderer.js";
 import { WebGpuRenderer } from "./renderer_webgpu.js";
 import { Source } from "./source.js";
 import { supportedAudio, supportedVideo, videoPacketGate } from "./codecs.js";
+import { rankAudioTracks, rankSubtitleTracks } from "./track_selection.js";
 
 let fallbackFamily = "";
 let emojiCanvas;
@@ -373,7 +374,7 @@ function makeDecoders() {
     audio.configure(audioConfig);
   }
 }
-async function selectTracks(videoId, audioId) {
+async function selectTracks(videoId, audioId, preferredAudioLanguages = []) {
   const videos = info.tracks.filter(
     (t) => t.type === "video" && (videoId == null || t.id === videoId),
   );
@@ -396,9 +397,10 @@ async function selectTracks(videoId, audioId) {
     !info.tracks.some((t) => t.type === "audio" && t.id === audioId)
   )
     throw new Error("Unknown audio track");
-  const audios = info.tracks.filter(
-    (t) => t.type === "audio" && (audioId == null || t.id === audioId),
-  );
+  const audios =
+    audioId == null
+      ? rankAudioTracks(info.tracks, preferredAudioLanguages)
+      : info.tracks.filter((t) => t.type === "audio" && t.id === audioId);
   errors = [];
   if (audioId !== -1)
     for (const t of audios) {
@@ -698,7 +700,14 @@ const methods = {
       upscaler: renderer.getUpscalerStatus(),
     };
   },
-  async open({ input, epoch, hardwareDecode: hardware = true, rate }) {
+  async open({
+    input,
+    epoch,
+    hardwareDecode: hardware = true,
+    rate,
+    preferredAudioLanguages = [],
+    preferredSubtitleLanguages = [],
+  }) {
     hardwareDecode = hardware;
     // Player.open preserves rate across sources; keep the tempo side
     // in sync instead of silently resetting to pitch-shifted 1x audio.
@@ -732,11 +741,12 @@ const methods = {
       }
       bytesCall("erika_add_font", fallback, "fallback");
     }
-    await selectTracks();
+    await selectTracks(null, null, preferredAudioLanguages);
     makeDecoders();
-    const sub = info.tracks.find(
+    const embeddedSubs = info.tracks.filter(
       (t) => t.type === "subtitle" && ["ass", "ssa"].includes(t.codec),
     );
+    const sub = rankSubtitleTracks(embeddedSubs, preferredSubtitleLanguages)[0] ?? null;
     check(media._erika_subtitle_select(sub?.id ?? -1));
     packet = null;
     pendingPackets.length = 0;
