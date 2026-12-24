@@ -125,9 +125,7 @@ fn score_subtitle_track(track: &TrackInfo, prefs: &[ParsedLanguage]) -> i32 {
     }
 
     if is_external {
-        if signals.primary_langs.is_empty()
-            && !signals.is_forced_or_signs
-            && !signals.is_commentary
+        if signals.primary_langs.is_empty() && !signals.is_forced_or_signs && !signals.is_commentary
         {
             // A neutral exact-stem sidecar (e.g. `ep01.ass` with no explicit
             // language suffix) was intentionally placed beside the video, so
@@ -269,18 +267,18 @@ fn analyze_track(track: &TrackInfo) -> TrackSignals {
     let has_trad_cjk = contains_any(
         &title_lower,
         &[
-            "繁體", "繁体", "繁中", "繁日", "繁英", "繁双", "繁雙", "中繁", "正體", "正体",
-            "台灣", "台湾", "香港", "粵語", "粤语",
+            "繁體", "繁体", "繁中", "繁日", "繁英", "繁双", "繁雙", "中繁", "正體", "正体", "台灣",
+            "台湾", "香港", "粵語", "粤语",
         ],
     );
     let has_generic_zh_cjk = contains_any(
         &title_lower,
-        &["中文", "汉语", "漢語", "华语", "華語", "中字", "中英", "中日", "双语", "雙語"],
+        &[
+            "中文", "汉语", "漢語", "华语", "華語", "中字", "中英", "中日", "双语", "雙語",
+        ],
     );
 
-    let meta_is_zh_or_none = meta_lang
-        .as_ref()
-        .is_none_or(|lang| lang.primary == "zh");
+    let meta_is_zh_or_none = meta_lang.as_ref().is_none_or(|lang| lang.primary == "zh");
 
     let has_simp_ascii = has_any_token(
         &tokens,
@@ -299,8 +297,12 @@ fn analyze_track(track: &TrackInfo) -> TrackSignals {
             "jpchs",
             "jpnchs",
         ],
-    ) || has_any_token(&hyphen_tokens, &["zh-hans", "zh-cn", "zh-sg", "zh-chs", "chi-hans", "zho-hans"])
-        || (meta_is_zh_or_none && has_any_token(&tokens, &["cn"]));
+    ) || has_any_token(
+        &hyphen_tokens,
+        &[
+            "zh-hans", "zh-cn", "zh-sg", "zh-chs", "chi-hans", "zho-hans",
+        ],
+    ) || (meta_is_zh_or_none && has_any_token(&tokens, &["cn"]));
 
     let has_trad_ascii = has_any_token(
         &tokens,
@@ -321,18 +323,23 @@ fn analyze_track(track: &TrackInfo) -> TrackSignals {
         ],
     ) || has_any_token(
         &hyphen_tokens,
-        &["zh-hant", "zh-tw", "zh-hk", "zh-mo", "zh-cht", "chi-hant", "zho-hant"],
+        &[
+            "zh-hant", "zh-tw", "zh-hk", "zh-mo", "zh-cht", "chi-hant", "zho-hant",
+        ],
     ) || (meta_is_zh_or_none && has_any_token(&tokens, &["tw", "hk"]));
 
-    let has_generic_zh_ascii = has_any_token(&tokens, &["chinese", "chi", "zho", "zh", "cmn", "mandarin"]);
+    let has_generic_zh_ascii =
+        has_any_token(&tokens, &["chinese", "chi", "zho", "zh", "cmn", "mandarin"]);
 
-    let title_zh_script = match (has_simp_cjk || has_simp_ascii, has_trad_cjk || has_trad_ascii) {
+    let title_zh_script = match (
+        has_simp_cjk || has_simp_ascii,
+        has_trad_cjk || has_trad_ascii,
+    ) {
         (true, false) => Some(Script::Hans),
         (false, true) => Some(Script::Hant),
         _ => None,
     };
-    let title_mentions_zh =
-        title_zh_script.is_some() || has_generic_zh_cjk || has_generic_zh_ascii;
+    let title_mentions_zh = title_zh_script.is_some() || has_generic_zh_cjk || has_generic_zh_ascii;
 
     // 2. Detect regional refinements from title (for Spanish & Portuguese).
     let title_region = if (has_token(&tokens, "latin") && has_token(&tokens, "american"))
@@ -340,7 +347,9 @@ fn analyze_track(track: &TrackInfo) -> TrackSignals {
         || contains_any(&title_lower, &["拉丁美洲", "拉美"])
     {
         Some(RegionVariant::LatAm)
-    } else if has_any_token(&tokens, &["brazilian", "brazil"]) || contains_any(&title_lower, &["巴西"]) {
+    } else if has_any_token(&tokens, &["brazilian", "brazil"])
+        || contains_any(&title_lower, &["巴西"])
+    {
         Some(RegionVariant::Brazil)
     } else if has_any_token(&tokens, &["european", "castilian", "spain", "portugal"])
         || contains_any(&title_lower, &["欧洲", "歐洲"])
@@ -380,7 +389,11 @@ fn analyze_track(track: &TrackInfo) -> TrackSignals {
     // or `"und"`, or to record secondary language of bilingual tracks).
     let title_other_langs = detect_other_title_languages(&title_lower, &tokens, title_region);
     for lang in title_other_langs {
-        if signals.primary_langs.iter().any(|l| l.primary == lang.primary) {
+        if signals
+            .primary_langs
+            .iter()
+            .any(|l| l.primary == lang.primary)
+        {
             continue;
         }
         if signals.primary_langs.is_empty() {
@@ -403,7 +416,17 @@ fn analyze_track(track: &TrackInfo) -> TrackSignals {
             ],
         ) || contains_any(
             &title_lower,
-            &["屏幕字", "屏幕", "特效字", "歌词", "歌詞", "强制", "強制", "仅特效", "僅特效"],
+            &[
+                "屏幕字",
+                "屏幕",
+                "特效字",
+                "歌词",
+                "歌詞",
+                "强制",
+                "強制",
+                "仅特效",
+                "僅特效",
+            ],
         );
         if forced_or_signs_title {
             signals.is_forced_or_signs = true;
@@ -411,7 +434,10 @@ fn analyze_track(track: &TrackInfo) -> TrackSignals {
     }
 
     let commentary_title = has_any_token(&tokens, &["commentary", "comments", "comment"])
-        || contains_any(&title_lower, &["评论", "評論", "解说", "解說", "副音轨", "副音軌"]);
+        || contains_any(
+            &title_lower,
+            &["评论", "評論", "解说", "解說", "副音轨", "副音軌"],
+        );
     if commentary_title {
         signals.is_commentary = true;
     }
@@ -460,7 +486,9 @@ pub(crate) fn detect_other_title_languages(
         }
     };
 
-    if has_any_token(tokens, &["english", "eng"]) || contains_any(title_lower, &["英文", "英语", "英語"]) {
+    if has_any_token(tokens, &["english", "eng"])
+        || contains_any(title_lower, &["英文", "英语", "英語"])
+    {
         push("en");
     }
     if has_any_token(
@@ -469,11 +497,15 @@ pub(crate) fn detect_other_title_languages(
             "japanese", "jpn", "jp", "scjp", "jpsc", "tcjp", "jptc", "chsjp", "chsjpn", "chtjp",
             "chtjpn", "jpchs", "jpcht",
         ],
-    ) || contains_any(title_lower, &["日本語", "日文", "日语", "日語", "简日", "繁日", "中日"])
-    {
+    ) || contains_any(
+        title_lower,
+        &["日本語", "日文", "日语", "日語", "简日", "繁日", "中日"],
+    ) {
         push("ja");
     }
-    if has_any_token(tokens, &["korean", "kor"]) || contains_any(title_lower, &["한국어", "韩语", "韓語", "韩文", "韓文"]) {
+    if has_any_token(tokens, &["korean", "kor"])
+        || contains_any(title_lower, &["한국어", "韩语", "韓語", "韩文", "韓文"])
+    {
         push("ko");
     }
     if has_any_token(tokens, &["french", "fre", "fra", "francais"])
@@ -528,11 +560,7 @@ pub(crate) fn parse_language_tag(raw: &str) -> Option<ParsedLanguage> {
         return None;
     }
     // Strip POSIX encoding/modifier suffixes such as `.UTF-8` or `@euro`.
-    let cleaned = trimmed
-        .split(['.', '@'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let cleaned = trimmed.split(['.', '@']).next().unwrap_or("").trim();
     if cleaned.is_empty() {
         return None;
     }
@@ -576,8 +604,8 @@ pub(crate) fn parse_language_tag(raw: &str) -> Option<ParsedLanguage> {
             "hant" | "cht" | "tw" | "hk" | "mo" | "tc" if primary == "zh" => {
                 script = Some(Script::Hant);
             }
-            "419" | "mx" | "ar" | "co" | "cl" | "pe" | "ve" | "ec" | "uy" | "py" | "bo"
-            | "cr" | "pa" | "gt" | "hn" | "sv" | "ni" | "do" | "cu" | "pr" | "latam"
+            "419" | "mx" | "ar" | "co" | "cl" | "pe" | "ve" | "ec" | "uy" | "py" | "bo" | "cr"
+            | "pa" | "gt" | "hn" | "sv" | "ni" | "do" | "cu" | "pr" | "latam"
                 if primary == "es" =>
             {
                 region = Some(RegionVariant::LatAm);
@@ -732,18 +760,90 @@ mod tests {
             TrackInfo::embedded(0, TrackKind::Video),
             TrackInfo::embedded(1, TrackKind::Audio),
             TrackInfo::embedded(2, TrackKind::Audio),
-            sub(3, Some("eng"), Some("Forced"), Some("subrip"), false, true, false),
+            sub(
+                3,
+                Some("eng"),
+                Some("Forced"),
+                Some("subrip"),
+                false,
+                true,
+                false,
+            ),
             sub(4, Some("eng"), None, Some("subrip"), true, false, false),
-            sub(5, Some("eng"), Some("Dubtitle"), Some("subrip"), false, false, false),
+            sub(
+                5,
+                Some("eng"),
+                Some("Dubtitle"),
+                Some("subrip"),
+                false,
+                false,
+                false,
+            ),
             sub(6, Some("jpn"), None, Some("subrip"), false, false, false),
-            sub(7, Some("jpn"), Some("SDH"), Some("subrip"), false, false, true),
-            sub(14, Some("spa"), Some("Latin American"), Some("subrip"), false, false, false),
-            sub(15, Some("spa"), Some("European"), Some("subrip"), false, false, false),
+            sub(
+                7,
+                Some("jpn"),
+                Some("SDH"),
+                Some("subrip"),
+                false,
+                false,
+                true,
+            ),
+            sub(
+                14,
+                Some("spa"),
+                Some("Latin American"),
+                Some("subrip"),
+                false,
+                false,
+                false,
+            ),
+            sub(
+                15,
+                Some("spa"),
+                Some("European"),
+                Some("subrip"),
+                false,
+                false,
+                false,
+            ),
             sub(29, Some("dut"), None, Some("subrip"), false, false, false),
-            sub(31, Some("por"), Some("Brazilian"), Some("subrip"), false, false, false),
-            sub(32, Some("por"), Some("European"), Some("subrip"), false, false, false),
-            sub(39, Some("chi"), Some("Simplified"), Some("subrip"), false, false, false),
-            sub(40, Some("chi"), Some("Traditional"), Some("subrip"), false, false, false),
+            sub(
+                31,
+                Some("por"),
+                Some("Brazilian"),
+                Some("subrip"),
+                false,
+                false,
+                false,
+            ),
+            sub(
+                32,
+                Some("por"),
+                Some("European"),
+                Some("subrip"),
+                false,
+                false,
+                false,
+            ),
+            sub(
+                39,
+                Some("chi"),
+                Some("Simplified"),
+                Some("subrip"),
+                false,
+                false,
+                false,
+            ),
+            sub(
+                40,
+                Some("chi"),
+                Some("Traditional"),
+                Some("subrip"),
+                false,
+                false,
+                false,
+            ),
         ]
     }
 
@@ -800,9 +900,33 @@ mod tests {
     #[test]
     fn word_boundary_tokenization_prevents_sc_tc_false_positives() {
         let tracks = vec![
-            sub(1, Some("dut"), Some("Dutch"), Some("subrip"), false, false, false),
-            sub(2, Some("eng"), Some("Scottish Description"), Some("subrip"), false, false, false),
-            sub(3, Some("chi"), Some("中文"), Some("ass"), false, false, false),
+            sub(
+                1,
+                Some("dut"),
+                Some("Dutch"),
+                Some("subrip"),
+                false,
+                false,
+                false,
+            ),
+            sub(
+                2,
+                Some("eng"),
+                Some("Scottish Description"),
+                Some("subrip"),
+                false,
+                false,
+                false,
+            ),
+            sub(
+                3,
+                Some("chi"),
+                Some("中文"),
+                Some("ass"),
+                false,
+                false,
+                false,
+            ),
         ];
         // Neither "Dutch" (contains "tc") nor "Scottish Description" (contains "sc")
         // may steal the match from actual Chinese track 3.
@@ -819,11 +943,51 @@ mod tests {
     #[test]
     fn anime_fansub_bilingual_and_codec_tiebreakers() {
         let tracks = vec![
-            sub(1, Some("chi"), Some("简体特效字 Signs & Songs"), Some("ass"), true, false, false),
-            sub(2, Some("chi"), Some("简日双语"), Some("ass"), false, false, false),
-            sub(3, Some("chi"), Some("简体"), Some("subrip"), false, false, false),
-            sub(4, Some("chi"), Some("繁日双语"), Some("ass"), false, false, false),
-            sub(5, Some("jpn"), Some("日本語"), Some("subrip"), false, false, false),
+            sub(
+                1,
+                Some("chi"),
+                Some("简体特效字 Signs & Songs"),
+                Some("ass"),
+                true,
+                false,
+                false,
+            ),
+            sub(
+                2,
+                Some("chi"),
+                Some("简日双语"),
+                Some("ass"),
+                false,
+                false,
+                false,
+            ),
+            sub(
+                3,
+                Some("chi"),
+                Some("简体"),
+                Some("subrip"),
+                false,
+                false,
+                false,
+            ),
+            sub(
+                4,
+                Some("chi"),
+                Some("繁日双语"),
+                Some("ass"),
+                false,
+                false,
+                false,
+            ),
+            sub(
+                5,
+                Some("jpn"),
+                Some("日本語"),
+                Some("subrip"),
+                false,
+                false,
+                false,
+            ),
         ];
         // Simplified Chinese user: skips Signs & Songs (id=1), prefers ASS (id=2) over SRT (id=3).
         assert_eq!(
@@ -845,8 +1009,24 @@ mod tests {
     #[test]
     fn simplified_user_falls_back_to_traditional_when_only_forced_simplified_exists() {
         let tracks = vec![
-            sub(1, Some("chi"), Some("Simplified Forced"), Some("ass"), false, true, false),
-            sub(2, Some("chi"), Some("Traditional"), Some("ass"), false, false, false),
+            sub(
+                1,
+                Some("chi"),
+                Some("Simplified Forced"),
+                Some("ass"),
+                false,
+                true,
+                false,
+            ),
+            sub(
+                2,
+                Some("chi"),
+                Some("Traditional"),
+                Some("ass"),
+                false,
+                false,
+                false,
+            ),
         ];
         assert_eq!(
             select_preferred_subtitle_track(&tracks, &["zh-Hans".into()]),
@@ -857,8 +1037,24 @@ mod tests {
     #[test]
     fn untagged_tracks_with_fansub_titles_still_match() {
         let tracks = vec![
-            sub(1, Some("und"), Some("TC&JP"), Some("ass"), false, false, false),
-            sub(2, Some("und"), Some("JP&SC"), Some("ass"), false, false, false),
+            sub(
+                1,
+                Some("und"),
+                Some("TC&JP"),
+                Some("ass"),
+                false,
+                false,
+                false,
+            ),
+            sub(
+                2,
+                Some("und"),
+                Some("JP&SC"),
+                Some("ass"),
+                false,
+                false,
+                false,
+            ),
         ];
         assert_eq!(
             select_preferred_subtitle_track(&tracks, &["zh-CN".into()]),
@@ -873,8 +1069,24 @@ mod tests {
     #[test]
     fn full_with_signs_title_is_not_penalized_as_forced() {
         let tracks = vec![
-            sub(1, Some("eng"), Some("Signs & Songs"), Some("ass"), false, false, false),
-            sub(2, Some("eng"), Some("Full Subtitles (with Signs)"), Some("ass"), false, false, false),
+            sub(
+                1,
+                Some("eng"),
+                Some("Signs & Songs"),
+                Some("ass"),
+                false,
+                false,
+                false,
+            ),
+            sub(
+                2,
+                Some("eng"),
+                Some("Full Subtitles (with Signs)"),
+                Some("ass"),
+                false,
+                false,
+                false,
+            ),
         ];
         assert_eq!(
             select_preferred_subtitle_track(&tracks, &["en".into()]),
@@ -885,8 +1097,7 @@ mod tests {
     #[test]
     fn external_sidecar_beats_embedded_pgs_and_ignores_release_eng_tag_in_stem() {
         let mut ext_neutral = TrackInfo::external(1_000_001, TrackKind::Subtitle);
-        ext_neutral.title =
-            Some("[Anime Time] Fullmetal Alchemist [Eng Sub] - 001.ass".into());
+        ext_neutral.title = Some("[Anime Time] Fullmetal Alchemist [Eng Sub] - 001.ass".into());
         ext_neutral.codec = Some("ass".into());
 
         let mut ext_sc = TrackInfo::external(1_000_002, TrackKind::Subtitle);
@@ -920,7 +1131,11 @@ mod tests {
         // release filename contains `[Eng Sub]`.
         assert_eq!(
             select_preferred_subtitle_track(
-                &[embedded_en_signs.clone(), embedded_en_full.clone(), ext_neutral.clone()],
+                &[
+                    embedded_en_signs.clone(),
+                    embedded_en_full.clone(),
+                    ext_neutral.clone()
+                ],
                 &["zh-Hans".into(), "zh".into()]
             ),
             Some(1_000_001)
@@ -928,7 +1143,12 @@ mod tests {
         // Explicit `.sc.ass` beats neutral `.ass` and `.tc.ass` for zh-Hans.
         assert_eq!(
             select_preferred_subtitle_track(
-                &[embedded_en_full.clone(), ext_neutral.clone(), ext_tc.clone(), ext_sc.clone()],
+                &[
+                    embedded_en_full.clone(),
+                    ext_neutral.clone(),
+                    ext_tc.clone(),
+                    ext_sc.clone()
+                ],
                 &["zh-Hans".into(), "zh".into()]
             ),
             Some(1_000_002)
