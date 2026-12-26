@@ -13,7 +13,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from web_npm_package import workspace_version
+from web_npm_package import GUIDES, REPOSITORY, workspace_version
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / 'target/web-build'
@@ -73,13 +73,24 @@ def main():
         meson('libass', 'libass-0.17.5', [f'-D{k}=disabled' for k in ['test','compare','profile','fuzz','checkasm','fontconfig','directwrite','coretext','asm','libunibreak']] + ['-Drequire-system-font-provider=false'])
         ffbuild = BUILD / 'ffmpeg'
         ffbuild.mkdir(exist_ok=True)
-        if not (ffbuild / 'config.h').exists():
-            run([SRC / 'FFmpeg-n8.1.2/configure', f'--prefix={PREFIX}', '--target-os=none', '--arch=wasm32', '--enable-cross-compile',
-                 '--cc=emcc', '--cxx=em++', '--ar=emar', '--ranlib=emranlib', '--nm=emnm', '--disable-everything', '--disable-autodetect',
-                 '--disable-asm', '--disable-inline-asm', '--disable-x86asm', '--disable-pthreads', '--disable-network', '--disable-programs', '--disable-doc',
-                 '--disable-avdevice', '--disable-avfilter', '--disable-swscale', '--disable-swresample', '--enable-small',
-                 '--enable-demuxer=mov,matroska,mpegts,avi,flv,ogg,mp3,aac,wav,flac,ass,srt,webvtt',
-                 '--enable-parser=h264,hevc,av1,vp9,aac,mpegaudio,opus,vorbis', '--enable-decoder=ass,ssa,subrip,webvtt', '--extra-cflags=-O3'], ffbuild)
+        ffmpeg_args = [
+            SRC / 'FFmpeg-n8.1.2/configure', f'--prefix={PREFIX}', '--target-os=none', '--arch=wasm32', '--enable-cross-compile',
+            '--cc=emcc', '--cxx=em++', '--ar=emar', '--ranlib=emranlib', '--nm=emnm', '--disable-everything', '--disable-autodetect',
+            '--disable-asm', '--disable-inline-asm', '--disable-x86asm', '--disable-pthreads', '--disable-network', '--disable-programs', '--disable-doc',
+            '--disable-avdevice', '--disable-avfilter', '--disable-swscale', '--disable-swresample', '--enable-small',
+            '--enable-demuxer=mov,matroska,mpegts,avi,flv,ogg,mp3,aac,wav,flac,ass,srt,webvtt',
+            '--enable-parser=h264,hevc,av1,vp9,aac,mpegaudio,opus,vorbis,dvdsub,dvbsub',
+            # Stream probing needs in-band parameter sets and AAC frame timing
+            # for MPEG-TS. WebCodecs still handles audio and video playback.
+            '--enable-bsf=extract_extradata',
+            '--enable-decoder=ass,ssa,subrip,webvtt,movtext,text,aac,pgssub,dvdsub,dvbsub', '--extra-cflags=-O3',
+        ]
+        # Reconfigure existing builds when the enabled demuxers or decoders change.
+        stamp = ffbuild / 'erika-config.args'
+        config = json.dumps(list(map(str, ffmpeg_args)))
+        if not (ffbuild / 'config.h').exists() or not stamp.exists() or stamp.read_text() != config:
+            run(ffmpeg_args, ffbuild)
+            stamp.write_text(config)
         run(['make', '-j', JOBS], ffbuild)
         run(['make', 'install'], ffbuild)
     native = ROOT / 'crates/erika/src/web/media.c'
@@ -94,9 +105,10 @@ def main():
             'cpu_detect_x86.cpp',
         ]
     ]
-    exports = ['malloc','free','erika_set_default_family','erika_open','erika_close','erika_info','erika_read','erika_packet_data','erika_packet_size','erika_packet_stream','erika_packet_time','erika_packet_duration','erika_packet_key','erika_seek','erika_scan','erika_error','erika_subtitle_select','erika_subtitle_load','erika_subtitle_render','erika_subtitle_changed','erika_subtitle_next_change','erika_image_next','erika_image_data','erika_image_width','erika_image_height','erika_image_stride','erika_image_x','erika_image_y','erika_image_color','erika_add_font',
+    exports = ['malloc','free','erika_set_default_family','erika_open','erika_close','erika_info','erika_read','erika_packet_data','erika_packet_size','erika_packet_stream','erika_packet_time','erika_packet_duration','erika_packet_key','erika_seek','erika_scan','erika_error','erika_subtitle_select','erika_subtitle_load','erika_subtitle_render','erika_subtitle_changed','erika_subtitle_mask_key','erika_subtitle_bitmaps','erika_subtitle_next_change','erika_image_next','erika_image_data','erika_image_width','erika_image_height','erika_image_stride','erika_image_x','erika_image_y','erika_image_color','erika_add_font',
                'erika_tempo_create','erika_tempo_set_tempo','erika_tempo_put','erika_tempo_receive','erika_tempo_flush','erika_tempo_destroy']
-    run(['emcc', native, *tempo_sources, '-O3', '-I'+str(PREFIX/'include'), '-I'+str(soundtouch/'include'), '-I'+str(soundtouch/'source'), '-L'+str(PREFIX/'lib'), '-lavformat', '-lavcodec', '-lavutil', '-lass', '-lharfbuzz', '-lfribidi', '-lfreetype', '-lc++',
+    subtitles = [native.with_name(f'subtitle_{unit}.c') for unit in ('track', 'masks', 'packets', 'bitmap')]
+    run(['emcc', native, *subtitles, native.parent.parent/'ffmpeg/transport.c', *tempo_sources, '-O3', '-I'+str(PREFIX/'include'), '-I'+str(soundtouch/'include'), '-I'+str(soundtouch/'source'), '-L'+str(PREFIX/'lib'), '-lavformat', '-lavcodec', '-lavutil', '-lass', '-lharfbuzz', '-lfribidi', '-lfreetype', '-lc++',
          '-sMODULARIZE=1', '-sEXPORT_ES6=1', '-sENVIRONMENT=worker', '-sALLOW_MEMORY_GROWTH=1', '-sMAXIMUM_MEMORY=536870912', '-sSTACK_SIZE=1048576', '-sASYNCIFY=1',
          '-sFILESYSTEM=0', '-sEXPORTED_FUNCTIONS='+json.dumps(['_'+s for s in exports]), '-sEXPORTED_RUNTIME_METHODS=["ccall","UTF8ToString","HEAPU8","HEAPF32"]', '-o', OUT/'media.js'])
     features = ['--no-default-features', '--features', 'libass'] if args.without_fallback_font else []
@@ -112,9 +124,16 @@ def main():
     # Retire the extra file too when rebuilding an existing output directory.
     (OUT/'subfont.ttf').unlink(missing_ok=True)
     shutil.copy2(ROOT/'LICENSE', OUT/'LICENSE')
-    shutil.copy2(ROOT/'docs/web.md', OUT/'WEB-GUIDE.md')
-    shutil.copy2(ROOT/'docs/web.zh.md', OUT/'WEB-GUIDE.zh.md')
-    readme = (OUT/'README.md').read_text().replace('../../docs/web.md', 'WEB-GUIDE.md').replace('../../docs/web.zh.md', 'WEB-GUIDE.zh.md')
+    readme = (OUT/'README.md').read_text()
+    for guide, page in GUIDES:
+        readme = readme.replace(f'](../../docs/{page})', f']({guide})')
+        contents = (ROOT/'docs'/page).read_text()
+        for other_guide, other_page in GUIDES:
+            contents = contents.replace(f']({other_page})', f']({other_guide})')
+        # Only the Web guides ship in the browser archive.
+        contents = contents.replace('](danmaku_architecture',
+                                    f']({REPOSITORY}/blob/v{package["version"]}/docs/danmaku_architecture')
+        (OUT/guide).write_text(contents)
     (OUT/'README.md').write_text(readme)
     licenses = OUT/'licenses'; licenses.mkdir(exist_ok=True)
     shutil.copy2(ROOT/'crates/erika/assets/NOTICE.md', licenses/'FONT-NOTICE.md')

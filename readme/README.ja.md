@@ -20,7 +20,7 @@
 現在のソースには [Web / WASM バックエンド](../docs/web.md) が含まれ、Erika Web に
 組み込み済みです。WebCodecs が映像・音声をデコードし、WASM の libass が字幕の
 フォント・配置・縁取り・エフェクトを描画します。Rust 弾幕と字幕は同じ再生クロックに
-従い、WebGL2 で合成されます。サイト独自の UI を維持したまま、サーバーは元ファイルを
+従い、WebGPU または WebGL2 で合成されます。サイト独自の UI を維持したまま、サーバーは元ファイルを
 HTTP Range で配信でき、字幕の事前抽出や映像への焼き付けは不要です。
 
 0.3.9 では Windows での GPU の選択、Web ランタイムの npm パッケージと WebGPU 超解像、大きな有界 Range を拒否する HTTP オリジンでの 2 GiB を超えるシーク、
@@ -33,6 +33,7 @@ dma-buf 出力、Linux x64 / ARM64 の各 bundled / system 計 4 種のビルド
 
 - VideoToolbox、D3D11VA、MediaCodec、AVCodec によるハードウェアデコードとソフトウェアフォールバック。Linux は実験的に NVDEC / VA-API に対応。
 - Metal、D3D11、wgpu による映像・字幕・弾幕の合成、HDR/EDR、Dolby Vision マッピング、ArtCNN・Anime4K・FSR1 とプラットフォームの超解像（対応状況はデバイスと backend に依存）。
+- [Android の HDR10 自動選択、HDR から SDR への変換の高速化、字幕の位置](../docs/rendering.ja.md)。字幕は映像領域（既定）または黒帯を含む出力全体を基準に配置できます。
 - ローカルファイルと HTTP(S)、カスタムヘッダー、先読みとリワインドキャッシュ。
 - 音声マスタークロック、再生・一時停止・シーク・倍速、トラック切替と外部字幕。
 - Rust、C ABI、Flutter、SwiftPM、OpenHarmony ArkTS から組み込み可能。
@@ -132,11 +133,11 @@ Linux の Rust ホストでは `wgpu` と利用側 workspace のルート manife
 | Android 8+ | MediaCodec / software | wgpu Vulkan / GLES | AAudio | 4 ABI バンドル、Flutter |
 | OpenHarmony API 18+ | AVCodec / software | wgpu | OHAudio | arm64 バンドル、Flutter、OHPM |
 | Linux（実験的） | NVDEC / VA-API / software | wgpu X11 / Wayland | PulseAudio / pipewire-pulse | x64 / ARM64 × bundled / system リリースビルド；Rust、C ABI、Flutter |
-| ブラウザー | WebCodecs | WebGL2 / Canvas | Web Audio | Release の Web archive または JS / WASM ソースビルド |
+| ブラウザー | WebCodecs | WebGPU / WebGL2 | Web Audio | Release の Web archive または JS / WASM ソースビルド |
 
 サーフェスと HDR の対応は [プラットフォーム表](../docs/platform_matrix.zh.md) にまとめています。
 ブラウザー版は現在 SDR 出力で、Chrome で検証済みです。HTTPS または localhost、
-WebCodecs の映像・音声デコード、OffscreenCanvas、WebGL2、Web Audio が必要です。
+WebCodecs の映像・音声デコード、OffscreenCanvas、WebGPU または WebGL2、Web Audio が必要です。
 
 ## 開発
 
@@ -159,7 +160,7 @@ cargo build -p erika_capi
 | `crates/erika_ffmpeg_sys` | FFmpeg bindings |
 | `packages/erika_flutter` | Flutter プラグイン |
 | `packages/erika_ohos` | OpenHarmony ArkTS SDK |
-| `packages/erika_web` | ブラウザー Player、Worker、WebGL2 合成と TypeScript 型 |
+| `packages/erika_web` | ブラウザー Player、Worker、WebGPU または WebGL2 合成と TypeScript 型 |
 | `examples` | ネイティブ、Flutter、ArkTS、ブラウザープレイヤーのサンプル |
 | `xtask` | ネイティブ依存と Web パッケージのビルド |
 | `docs` | ガイドと設計。過去の調査・検証記録は `investigations/` |

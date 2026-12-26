@@ -6,7 +6,7 @@ liberika 是一个可嵌入的 Rust 媒体播放库。宿主应用可以通过 R
 
 浏览器通过 JavaScript / TypeScript `Player` 接入：[Web 后端](web.zh.md) 在 WASM
 中复用 Rust 弹幕和补丁版 libass，使用 FFmpeg 解封装并读取 MKV 字体附件，
-WebCodecs、Web Audio 和 WebGL2 分别提供解码、播放时钟及最终合成。Erika Web
+WebCodecs、Web Audio 和 WebGPU 或 WebGL2 分别提供解码、播放时钟及最终合成。Erika Web
 已采用这条路径。下文概览描述原生运行时；浏览器的 Worker 数据流和生命周期见 Web 指南。
 
 ## 系统概览
@@ -22,7 +22,7 @@ Rust Player Core
   renderer core ──────── color state, render graph, tone map, scaler policy
   Metal renderer ─────── zero-copy NV12/P010, HDR/EDR, subtitle/danmaku pass
   D3D11 renderer ─────── zero-copy D3D11VA, HDR10, subtitle/danmaku pass (Windows)
-  wgpu renderer ──────── cross-platform video, overlays, capture, Android scRGB, OHOS Vulkan
+  wgpu renderer ──────── cross-platform video, overlays, capture, Android HDR10/scRGB, OHOS Vulkan
   presenter runtime ──── ties player + renderer + audio + overlays
   C ABI ──────────────── 版本化公开头文件，两组 handle 接口族
   Flutter plugin ─────── macOS + iOS + tvOS + Windows + Android + OpenHarmony + Linux embedding
@@ -63,6 +63,12 @@ cargo run -p xtask -- deps status
 - **AudioResampler**：封装 `libswresample`，输出 interleaved f32 PCM（默认 48 kHz stereo）。
 - **SubtitleDecoder**：解码内嵌文本和位图字幕流。
 
+Metal、D3D11 和 wgpu 共用 `ffmpeg/software_planar_upload.rs` 中的行校验和打包逻辑。
+NV12、P010LE、YUV420P 和 YUV420P10LE 直接进入上传流程。
+其他软件格式交给 `ffmpeg/software_scaler.rs`。每个渲染器持有一个动态 libswscale 上下文和一帧对齐的输出内存。
+每帧转换都使用当前色彩标记，尺寸或目标格式变化时可更换内存。转换在上传前完成，输出内存独立于解码器。
+精度、回退和测量方法见[渲染指南](rendering.zh.md)。
+
 ## 播放引擎
 
 `PlaybackSession` 负责打开媒体、选择轨道、配置解码后端，并产出视频帧和 PCM 音频块。
@@ -91,15 +97,46 @@ presenter 在输出重置、重新配置、设备状态切换和倍速切换时�
 的倍速。暂停或等待首帧而停驻的时钟保持停驻；后台播放和前台视频恢复期间，
 仍在运行的音频主时钟继续生效。
 
-原有 Rust API `update_audio_clock(snapshot)` 保留给当前时间线的即时同步反馈，
-无法还原缓存快照的原始采样身份；延迟反馈应使用新的观测 API。C ABI 与队列目标
-不变，保留 250 ms 倍速桥接及过渡期间抑制混合倍速反馈的契约。
-音频喂送仍在 presenter tick 中执行，渲染阻塞仍可能造成欠载；时钟恢复不能替代
-音频喂送与渲染的独立调度。
+`update_audio_clock(snapshot)` 适用于当前时间线上的即时采样。可能延迟投递时使用
+带身份的观测 API。切换倍速时，先播放最多 250 ms 的原速率 PCM 和已提交给平台的
+音频，过渡期间暂停使用混合倍速的观测值。
+
+### 原生音频输出线程
+
+播放中第一次有 PCM 可用的 presenter tick 会启动设备线程。该线程负责设备配置、
+补充 PCM、变速、故障恢复和释放。显示线程读取已发布的统计快照。设备线程在收到
+PCM 或控制命令时唤醒，运行时每隔约 16 ms 检查队列和时钟，暂停时休眠。线程创建
+失败时，tick 会同步执行同一套逻辑。跳转或切轨前，先停住解码端与消费端，再清空旧帧。
+
+当前播放代次的第一帧画面成功显示后才能启动音频。纯音频和后台播放可以直接预填，
+播放进度停在起点，直到设备报告实际消费进展。超过 3 秒仍未获得有效反馈就改用
+系统单调时钟。回到前台时，视频从关键帧恢复，正在推进的音频时钟仍然有效。
+
+自然结束时，先送完通道中的 PCM，再取出 SoundTouch 尾部数据。即使最后一段不足
+正常预填量，也会启动设备。环形缓冲区读完并经过平台估算的排队时长后，停用输出并
+发布结束事件。连续 10 秒没有消费进展会解除等待。主动停止和跳转直接丢弃待播数据。
+使用 `Player::subscribe_audio_frames` 的应用自行管理输出，无需回传结束确认。
 
 - **macOS**：CoreAudio 输出，带 ring buffer 和 PTS 跟踪的 clock snapshot。presenter 会把输出快照回传给 player worker 做音频主时钟约束。
 - **iOS**：AudioQueue 输出，使用同样的 ring buffer 和 clock snapshot 模型。
 - Ring buffer：interleaved f32、容量可配、溢出丢最旧、支持音量控制。
+
+桌面端环形队列最多分两段搬运完整的交错帧。`audio/timeline.rs` 按时间段记录起始时间、
+当时的播放倍速和已输出帧数。分批读取和丢弃队首时，PTS 不会反复取整。
+`audio/tempo.rs` 在入队前进行变速处理。
+
+Android AAudio 与鸿蒙 OHAudio 在 `audio/callback.rs` 共用设备控制和断线恢复逻辑。
+设备打开、时间线更新和 SoundTouch 处理由控制线程完成。回调复制原子样本并提交读取位置，
+丢弃复制过程中已被覆盖的前缀，再对有效帧渐变音量。媒体时间和剩余帧数来自同一次读取位置采样。
+PulseAudio 重试规则见 [Linux 接入](linux.zh.md)。
+
+在已连接的 Android 设备上运行 `python3 scripts/check_android.py aaudio::silent_callback --ignored`，
+可用静音 AAudio 流验证暂停、恢复和重新配置。
+四项静音设备测试覆盖 700 ms 渲染阻塞、切轨、后台播放、重播和 1 倍及 2 倍速下的
+短片尾。有原生音频设备时可运行
+`cargo test --locked -p erika --features wgpu --lib presenter::audio_tests:: -- --ignored --test-threads=1`。
+Android 可运行 `python3 scripts/check_android.py presenter::audio_tests:: --ignored`。
+Linux 检查也会在专用的 `erika_ci` 空输出上执行这些测试。
 
 ## 字幕系统
 
@@ -120,7 +157,9 @@ presenter 在输出重置、重新配置、设备状态切换和倍速切换时�
 
 ## 渲染器
 
-HDR 转 SDR 时，Metal、D3D11 和 wgpu 在叠加字幕和弹幕之前保留一张 GPU 纹理。视频帧、输出参数、视口、超分结果或色域 LUT 变化时会重新绘制。每次 tick 仍执行后处理，MAIN 读取纯视频，OUTPUT 读取当次合成结果。比较两次诊断快照中 `hdr.tonemapPasses` 和 `hdr.tonemapCacheHits` 的增量即可查看实际映射次数与复用次数。
+Metal、D3D11 和 wgpu 依据重复帧的比例决定是否保留 HDR 转 SDR 后的纯视频图像。每次呈现都有新帧时，省去额外的拷贝。视频帧、输出、视口、超分结果或色域表变化时会重新绘制。MAIN 后处理读取纯视频，OUTPUT 读取当次合成结果，两者仍逐次执行。
+
+各播放器共用一个后台线程，合并相同的色域表生成请求。GPU 纹理由各渲染器持有。原生 wgpu 还支持在 GPU 上生成 65³ 色调映射表和批量绘制字幕遮罩。性能开关和诊断见[渲染指南](rendering.zh.md)。
 
 ### Metal Renderer（macOS/iOS/tvOS）
 
@@ -152,6 +191,8 @@ Windows 平台的原生渲染器（`renderer/d3d11.rs`）：
 
 - 真正的 `wgpu` 依赖与设备/表面/pipeline 创建。
 - NV12/P010 视频帧上传和 WGSL YCbCr 转换 shader。
+- `wgpu/planar.rs` 轮换上传纹理，`wgpu/staging.rs` 管理单个映射缓冲区。
+  `wgpu/readback.rs` 处理截图和 Linux Flutter 像素交付。字幕图集由 `wgpu/subtitles.rs` 单独管理。
 - Android 通过 AHardwareBuffer/Vulkan 导入 MediaCodec Surface；原生互操作不可用时明确切到 ByteBuffer/CPU upload。
 - 公共 `renderer/frame.rs` 边界统一携带尺寸/色彩元数据，以及 FFmpeg 解码帧或独立的 prepared AHardwareBuffer。MediaCodec Surface 的 AVFrame 会在 playback worker 上、decoder callback context 仍存活时释放；presenter 与 GPU recovery 不再持有 decoder-owned AVFrame。
 - 色彩空间转换、tone mapping（与 Metal 保持同一流水线模型）。
@@ -159,7 +200,8 @@ Windows 平台的原生渲染器（`renderer/d3d11.rs`）：
 - 字幕/弹幕合成、截图，以及可用于无头验证的离屏 render target。即使显示 surface 是 extended-linear，截图也始终离屏渲染到 SDR RGBA8 target，避免把未映射的 scRGB 值当成 SDR 像素输出。
 - 表面句柄模型覆盖 macOS NSView、iOS UIView、Windows HWND、X11/Wayland、Android native window、OpenHarmony `OHNativeWindow`。
 - OpenHarmony 把 AVCodec 的 Surface 输出作为 `OHNativeBuffer` 支撑的 Vulkan 外部图像导入，并用 Vulkan YCbCr sampler 在 GPU 上完成 YUV 转换，解码帧无需 CPU 拷贝即可进入 wgpu 合成器。缺少所需 Vulkan 扩展的设备回退到软解 + CPU 上传，回退过程通过诊断事件上报。
-- Android 提供有界 Vulkan/GLES backend recovery，以及 import、能力、质量降级和 device failure 的结构化日志。其高 headroom 输出是 FP16 **extended-linear scRGB**，不是 HDR10/PQ：renderer 使用 `Rgba16Float`、Vulkan extended-sRGB-linear color space，并在每次 configure/reconfigure 后验证 `ANativeWindow` 的 `ADATASPACE_SCRGB_LINEAR`（`0x18410000`）。Android scRGB 使用 BT.709 primaries，`1.0 = 80 nit`，不会输出 PQ 或 HDR10 static metadata。
+- Android 和 OpenHarmony 在 `vulkan_video` 中共用 Vulkan 设备协商、YCbCr 转换管线、命令录制和提交后的回收逻辑。各平台模块负责外部内存导入与校验。私有转换目标可按队列顺序复用，解码图像保留至 GPU 工作完成。
+- Android 支持有限次数的 Vulkan/GLES 恢复。`Auto` 可在支持 HDR10 的显示器上为 HDR 视频选择 10 位 BT.2020/PQ，切回 SDR 视频时恢复 SDR。`ExtendedLinear` 使用 FP16 scRGB、BT.709 原色，1.0 对应 80 尼特。两条路径在每次配置后都会验证窗口 dataspace。
 - Extended-linear 只有在显式请求 `ExtendedLinear`、显示器/surface 支持 HDR、使用 Flutter Hybrid Composition 承载 `SurfaceView`、wgpu 后端为 Vulkan、surface 支持 `Rgba16Float`，且 `SCRGB_LINEAR` dataspace 回读成功时才会激活。任一条件缺失都会立即选择正常 SDR surface，并记录稳定的 `0..8` fallback reason；因此 GLES 与 `TextureView` 都是 SDR 路径。
 - API 34+ 上，Android 宿主通过 `Display.registerHdrSdrRatioChangedListener` 观察显示器，并把真实变化经 `erika_presenter_set_output_headroom` 发布给 liberika。wgpu 无需重新 attach surface，就会让后续帧使用更新后的有效内容 headroom，并同步可查询状态。ratio 可用时 `activeHeadroomKnown` 为 true；只有 known 标志或 ratio 确实变化时，`headroomUpdates` 才增长。
 - Flutter extended-linear player 未显式传 `edrHeadroom` 时，内容上限默认为 4x，同时给 `SurfaceView` 传 `0` 表示系统 auto desired headroom。显式数值会成为内容上限，并在 API 35 上作为 per-`SurfaceView` desired headroom；liberika 不修改全局 Window。
@@ -198,9 +240,11 @@ wgpu（`renderer/wgpu_sr.rs`、`renderer/sr/wgsl.rs`）：`wgsl.rs` 从 `SrModel
 
 ## Presenter Runtime
 
-`PresenterRuntime` 把 Player、MetalRenderer、OverlayTimeline、DanmakuEngine 和音频输出串起来。宿主提供原生 surface，并从显示定时器驱动 `render_tick`。
+`PresenterRuntime` 把 Player、当前渲染器、OverlayTimeline、DanmakuEngine 和音频输出串起来。宿主提供原生 surface，并从显示定时器驱动 `render_tick`。
 
 - 推送视频帧，更新 overlay（字幕 + 弹幕），渲染并 present。
+- `presenter/subtitles.rs` 按最终呈现时刻选择字幕，文本模块复用 libass 轨道和字体。
+  播放和截图使用相同的画面或输出坐标。复用视频纹理时，ASS 动画仍跟随时钟更新。
 - 弹幕 plan 生成与视频帧通过 generation + media_time gate 保持同步。
 - seek、选轨、fallback、open/close 等 decoder transition 使用 quiesce/ACK 屏障：停发帧、释放 renderer cache、清 receiver、完成切换后再恢复。playback generation 跨 reopen 单调递增，旧 generation 或旧 MediaCodec route 的 import feedback 会被明确丢弃。
 - 运行时支持倍速、音量、轨道选择、字幕/弹幕配置。
@@ -227,7 +271,7 @@ Header：`crates/erika_capi/include/erika.h`
 - **iOS Swift plugin**：静态链接 `liberika_capi.a`，创建 `UIWindow` overlay 或 `UIView`/`CAMetalLayer` platform view，并沿用同一 presenter 模型。
 - **tvOS Swift plugin**：静态链接 `liberika_capi.a`，在 Apple TV 的 `UIView`/`CAMetalLayer` platform view 中呈现，并沿用同一 presenter 模型；支持 tvOS 真机和 arm64/x86_64 模拟器。
 - **Windows C++ plugin**（`ErikaFlutterPluginCApi`）：通过 CMake（`build_erika_runtime.cmake`，cargo target `x86_64-pc-windows-msvc`）构建并链接 `erika_capi.dll`，host 一个 window-level D3D11 swapchain，并由帧调度器驱动 `render_tick`。
-- **Android Kotlin/JNI plugin**：为 Android ABI 构建 Rust runtime，每个 player 持有独立原生 surface。SDR 使用 `TextureView`；请求 extended-linear 时，通过 Flutter Hybrid Composition 使用 `SurfaceView`。插件协调 Activity surface lifecycle、音频焦点、noisy-route、HDR eligibility/headroom，并只在存在活跃 player 时驱动共享帧调度器。
+- **Android Kotlin/JNI 插件**为每个播放器保留独立表面。SDR 使用 `TextureView`，不透明视频的 `Auto` 与 `ExtendedLinear` 通过 Flutter Hybrid Composition 使用 `SurfaceView`。插件管理表面生命周期、音频焦点、路由变化和显示器能力，只在有活跃播放器时驱动共享帧调度器。
 - **HarmonyOS ArkTS/N-API plugin**：通过 Hvigor/CMake 为 `aarch64-unknown-linux-ohos` 构建 `liberika_capi.so`，注册 Flutter 外部纹理，并把该纹理的 `OHNativeWindow` attach 给 presenter。音频经 OHAudio 以交错 f32 PCM 输出。
 
 Embedding 模型和 HDR 策略见 `docs/flutter_embedding.md`。
@@ -241,5 +285,5 @@ Embedding 模型和 HDR 策略见 `docs/flutter_embedding.md`。
 | tvOS 13+ (Apple TV) | VideoToolbox | Metal | AudioQueue | Available |
 | Windows 10+ | D3D11VA | Direct3D 11 | WASAPI | Available |
 | Linux | NVDEC / VA-API / FFmpeg | wgpu X11/Wayland (SDR) | PulseAudio / PipeWire-Pulse | 实验性，见 [Linux 接入](linux.zh.md) |
-| Android 8+ | MediaCodec / software | wgpu Vulkan + GLES fallback | AAudio | Available；SDR 已验证，extended-linear scRGB 等待 API 35 HDR 真机验收 |
+| Android 8+ | MediaCodec / software | wgpu Vulkan + GLES fallback | AAudio | SDR 已验证。HDR10 与 scRGB 需在 [HDR 真机上验收](rendering.zh.md) |
 | HarmonyOS API 18+ | AVCodec（H.264/HEVC）/ software | wgpu Vulkan，`OHNativeBuffer` 零拷贝导入 | OHAudio | Available；已在真机验证，CI 构建 OpenHarmony C ABI 但无设备侧运行验证 |

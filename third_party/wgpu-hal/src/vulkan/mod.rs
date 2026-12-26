@@ -196,6 +196,20 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// Opt this unconfigured Android surface into HDR10 format negotiation.
+    /// After success, RGB10A2 is advertised only for the ST 2084 color space.
+    /// Call before querying capabilities. Recreate the surface to opt out.
+    #[cfg(target_os = "android")]
+    pub fn enable_android_hdr10(&self) -> bool {
+        let swapchain = self.swapchain.write();
+        swapchain.is_none()
+            && self
+                .inner
+                .as_any()
+                .downcast_ref::<swapchain::NativeSurface>()
+                .is_some_and(swapchain::NativeSurface::enable_android_hdr10)
+    }
+
     /// Returns the raw Vulkan surface handle.
     ///
     /// Returns `None` if the surface is a DXGI surface.

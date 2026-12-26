@@ -1,0 +1,13 @@
+diff --git a/libavutil/aarch64/cpu.c b/libavutil/aarch64/cpu.c
+--- a/libavutil/aarch64/cpu.c
++++ b/libavutil/aarch64/cpu.c
+@@ -46,7 +46,8 @@
+         flags |= AV_CPU_FLAG_DOTPROD;
+     if (hwcap & HWCAP_AARCH64_SVE)
+         flags |= AV_CPU_FLAG_SVE;
+-    if (hwcap2 & HWCAP2_AARCH64_SVE2)
++    // HWCAP_SVE also guarantees kernel support for the SVE register state.
++    if ((hwcap & HWCAP_AARCH64_SVE) && (hwcap2 & HWCAP2_AARCH64_SVE2))
+         flags |= AV_CPU_FLAG_SVE2;
+     if (hwcap2 & HWCAP2_AARCH64_I8MM)
+         flags |= AV_CPU_FLAG_I8MM;

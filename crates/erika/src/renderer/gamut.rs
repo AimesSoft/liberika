@@ -20,8 +20,18 @@
 //! `[min_luma, max_luma]`. We reproduce that layout exactly so the WGSL/MSL
 //! and HLSL samplers match the reference pixels.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use crate::core::ColorPrimaries;
-use crate::renderer::pipeline::{RgbMatrix, ipt_rgb2lms_matrix};
+use crate::renderer::pipeline::{
+    RgbMatrix, VideoRenderPipeline, code_to_primaries, ipt_rgb2lms_matrix,
+};
+
+#[cfg(any(feature = "wgpu", target_vendor = "apple", target_os = "windows", test))]
+pub(crate) mod texture;
 
 /// LUT dimensions, matching libplacebo's `pl_color_map_default_params`
 /// `lut3d_size = {48, 32, 256}` (I, C, h).
@@ -74,6 +84,35 @@ pub struct GamutLutParams {
     pub max_luma: f32,
 }
 
+impl GamutLutParams {
+    fn from_packed(primaries: u32, black: f32, peak: f32) -> Self {
+        Self {
+            source: code_to_primaries(primaries >> 8),
+            target: code_to_primaries(primaries & 0xff),
+            min_luma: pq_code_for_lut(black),
+            max_luma: pq_code_for_lut(peak.max(1.0)),
+        }
+    }
+
+    pub(crate) fn for_pipeline(pipeline: &VideoRenderPipeline) -> Self {
+        Self::from_packed(
+            pipeline.gamut_primaries_code(),
+            pipeline.tone_map_extra()[2],
+            pipeline.target.peak_nits,
+        )
+    }
+
+    #[cfg(any(feature = "wgpu", target_os = "windows", test))]
+    pub(crate) fn for_uniforms(u: &crate::renderer::pipeline::VideoUniforms) -> Self {
+        Self::from_packed(u._gamut_primaries, u.tone_map_extra[2], u.nits[1])
+    }
+}
+
+// Match the shaders at zero too (the PQ pedestal is nonzero).
+pub(crate) fn pq_code_for_lut(nits: f32) -> f32 {
+    pq_oetf((nits / 10_000.0).clamp(0.0, 1.0))
+}
+
 /// A generated 3D perceptual gamut LUT. Texels are (I, P, T) triples with a
 /// padded component, normalized to [0, 1] like libplacebo's uint16 upload
 /// (`I`, `P + 0.5`, `T + 0.5` scaled).
@@ -95,75 +134,85 @@ impl GamutLut {
     /// hue slices once, which the texel loop then reuses — same math, no
     /// repeated golden-section searches.
     pub fn generate(params: GamutLutParams) -> Self {
-        let src = GamutState::new(params.source, params);
-        let dst = GamutState::new(params.target, params);
         let mut texels = Vec::with_capacity(LUT_SIZE_I * LUT_SIZE_C * LUT_SIZE_H);
-        // Lattice order must match the 3D texture addressing used by the
-        // shaders: width = I (48, stride 1), height = C (32, stride width),
-        // depth = h (256, stride width * height). The loop runs h outer,
-        // C middle, I inner so that width (I) is contiguous in memory, and
-        // the expensive per-hue `saturate` search runs 256 times instead of
-        // 393,216 times.
-        for hx in 0..LUT_SIZE_H {
-            let h = -std::f32::consts::PI
-                + 2.0 * std::f32::consts::PI * hx as f32 / (LUT_SIZE_H - 1) as f32;
-            let src_peak = saturate(h, &src);
-            let dst_peak = saturate(h, &dst);
-            let max_c = src_peak[1].max(dst_peak[1]).max(1e-9);
-            let soft = Softclip {
-                knee: 0.70,
-                _desat: 0.35,
-            };
-            for cx in 0..LUT_SIZE_C {
-                let c = 0.5 * cx as f32 / (LUT_SIZE_C - 1) as f32;
-                for ix in 0..LUT_SIZE_I {
-                    let i = params.min_luma
-                        + (params.max_luma - params.min_luma) * ix as f32 / (LUT_SIZE_I - 1) as f32;
-                    let mapped = perceptual_map_at(
-                        [i, c, h],
-                        &src,
-                        &dst,
-                        src_peak,
-                        dst_peak,
-                        max_c,
-                        &soft,
-                        params,
-                    );
-                    texels.push([mapped[0], mapped[1] + 0.5, mapped[2] + 0.5]);
-                }
-            }
-        }
+        generate_texels(params, || false, |texel| texels.push(texel));
         Self { texels, params }
     }
 }
 
-/// A `GamutLut::generate` running on a background thread, shared by the
-/// Metal/wgpu/D3D11 renderers. Generation costs hundreds of milliseconds
-/// (393k texels of PQ roundtrips plus 256 hue-boundary searches); running it
-/// on the render thread stalls the first HDR wide-gamut frame. The renderer
-/// polls `poll()` each frame and keeps the fast `gamut_compress` path until
-/// the LUT lands.
+/// Stream one hue slice at a time, in the exact order consumed by 3D
+/// textures. GPU callers pack directly into upload bytes on the worker.
+fn generate_texels(
+    params: GamutLutParams,
+    cancelled: impl Fn() -> bool,
+    mut emit: impl FnMut([f32; 3]),
+) -> bool {
+    let src = GamutState::new(params.source, params);
+    let dst = GamutState::new(params.target, params);
+    let soft = Softclip {
+        knee: 0.70,
+        _desat: 0.35,
+    };
+    let intensities: [f32; LUT_SIZE_I] = std::array::from_fn(|ix| {
+        params.min_luma + (params.max_luma - params.min_luma) * ix as f32 / (LUT_SIZE_I - 1) as f32
+    });
+    for hx in 0..LUT_SIZE_H {
+        if cancelled() {
+            return false;
+        }
+        let h = -std::f32::consts::PI
+            + 2.0 * std::f32::consts::PI * hx as f32 / (LUT_SIZE_H - 1) as f32;
+        let max_c = saturate(h, &src)[1].max(saturate(h, &dst)[1]).max(1e-9);
+        for cx in 0..LUT_SIZE_C {
+            let c = 0.5 * cx as f32 / (LUT_SIZE_C - 1) as f32;
+            let [_, p, t] = ich2ipt([0.0, c, h]);
+            let k = mapping_strength(c, max_c);
+            for i in intensities {
+                let mapped = perceptual_map_at([i, p, t], &src, &dst, k, &soft);
+                emit([mapped[0], mapped[1] + 0.5, mapped[2] + 0.5]);
+            }
+        }
+    }
+    true
+}
+
+/// A cancellable background calculation of CPU-readable IPT texels.
+/// GPU renderers use the shared packed texture cache in `texture`.
 pub struct GamutLutJob {
     params: GamutLutParams,
     result: std::sync::mpsc::Receiver<GamutLut>,
+    cancelled: Arc<AtomicBool>,
+    // The thread never runs caller code or holds user state. The private
+    // handle is only consumed on drop, even if the caller is unwinding.
+    worker: Option<std::panic::AssertUnwindSafe<std::thread::JoinHandle<()>>>,
 }
 
 impl GamutLutJob {
-    /// Spawn generation for `params`. The thread is detached: it writes into
-    /// the channel and exits, so dropping the job simply discards an unused
-    /// result.
+    /// Dropping this job waits for cancellation at the next hue boundary.
     pub fn spawn(params: GamutLutParams) -> Self {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        std::thread::Builder::new()
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let worker = std::thread::Builder::new()
             .name("erika-gamut-lut".to_string())
             .spawn(move || {
-                let lut = GamutLut::generate(params);
-                let _ = sender.send(lut);
+                let mut texels = Vec::with_capacity(LUT_SIZE_I * LUT_SIZE_C * LUT_SIZE_H);
+                if generate_texels(
+                    params,
+                    || stop.load(Ordering::Relaxed),
+                    |texel| texels.push(texel),
+                ) {
+                    let _ = sender.send(GamutLut { params, texels });
+                }
             })
-            .expect("spawn gamut LUT generation thread");
+            .inspect_err(log_worker_failure)
+            .ok()
+            .map(std::panic::AssertUnwindSafe);
         Self {
             params,
             result: receiver,
+            cancelled,
+            worker,
         }
     }
 
@@ -178,9 +227,33 @@ impl GamutLutJob {
     }
 }
 
+impl Drop for GamutLutJob {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.0.join();
+        }
+    }
+}
+
+fn log_worker_failure(error: &std::io::Error) {
+    crate::trace::diagnostic(
+        serde_json::json!({
+            "event": "gamut_lut", "stage": "worker_unavailable", "reason": error.to_string(),
+        })
+        .to_string(),
+    );
+}
+
 #[cfg(test)]
 mod job_tests {
     use super::*;
+
+    #[test]
+    fn job_handle_preserves_its_unwind_and_thread_transfer_contract() {
+        fn check<T: Send + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        check::<GamutLutJob>();
+    }
 
     #[test]
     fn job_produces_the_same_lut_as_inline_generation() {
@@ -191,7 +264,9 @@ mod job_tests {
             max_luma: 0.75,
         };
         let job = GamutLutJob::spawn(params);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let lut = loop {
+            assert!(std::time::Instant::now() < deadline, "LUT worker timed out");
             if let Some(lut) = job.poll() {
                 break lut;
             }
@@ -238,35 +313,25 @@ fn ipt2rgb(ipt: [f32; 3], gamut: &GamutState) -> [f32; 3] {
     gamut.lms2rgb.mul_vec([l, m, s])
 }
 
-/// Perceptual map of one IPT color given as (I in PQ code, chroma, hue),
-/// mirroring libplacebo's `perceptual()` body with the per-hue peaks already
-/// computed. `src`/`dst` are the gamut states, `src_peak`/`dst_peak` the
-/// maximally-saturated boundary colors at this hue, `max_c` their chroma
-/// max (the dead-zone denominator).
+// The protected 30% dead zone and blend strength are constant along I.
+fn mapping_strength(chroma: f32, max_c: f32) -> f32 {
+    pl_smoothstep(0.30, 1.0, chroma / max_c) * 0.80
+}
+
 fn perceptual_map_at(
-    ich: [f32; 3],
+    ipt_in: [f32; 3],
     src: &GamutState,
     dst: &GamutState,
-    _src_peak: [f32; 3],
-    _dst_peak: [f32; 3],
-    max_c: f32,
+    k: f32,
     soft: &Softclip,
-    _params: GamutLutParams,
 ) -> [f32; 3] {
-    let ipt_in = ich2ipt(ich);
-    let mapped = rgb2ipt(ipt2rgb(ipt_in, src), dst);
-
-    // Protect in-gamut region: blend only colors whose chroma exceeds the
-    // perceptual dead zone (30% of the peak), scaling to full strength.
-    let deadzone = 0.30_f32;
-    let strength = 0.80_f32;
-    let k = pl_smoothstep(deadzone, 1.0, ich[1] / max_c) * strength;
-    let ipt = [
-        ipt_in[0] + (mapped[0] - ipt_in[0]) * k,
-        ipt_in[1] + (mapped[1] - ipt_in[1]) * k,
-        ipt_in[2] + (mapped[2] - ipt_in[2]) * k,
-    ];
-
+    // Skip six PQ conversions inside the protected region.
+    let ipt = if k == 0.0 {
+        ipt_in
+    } else {
+        let mapped = rgb2ipt(ipt2rgb(ipt_in, src), dst);
+        std::array::from_fn(|i| ipt_in[i] + (mapped[i] - ipt_in[i]) * k)
+    };
     let rgb = ipt2rgb(ipt, dst);
     let max_rgb = rgb[0].max(rgb[1]).max(rgb[2]);
     let out = [
@@ -430,16 +495,17 @@ pub fn f32_to_f16(value: f32) -> u16 {
         return (sign | 0x7c00) as u16; // overflow -> inf
     }
     if e <= 0 {
-        return if e <= -10 {
+        return if e < -10 {
             sign as u16 // underflow -> signed zero
         } else {
             let m = mant | 0x800000;
             let shift = (14 - e) as u32;
-            let rounded = (m >> shift) + u32::from((m >> (shift - 1)) & 1 == 1);
+            let bias = (1 << (shift - 1)) - 1 + ((m >> shift) & 1);
+            let rounded = (m + bias) >> shift;
             (sign | rounded) as u16
         };
     }
-    let rounded = mant + 0x1000 + ((mant >> 13) & 1);
+    let rounded = mant + 0x0fff + ((mant >> 13) & 1);
     let mut e = e as u32;
     if rounded & 0x800000 != 0 {
         e += 1;
@@ -479,6 +545,21 @@ mod tests {
         assert_eq!(&packed[2..4], &0x3800_u16.to_le_bytes());
         assert_eq!(&packed[4..6], &0x3c00_u16.to_le_bytes());
         assert_eq!(&packed[6..8], &0x3c00_u16.to_le_bytes());
+    }
+
+    #[test]
+    fn half_rounding_ties_go_to_even_including_the_subnormal_boundary() {
+        let ulp = 2.0f32.powi(-10);
+        let tiny = 2.0f32.powi(-24);
+        assert_eq!(f32_to_f16(1.0 + 0.5 * ulp), 0x3c00);
+        assert_eq!(f32_to_f16(1.0 + 1.5 * ulp), 0x3c02);
+        assert_eq!(f32_to_f16((1.0 + 1.5 * ulp).next_down()), 0x3c01);
+        assert_eq!(f32_to_f16(0.5 * tiny), 0);
+        assert_eq!(f32_to_f16(-0.5 * tiny), 0x8000);
+        assert_eq!(f32_to_f16((0.5 * tiny).next_up()), 1);
+        assert_eq!(f32_to_f16(1.5 * tiny), 2);
+        assert_eq!(f32_to_f16(2.5 * tiny), 2);
+        assert_eq!(f32_to_f16(1023.5 * tiny), 0x0400);
     }
 
     #[test]
@@ -531,14 +612,11 @@ mod tests {
         };
         let max_c = src_peak[1].max(dst_peak[1]).max(1e-9);
         let out = perceptual_map_at(
-            [0.5, 0.02, h],
+            ich2ipt([0.5, 0.02, h]),
             &src,
             &dst,
-            src_peak,
-            dst_peak,
-            max_c,
+            mapping_strength(0.02, max_c),
             &soft,
-            params,
         );
         assert!(
             (out[0] - 0.5).abs() < 0.05 && (out[1] - 0.02).abs() < 0.1,
@@ -568,14 +646,11 @@ mod tests {
         };
         let max_c = src_peak[1].max(dst_peak[1]).max(1e-9);
         let out = perceptual_map_at(
-            [0.7, 0.4, h],
+            ich2ipt([0.7, 0.4, h]),
             &src,
             &dst,
-            src_peak,
-            dst_peak,
-            max_c,
+            mapping_strength(0.4, max_c),
             &soft,
-            params,
         );
         let rgb = ipt2rgb([out[0], out[1], out[2]], &dst);
         assert!(
@@ -608,14 +683,11 @@ mod anchor_audit {
                 [i, 0.0, 0.0],
                 &src,
                 &dst,
-                [0.0, 0.0, 0.0],
-                [0.0, 0.0, 0.0],
-                1.0,
+                0.0,
                 &Softclip {
                     knee: 0.7,
                     _desat: 0.35,
                 },
-                params,
             );
             assert!(
                 mapped[1].abs() < 1e-3 && mapped[2].abs() < 1e-3,
@@ -718,17 +790,14 @@ mod dim_audit {
             let dp = saturate(h, &dst);
             let maxc = sp[1].max(dp[1]).max(1e-9);
             let out = perceptual_map_at(
-                [i, c, h],
+                ich2ipt([i, c, h]),
                 &src,
                 &dst,
-                sp,
-                dp,
-                maxc,
+                mapping_strength(c, maxc),
                 &Softclip {
                     knee: 0.7,
                     _desat: 0.35,
                 },
-                params,
             );
             assert!(
                 out[0] > i * 0.5,

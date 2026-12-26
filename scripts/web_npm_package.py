@@ -13,10 +13,11 @@ import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = 'https://github.com/AimesSoft/liberika'
-RUNTIME = ['index.js', 'index.d.ts', 'worker.js', 'renderer.js', 'renderer_webgpu.js', 'source.js', 'audio.js', 'codecs.js', 'track_selection.js',
+RUNTIME = ['index.js', 'index.d.ts', 'worker.js', 'renderer.js', 'renderer_webgpu.js', 'source.js', 'audio.js', 'codecs.js', 'track_selection.js', 'annexb.js', 'video_frames.js', 'packet_queue.js', 'subtitle_images.js', 'danmaku_batch.js',
            'erika_core.js', 'erika_core.d.ts', 'erika_core_bg.wasm', 'erika_core_bg.wasm.d.ts',
            'media.js', 'media.wasm']
-DOCUMENTS = ['README.md', 'LICENSE', 'WEB-GUIDE.md', 'WEB-GUIDE.zh.md']
+GUIDES = [(f'WEB-GUIDE{lang}.md', f'web{lang}.md') for lang in ('', '.zh', '.ja')]
+DOCUMENTS = ['README.md', 'LICENSE', *(name for name, _ in GUIDES)]
 NOFONT_NOTE = ('> This is the build without the fallback font. Hand one over with\n'
                '> `Player.create({ canvas, fallbackFont: { data, index } })`, or install\n'
                '> `@aimessoft/liberika-web`, which carries its own.\n\n')
@@ -42,7 +43,7 @@ def stage(source, out, version, without_fallback_font):
     readme = (out / 'README.md').read_text()
     # npm resolves a relative link against the repository, where the guides
     # live elsewhere.
-    for guide, page in [('WEB-GUIDE.md', 'web.md'), ('WEB-GUIDE.zh.md', 'web.zh.md')]:
+    for guide, page in GUIDES:
         readme = readme.replace(f']({guide})', f']({REPOSITORY}/blob/v{version}/docs/{page})')
     if without_fallback_font:
         package['name'] += '-nofont'

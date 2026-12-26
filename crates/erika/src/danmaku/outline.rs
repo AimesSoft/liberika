@@ -34,11 +34,11 @@ pub(super) fn resolve_width_px(font_size: f32, profile: f32) -> f32 {
 }
 
 /// Quantizes a resolved physical-pixel width for the alpha-mask dilator.
-pub(super) fn raster_radius(width_px: f32) -> u16 {
+pub(super) fn raster_radius(width_px: f32) -> u8 {
     if !width_px.is_finite() {
         return 0;
     }
-    width_px.round().clamp(0.0, MAX_RASTER_RADIUS_PX) as u16
+    width_px.round().clamp(0.0, MAX_RASTER_RADIUS_PX) as u8
 }
 
 #[cfg(test)]
@@ -82,6 +82,6 @@ mod tests {
         // A non-finite width means "no usable outline", never a giant one.
         assert_eq!(raster_radius(f32::NAN), 0);
         assert_eq!(raster_radius(f32::INFINITY), 0);
-        assert_eq!(raster_radius(1_000.0), MAX_RASTER_RADIUS_PX as u16);
+        assert_eq!(raster_radius(1_000.0), MAX_RASTER_RADIUS_PX as u8);
     }
 }

@@ -161,9 +161,7 @@
         summary = `${i.backend} (${i.renderer}) · ${i.decoder} · ${Math.round(i.duration)} 秒`;
         $("seek").max = i.duration;
         $("tracks").replaceChildren(new Option("关闭字幕", "-1"));
-        for (const t of i.tracks.filter(
-          (t) => t.type === "subtitle" && ["ass", "ssa"].includes(t.codec),
-        ))
+        for (const t of i.tracks.filter((t) => t.subtitleSupported))
           $("tracks").add(
             new Option(t.name || `${t.language} ${t.codec}`, t.id),
           );

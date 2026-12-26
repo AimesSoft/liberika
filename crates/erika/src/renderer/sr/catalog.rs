@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn every_bundled_network_loads_and_validates() {
         for mode in LumaUpscalerMode::ALL {
-            if mode.family() != UpscalerFamily::Network || mode == LumaUpscalerMode::Custom {
+            if mode.family() != UpscalerFamily::Network || !mode.is_bundled() {
                 assert!(source_model(mode).is_err());
                 continue;
             }
@@ -261,13 +261,15 @@ mod tests {
             128,
             72,
         );
-        assert_matches_onnx(
-            LumaUpscalerMode::ArtCnnR8F64,
-            include_bytes!("../../../tests/data/artcnn/r8f64/input_32x24.f32"),
-            include_bytes!("../../../tests/data/artcnn/r8f64/output_64x48.f32"),
-            32,
-            24,
-        );
+        if LumaUpscalerMode::ArtCnnR8F64.is_bundled() {
+            assert_matches_onnx(
+                LumaUpscalerMode::ArtCnnR8F64,
+                include_bytes!("../../../tests/data/artcnn/r8f64/input_32x24.f32"),
+                include_bytes!("../../../tests/data/artcnn/r8f64/output_64x48.f32"),
+                32,
+                24,
+            );
+        }
     }
 
     #[test]

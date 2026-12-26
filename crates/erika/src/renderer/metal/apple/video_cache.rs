@@ -14,6 +14,7 @@ pub(super) struct Key {
 
 #[derive(Default)]
 pub(super) struct ToneMapCache {
+    reuse: crate::renderer::video_cache::FrameReuse,
     pub key: Option<Key>,
     main: Option<Texture>,
     pub private: Option<(Texture, Pipeline)>,
@@ -33,20 +34,26 @@ impl MetalRendererImpl {
         self.tone_map_cache = ToneMapCache::default();
     }
 
-    pub(super) fn prepare_video_cache(&mut self, target: &Texture, main: bool) -> bool {
-        let cache = &self.tone_map_cache;
+    pub(super) fn prepare_video_cache(&mut self, target: &Texture, main: bool, token: u64) -> bool {
+        let cache = &mut self.tone_map_cache;
+        let private = cache.reuse.prefer_private_plane(token);
         if main {
             if !cache
                 .main
                 .as_ref()
                 .is_some_and(|old| std::ptr::eq(&**old, &**target))
             {
-                self.tone_map_cache = ToneMapCache {
-                    main: Some(target.clone()),
-                    ..Default::default()
-                };
+                cache.main = Some(target.clone());
+                cache.private = None;
+                cache.key = None;
             }
             return true;
+        }
+        cache.main = None;
+        if !private {
+            cache.private = None;
+            cache.key = None;
+            return false;
         }
         let size = (target.width(), target.height());
         if cache.failed_size == Some(size) {
@@ -57,12 +64,8 @@ impl MetalRendererImpl {
         {
             return true;
         }
-        let pipeline = self
-            .tone_map_cache
-            .private
-            .take()
-            .map(|(_, pipeline)| pipeline);
-        self.clear_video_cache();
+        let pipeline = cache.private.take().map(|(_, pipeline)| pipeline);
+        cache.key = None;
         // A cache allocation failure must leave the ordinary draw path usable.
         self.tone_map_cache.failed_size = Some(size);
         let desc = unsafe {

@@ -20,16 +20,20 @@ pub unsafe extern "C" fn erika_presenter_copy_flutter_frame_rgba(
         return ErikaStatus::NullPointer;
     }
     with_presenter_mut(handle, |handle| {
-        let Some(frame) = handle.presenter.take_flutter_frame() else {
-            return ErikaStatus::NoEvent;
-        };
-        if frame.rgba.len() > capacity {
-            return player_error("Flutter RGBA buffer too small");
+        if capacity > isize::MAX as usize {
+            return player_error("invalid Flutter RGBA capacity");
         }
+        // SAFETY: the caller supplies a writable byte buffer of the given
+        // capacity. Its contents need not be initialized before this call.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(out_rgba.cast(), capacity) };
+        let (width, height) = match handle.presenter.copy_flutter_frame(pixels) {
+            Ok(Some(size)) => size,
+            Ok(None) => return ErikaStatus::NoEvent,
+            Err(error) => return player_error(error.to_string()),
+        };
         unsafe {
-            ptr::copy_nonoverlapping(frame.rgba.as_ptr(), out_rgba, frame.rgba.len());
-            *out_width = frame.width;
-            *out_height = frame.height;
+            *out_width = width;
+            *out_height = height;
         }
         ErikaStatus::Ok
     })
@@ -411,6 +415,13 @@ pub(crate) static JSON_METHODS: &[JsonMethodSpec] = &[
         P,
         "Removes an external subtitle track.",
         &[arg("trackId", "integer", true)],
+        "null",
+    ),
+    method(
+        "setSubtitleLayout",
+        P,
+        "Places subtitles inside the video picture (0, default) or the whole output including black bars (1).",
+        &[arg("layout", "integer", true)],
         "null",
     ),
     method(
@@ -836,6 +847,11 @@ pub(crate) unsafe fn invoke(
         }
         "clearUpscalerModel" => {
             status_value(unsafe { erika_presenter_clear_upscaler_model(handle) })
+        }
+        "setSubtitleLayout" => {
+            let layout = i32::try_from(required_i64(args, "layout")?)
+                .map_err(|_| "subtitle layout is outside the int32 range")?;
+            status_value(unsafe { erika_presenter_set_subtitle_layout(handle, layout) })
         }
         "setSubtitleScale" => status_value(unsafe {
             erika_presenter_set_subtitle_scale(handle, required_f64(args, "scale")?)
@@ -2539,6 +2555,32 @@ mod tests {
         ] {
             assert_eq!(base64_encode(plain.as_bytes()), encoded);
         }
+    }
+
+    #[test]
+    fn subtitle_layout_rejects_unknown_or_truncated_modes_without_changing_state() {
+        let handle = erika_presenter_create();
+        assert!(!handle.is_null());
+        let current = || unsafe { &*handle }.presenter.subtitle_layout();
+        assert_eq!(current(), erika::SubtitleLayout::Picture);
+        let reply = invoke(handle, c"setSubtitleLayout", r#"{"layout":1}"#);
+        assert_eq!(reply["ok"], true, "{reply}");
+        for invalid in [
+            "{}",
+            r#"{"layout":-1}"#,
+            r#"{"layout":2}"#,
+            r#"{"layout":4294967296}"#,
+        ] {
+            let reply = invoke(handle, c"setSubtitleLayout", invalid);
+            assert_eq!(reply["ok"], false, "{reply}");
+            assert_eq!(current(), erika::SubtitleLayout::Output);
+        }
+        let result = unsafe {
+            erika_presenter_set_subtitle_layout(handle, ErikaSubtitleLayout::Picture as i32)
+        };
+        assert_eq!(result, ErikaStatus::Ok);
+        assert_eq!(current(), erika::SubtitleLayout::Picture);
+        unsafe { erika_presenter_destroy(handle) };
     }
 
     #[test]

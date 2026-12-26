@@ -448,11 +448,16 @@ across those versions. Rebuild C/C++ callers and manual Swift/FFI mirrors
 with the matching header and native library, and initialize `video_alpha_mode`
 to `0` for opaque video.
 
-`ErikaPresenterConfig` selects the output mode (`Sdr`, Apple `AppleEdr`, or
-Android `ExtendedLinear`), the requested EDR/scRGB content-headroom ceiling,
-the initial luma upscaler, and the `video_alpha_mode`
-(`ErikaVideoAlphaMode`). Android `ExtendedLinear` means FP16 extended-linear
-scRGB, not HDR10/PQ. `create_with_output_mode` and
+In Android `Auto` mode an opaque HDR source can select a 10-bit BT.2020/PQ
+swapchain. Pass `extended_linear = true` only for a display reporting HDR10,
+and `direct_composition = true` for a direct `SurfaceView`. Check
+`active_encoding == ErikaActiveOutputEncoding_Hdr10Pq` after rendering.
+The [rendering guide](rendering.md) covers device checks and fallback codes.
+
+`ErikaPresenterConfig` selects the output mode (`Sdr`, `AppleEdr`, `ExtendedLinear`
+or `Auto`), the requested EDR/scRGB content-headroom ceiling, the initial
+luma upscaler and `video_alpha_mode` (`ErikaVideoAlphaMode`). Android
+`ExtendedLinear` uses FP16 scRGB. `create_with_output_mode` and
 `create_with_output_mode_and_alpha` are shorthands; `create` uses defaults
 (SDR, opaque video, no upscaler). A `NULL` return means creation failed —
 check `erika_last_error_message`.
@@ -478,6 +483,7 @@ ErikaStatus erika_presenter_set_upscaler(ErikaPresenterHandle *, int32_t mode); 
 ErikaStatus erika_presenter_load_upscaler_model(ErikaPresenterHandle *, const char *name,
                                                const uint8_t *data, uintptr_t len);
 ErikaStatus erika_presenter_clear_upscaler_model(ErikaPresenterHandle *);
+ErikaStatus erika_presenter_set_subtitle_layout(ErikaPresenterHandle *, int32_t layout);
 ErikaStatus erika_presenter_set_subtitle_scale(ErikaPresenterHandle *, double scale);
 ErikaStatus erika_presenter_set_subtitle_delay(ErikaPresenterHandle *, int64_t delay_micros); // later when positive
 ErikaStatus erika_presenter_set_open_start_position(ErikaPresenterHandle *, uint64_t position_micros);
@@ -513,6 +519,12 @@ is an Erika `.esr` network (export ArtCNN ONNX with
 FSRCNNX or Anime4K CNN dialect. Only weights are parsed; shader code is never
 executed. liberika does not bundle FSRCNNX or RAVU/NNEDI3 (GPL/LGPL), so the host
 supplies such files.
+
+`erika_presenter_set_subtitle_layout` takes `ErikaSubtitleLayout_Picture`
+(0, default) or `ErikaSubtitleLayout_Output` (1, includes bars).
+The JSON command `setSubtitleLayout` accepts `{"layout":1}`. The choice
+applies to subsequent draws, captures and texture exports. Invalid values
+leave the current setting unchanged.
 
 `set_subtitle_font` and `set_subtitle_style` set the subtitle *fallback* look.
 An empty family or path clears that half of the selection. Colours are
@@ -805,8 +817,11 @@ animation, so pass the presentation timestamp, not wall-clock deltas. If
 `out_stats` is non-`NULL` it is filled with a snapshot of pipeline counters.
 `poll_event` is non-blocking and returns `NoEvent` when idle.
 
-`audio_only_tick` advances audio output without rendering, for hosts that have
-no surface attached:
+Use `audio_only_tick` for background playback without a surface. It suspends
+video decoding. Keep driving the selected tick through startup, seeks,
+track changes and rate transitions. The native device thread then refills PCM
+and reports clock samples between ticks. On natural completion `Ended` follows
+the output drain, with a timeout if the device stops making progress.
 
 ```c
 ErikaStatus erika_presenter_audio_only_tick(ErikaPresenterHandle *, ErikaPresenterStats *out_stats);
@@ -853,7 +868,7 @@ dispatch table in `crates/erika_capi/src/presenter_json.rs` (`JSON_METHODS`).
 The table mirrors the C entry points — playback (`open`, `play`, `pause`,
 `stop`, `close`, `seek`, `setPlaybackRate`, `setVolume`, `setMuted`, `volume`), tracks and subtitles
 (`tracks`, `chapters`, `container`, `trackSelection`, `selectAudioTrack`, `selectSubtitleTrack`,
-`addExternalSubtitle`, `removeSubtitleTrack`, `setSubtitleScale`,
+`addExternalSubtitle`, `removeSubtitleTrack`, `setSubtitleLayout`, `setSubtitleScale`,
 `setSubtitleDelay`, `subtitleDelay`, `subtitleText`, `setSubtitleFont`,
 `setSubtitleStyle`, the subtitle memory-font calls), the
 danmaku family (including `getDanmakuConfig`), output and upscaler
@@ -926,7 +941,7 @@ request. The 13 fields are:
 | Field | Meaning |
 |-------|---------|
 | `requested_mode` | `ErikaPresenterOutputMode` requested at creation. |
-| `active_encoding` | Actual `SdrSrgb`, `AppleEdr`, `AndroidExtendedLinearScRgb`, or `Hdr10Pq` encoding. |
+| `active_encoding` | Actual `SdrSrgb`, `AppleEdr`, `AndroidExtendedLinearScRgb`, `Hdr10Pq`, or `LinuxExtendedLinearScRgb` encoding. |
 | `surface_format` | Actual 8-bit UNORM, 10-bit UNORM, or 16-bit float surface class. |
 | `native_data_space` | Android `ANativeWindow` dataspace; `406913024` is `SCRGB_LINEAR`, `-1` means unavailable/not applicable. |
 | `requested_headroom` | Sanitized requested content-headroom ceiling, at least `1.0`. |
@@ -939,7 +954,7 @@ request. The 13 fields are:
 | `headroom_updates` | Real runtime headroom state changes; duplicate ratio/known publications do not increment it. |
 | `extended_linear_frames` | Frames presented through an active extended-linear path. |
 
-The fallback values are ABI-stable; append new reasons, never renumber `0..8`:
+The fallback values are ABI-stable; append new reasons, never renumber `0..11`:
 
 | Code | Enum | Stable label | Meaning |
 |------|------|--------------|---------|
@@ -952,6 +967,9 @@ The fallback values are ABI-stable; append new reasons, never renumber `0..8`:
 | 6 | `ScrgbDataSpaceVerificationFailed` | `scrgb_dataspace_verification_failed` | `SCRGB_LINEAR` set/readback did not verify. |
 | 7 | `SurfaceConfigureFailed` | `surface_configure_failed` | Requested output surface configuration failed. |
 | 8 | `LegacyAppleEdrUnsupported` | `legacy_apple_edr_unsupported` | Apple EDR was requested on a backend that does not implement it. |
+| 9 | `Hdr10SurfaceFormatUnavailable` | `hdr10_surface_format_unavailable` | The surface lacks the HDR10 Vulkan format and color space pair. |
+| 10 | `Bt2020PqDataSpaceVerificationFailed` | `bt2020_pq_dataspace_verification_failed` | BT.2020/PQ dataspace verification failed. |
+| 11 | `Hdr10OpaqueSurfaceRequired` | `hdr10_opaque_surface_required` | Packed alpha requires a transparent surface. |
 
 `capture_frame_rgba` is a **screenshot**: it renders the current composited
 frame (video + subtitle) off-screen into a caller-allocated RGBA8 buffer at the
@@ -991,8 +1009,14 @@ requested pixel size with scale factor 1; no surface or preceding `render_tick`
 is required for capture. It excludes the debug HUD and has the same SDR RGBA8,
 buffer and error contract as the screenshot API. Capture prepares and caches
 short timeline windows synchronously; resizing, seeking or changing danmaku
-settings may require preparation on the next call. Audio output still needs
-regular `render_tick` calls; `audio_only_tick` suspends video decoding.
+settings may require preparation on the next call. Keep calling `render_tick`
+or exporting native textures to drive video playback and audio startup.
+`audio_only_tick` suspends video decoding.
+
+Pause is asynchronous. Frames already queued may arrive after `erika_presenter_pause`
+returns. For a settled still, keep calling `render_tick` to drain pending frames
+and check that the playback position and `ErikaPresenterStats.decoded_video_frames`
+have stopped changing. A paused state event alone does not guarantee a settled image.
 
 The Rust equivalent is
 `PresenterRuntime::capture_frame_rgba_with_danmaku(width, height)`:
@@ -1142,10 +1166,11 @@ ring lives only in process memory and is read on demand.
 | `ErikaWgpuSurfaceKind` | `Unknown` `MacOsNsView` `MacOsCaMetalLayer` `IosUiView` `WindowsHwnd` `XlibWindow` `WaylandSurface` `AndroidNativeWindow` `OhosNativeWindow` |
 | `ErikaFlutterTextureKind` | `Unknown` `MacOsTextureRegistrar` `IosTextureRegistrar` `AndroidSurfaceTexture` `WindowsTextureRegistrar` `LinuxTextureRegistrar` |
 | `ErikaVideoAlphaMode` | `Opaque` `PackedAlphaRight` |
+| `ErikaSubtitleLayout` | `Picture` `Output` |
 | `ErikaPresenterOutputMode` | `Sdr` `AppleEdr` `ExtendedLinear` `Auto` |
 | `ErikaActiveOutputEncoding` | `SdrSrgb` `AppleEdr` `AndroidExtendedLinearScRgb` `Hdr10Pq` `LinuxExtendedLinearScRgb` |
 | `ErikaOutputSurfaceFormat` | `EightBitUnorm` `TenBitUnorm` `SixteenBitFloat` |
-| `ErikaOutputFallbackReason` | `None` `DisplayHdrUnsupported` `HybridCompositionRequired` `WgpuBackendNotVulkan` `Rgba16FloatSurfaceFormatUnavailable` `NativeWindowDataSpaceApiUnavailable` `ScrgbDataSpaceVerificationFailed` `SurfaceConfigureFailed` `LegacyAppleEdrUnsupported` |
+| `ErikaOutputFallbackReason` | `None` `DisplayHdrUnsupported` `HybridCompositionRequired` `WgpuBackendNotVulkan` `Rgba16FloatSurfaceFormatUnavailable` `NativeWindowDataSpaceApiUnavailable` `ScrgbDataSpaceVerificationFailed` `SurfaceConfigureFailed` `LegacyAppleEdrUnsupported` `Hdr10SurfaceFormatUnavailable` `Bt2020PqDataSpaceVerificationFailed` `Hdr10OpaqueSurfaceRequired` |
 | `ErikaLumaUpscalerMode` | `Off` `ArtCnnC4F16` `ArtCnnC4F32` `ArtCnnC4F16Ds` `ArtCnnC4F16Dn` `ArtCnnC4F32Ds` `ArtCnnC4F32Dn` `ArtCnnR8F64` `Anime4kS` `Anime4kM` `Anime4kL` `Anime4kVl` `Anime4kUl` `Anime4kDenoiseS` `Anime4kDenoiseM` `Anime4kDenoiseL` `Anime4kDenoiseVl` `Anime4kDenoiseUl` `Fsr1` `PlatformVideo` `MetalFxSpatial` `Custom` |
 | `ErikaUpscalerBackendStatus` | `Off` `Inactive` `Building` `Scalar` `SimdgroupMatrix` `CooperativeMatrix` `LinalgMatrix` `VideoProcessor` `VideoToolbox` `MetalFx` `TensorOps` |
 

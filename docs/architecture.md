@@ -9,7 +9,7 @@ and are composited in the renderer — they do not flow through the host.
 
 The [browser backend](web.md) exposes a JavaScript/TypeScript `Player`. It
 reuses Rust danmaku and patched libass in WASM, with FFmpeg container demuxing
-and MKV font attachments; WebCodecs, Web Audio and WebGL2 provide decoding,
+and MKV font attachments; WebCodecs, Web Audio and a WebGPU or WebGL2 renderer provide decoding,
 the media clock and final composition. Erika Web uses this path. The overview
 below describes the native runtime; the browser guide documents its Worker
 pipeline and lifecycle.
@@ -27,7 +27,7 @@ Rust Player Core
   renderer core ──────── color state, render graph, tone map, scaler policy
   Metal renderer ─────── zero-copy NV12/P010, HDR/EDR, subtitle/danmaku pass
   D3D11 renderer ─────── zero-copy D3D11VA, HDR10, subtitle/danmaku pass (Windows)
-  wgpu renderer ──────── cross-platform video, overlays, capture, Android scRGB, OHOS Vulkan
+  wgpu renderer ──────── cross-platform video, overlays, capture, Android HDR10/scRGB, OHOS Vulkan
   presenter runtime ──── ties player + renderer + audio + overlays
   C ABI ──────────────── versioned public header, two handle families
   Flutter plugin ─────── macOS + iOS + tvOS + Windows + Android + OpenHarmony + Linux embedding
@@ -85,10 +85,17 @@ sequence. Import recovery rejects stale feedback and releases queued hardware
 frames before replacing the decoder. A software decode/import failure remains
 an error rather than starting another fallback loop.
 
-Metal, native D3D11, and wgpu can upload software-decoded frames. Shared frame
-conversion produces NV12 for 8-bit 4:2:0 and P010 for 10-bit 4:2:0; other CPU
-pixel formats use swscale. D3D11 uploads luma and chroma as separate textures,
-including odd-sized planes, and uses the existing color/HDR pipeline. The
+Metal, D3D11 and wgpu share the checked row and packing code in
+`ffmpeg/software_planar_upload.rs`. NV12, P010LE, YUV420P and YUV420P10LE
+skip scaling. Other software layouts use `ffmpeg/software_scaler.rs`.
+The renderer owns one dynamic libswscale context and one aligned output
+frame. A format or extent change can replace the storage. Each conversion
+uses the current frame's colour tags and finishes before GPU upload.
+Pixel buffers never alias a previous decoder frame. The [rendering guide](rendering.md)
+lists the precision, fallback and measurement rules.
+
+D3D11 uploads luma and chroma as separate textures, including odd-sized
+planes, and uses the existing color/HDR pipeline. The
 native dependency plans explicitly include ASF, WMV, and WMA support. The
 synthetic `testdata/software/wmv2-wmav2.asf` regression exercises all decoder
 preferences, audio, seek, and replay. Windows CI additionally checks NV12 and
@@ -141,13 +148,32 @@ is limited to the PCM duration queued at capture and uses the committed rate.
 Paused or first-frame-parked clocks stay parked. A running audio master remains
 active during background playback and foreground video recovery.
 
-The older `update_audio_clock(snapshot)` Rust API remains available for fresh,
-synchronous feedback on the current timeline; it cannot recover the capture
-identity of a previously cached snapshot. Delayed callers should use the
-observation API. This does not change the C ABI or queue targets: the 250 ms rate
-bridge and suppression of mixed-rate observations remain in place. Audio pumping
-still runs in the presenter tick, so a blocked renderer can still cause underflow;
-clock recovery does not replace independent audio delivery.
+Use `update_audio_clock(snapshot)` for an immediate reading on the current
+timeline. Use an observation when delivery can be delayed. During a rate
+change, the presenter suppresses mixed-rate observations while up to 250 ms of
+old PCM plus the platform queue plays out.
+
+### Native audio delivery
+
+The first presenter tick with playable PCM starts a device thread. It owns
+configuration, refill, rate conversion, recovery and teardown. The display
+reads published counters. The device thread waits for PCM or control commands,
+checks backpressure and clock progress about every 16 ms while active,
+and sleeps when paused. If thread creation fails, the tick runs the same
+delivery loop. A seek or track change parks both the producer and consumer
+before the presenter clears stale frames.
+
+The first video frame shown for this playback generation releases audio.
+Audio-only media and background playback can start immediately. While the
+device fills, they hold the playhead until the first advancing clock sample,
+with a three-second fallback to wall time. Returning to the foreground keeps
+a running audio clock through the video keyframe seek.
+
+At natural EOF the presenter drains its PCM channel, flushes SoundTouch once,
+starts even a short tail, and waits for the ring and the estimated platform
+queue before stopping output. Ten seconds without progress releases the wait.
+Stop and seek discard pending audio. Raw `Player::subscribe_audio_frames`
+subscribers keep their own output lifecycle and need no acknowledgement.
 
 - **macOS**: CoreAudio output with ring buffer and PTS-tracking clock snapshots.
   The presenter feeds CoreAudio output snapshots back to the player worker for
@@ -155,6 +181,26 @@ clock recovery does not replace independent audio delivery.
 - **iOS**: AudioQueue output with the same ring buffer and clock snapshot model.
 - Ring buffer: interleaved f32, configurable capacity, drop-oldest overflow
   policy, volume control.
+
+The desktop ring transfers whole interleaved frames in at most two spans.
+`audio/timeline.rs` stores an origin and the number of output frames at the
+original playback rate for each segment. Splitting reads or evicting a prefix
+does not repeatedly round the PTS. `audio/tempo.rs` converts rate before enqueue.
+
+`audio/callback.rs` shares stream control and recovery between Android AAudio
+and HarmonyOS OHAudio. Only the control side opens devices, updates the timeline
+or runs SoundTouch. A callback copies atomic samples, commits the read cursor,
+discards any prefix evicted during the copy, then ramps gain on valid frames.
+The PTS and queued length come from one cursor sample. See the
+[Linux guide](linux.md) for PulseAudio retries.
+
+To verify pause, resume and reconfiguration with a silent AAudio stream on a
+connected device, run `python3 scripts/check_android.py aaudio::silent_callback --ignored`.
+The four muted device scenarios cover a 700 ms rendering stall, track changes,
+background playback, replay and short tails at normal and double speed. On a
+host with a native audio route run `cargo test --locked -p erika --features wgpu --lib presenter::audio_tests:: -- --ignored --test-threads=1`. On Android use
+`python3 scripts/check_android.py presenter::audio_tests:: --ignored`.
+The Linux checks also run these tests on the private `erika_ci` null sink.
 
 ## Subtitle System
 
@@ -196,8 +242,13 @@ Rust. See `docs/danmaku_architecture.md` for the full design.
 
 ## Renderer
 
-For HDR-to-SDR tone mapping, Metal, D3D11 and wgpu retain one GPU image
-before overlays.
+Metal, D3D11 and wgpu share a cadence policy for the pre-overlay HDR-to-SDR
+image. They keep a private image when frames repeat, and skip the extra
+copy for steady one-upload-per-tick playback. A single background worker
+packs gamut tables for all players. Each GPU device owns its own texture.
+Native wgpu also supports a compute-generated 65³ tone-mapping table and
+an atlas for subtitle masks. See [rendering and diagnostics](rendering.md).
+
 Repeated ticks reuse it until the uploaded frame, output, viewport, SR
 result or gamut LUT changes. MAIN post-processing reads the clean video
 image. OUTPUT post-processing reads the current composite. Both run each
@@ -253,8 +304,12 @@ Second renderer backend for portability:
 
 - Real `wgpu` dependency with device/surface/pipeline creation. The workspace
   vendors a small `wgpu-hal` patch (`[patch.crates-io]` in the root
-  `Cargo.toml`) that routes the OHOS NDK surface to `VK_OHOS_surface`.
+  `Cargo.toml`) for OHOS NDK surfaces and per-surface Android HDR10 output.
 - NV12/P010 video frame upload and WGSL YCbCr conversion shader.
+- `wgpu/planar.rs` rotates upload textures. `wgpu/staging.rs` manages a
+  single mapped upload buffer. `wgpu/readback.rs` handles captures and
+  Linux Flutter delivery. These buffers are independent of subtitle
+  atlases in `wgpu/subtitles.rs`.
 - Android MediaCodec Surface import through AHardwareBuffer/Vulkan, with an
   explicit ByteBuffer/CPU-upload path when native interop is unavailable.
 - The shared `renderer/frame.rs` boundary carries geometry/color metadata plus
@@ -283,13 +338,15 @@ Second renderer backend for portability:
   sampler, so decoded frames reach the wgpu compositor without a CPU copy.
   Devices without the required Vulkan extensions fall back to software decode
   and CPU upload, and the fallback is reported through the diagnostics events.
-- Android has bounded Vulkan/GLES backend recovery and explicit import,
-  capability, quality-reduction, and device-failure diagnostics. Its
-  high-headroom output is FP16 **extended-linear scRGB**, not HDR10/PQ: the
-  renderer uses `Rgba16Float`, Vulkan's extended-sRGB-linear color space, and
-  verifies `ADATASPACE_SCRGB_LINEAR` (`0x18410000`) on the `ANativeWindow` after
-  every configure/reconfigure. Android scRGB uses BT.709 primaries with
-  `1.0 = 80 nit`; it does not emit PQ or HDR10 static metadata.
+- Android and OpenHarmony share Vulkan adapter setup, YCbCr pipelines,
+  conversion commands and submission retirement in `vulkan_video`. Platform
+  modules handle native memory import and validation. The private conversion
+  target can be reused in queue order while a completion callback keeps
+  each decoder buffer alive.
+- Android has bounded Vulkan/GLES recovery. `Auto` can switch from SDR to
+  10-bit BT.2020/PQ on HDR10 displays and returns to SDR for SDR input.
+  `ExtendedLinear` uses FP16 scRGB with BT.709 primaries, 1.0 = 80 nit.
+  Both paths verify the native window dataspace on every configuration.
 - Extended-linear activation requires an explicit `ExtendedLinear` request, an
   HDR-capable display/surface, a `SurfaceView` hosted with Flutter Hybrid
   Composition, the Vulkan wgpu backend, `Rgba16Float` surface support, and a
@@ -383,11 +440,15 @@ consumes them:
 
 ## Presenter Runtime
 
-`PresenterRuntime` ties together Player, MetalRenderer, OverlayTimeline,
+`PresenterRuntime` ties together Player, the active renderer, OverlayTimeline,
 DanmakuEngine, and audio output. The host supplies a native surface and drives
 `render_tick` from a display timer.
 
 - Pumps video frames, updates overlay (subtitle + danmaku), renders, presents.
+- `presenter/subtitles.rs` selects cues at the final presentation time.
+  Its text module reuses the libass track and fonts. Playback and capture
+  use the same picture or output coordinates. Time-based ASS effects
+  continue to refresh even when the video texture is reused.
 - Decoder-changing operations use a quiesce/ACK barrier, discard renderer and
   receiver state, perform the transition, then resume. Playback generations
   remain monotonic across reopen and stale import feedback is gated by both
@@ -438,7 +499,7 @@ Flutter embedding:
   `render_tick` from a frame scheduler.
 - **Android Kotlin/JNI plugin**: builds the Rust runtime for Android ABIs and
   gives each player an independent native surface. SDR uses `TextureView`;
-  requested extended-linear output uses `SurfaceView` through Flutter Hybrid
+  `Auto` for opaque video and `ExtendedLinear` use `SurfaceView` through Flutter Hybrid
   Composition. The plugin coordinates Activity surface lifecycle, audio focus,
   noisy-route policy, HDR eligibility/headroom, and drives presentation from a
   shared frame scheduler only while players are active.
@@ -458,5 +519,5 @@ See `docs/flutter_embedding.md` for the embedding model and HDR strategy.
 | tvOS 13+ (Apple TV) | VideoToolbox | Metal | AudioQueue | Available |
 | Windows 10+ | D3D11VA | Direct3D 11 | WASAPI | Available |
 | Linux | NVDEC / VA-API / FFmpeg | wgpu X11/Wayland | PulseAudio / PipeWire-Pulse | Experimental |
-| Android 8+ | MediaCodec / software | wgpu Vulkan with GLES fallback | AAudio | Available; SDR validated, extended-linear scRGB implementation awaits API 35 HDR-device acceptance |
+| Android 8+ | MediaCodec / software | wgpu Vulkan with GLES fallback | AAudio | SDR verified. HDR10 and scRGB need [HDR-device checks](rendering.md) |
 | HarmonyOS API 18+ | AVCodec (H.264/HEVC) / software | wgpu Vulkan, `OHNativeBuffer` zero-copy import | OHAudio | Available; validated on device, CI builds the OpenHarmony C ABI but has no device-side run verification |

@@ -162,7 +162,7 @@ pub fn map_vk_surface_formats(sf: vk::SurfaceFormatKHR) -> Option<wgt::TextureFo
     use ash::vk::Format as F;
     use wgt::TextureFormat as Tf;
     // List we care about pulled from https://vulkan.gpuinfo.org/listsurfaceformats.php.
-    // Device::create_swapchain() hardcodes linear scRGB for fp16, non-linear sRGB otherwise.
+    // Default WSI formats. Android HDR10 opt-in is handled in swapchain/native.rs.
     Some(match sf.color_space {
         vk::ColorSpaceKHR::SRGB_NONLINEAR => match sf.format {
             F::B8G8R8A8_UNORM => Tf::Bgra8Unorm,

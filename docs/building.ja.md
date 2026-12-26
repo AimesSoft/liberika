@@ -317,23 +317,29 @@ cargo test --workspace               # ユニット + 統合テスト
 - Android：ABI ごとの `liberika_capi.so` と対応する NDK
   `libc++_shared.so`。ネイティブ埋め込み向けの `liberika_capi.a` も生成されます。
 
-Android の MediaCodec パスは H.264、HEVC、MPEG-2、MPEG-4、VP8、VP9、AV1 を有効にし、
-読み取り可能な YUV を共有 wgpu 合成パイプラインへ渡します。ハードウェアデコードですが
-CPU upload を伴い、Surface ゼロコピーではありません。AV1 MediaCodec が開けない、または
-デコードに失敗した場合、ソフトウェアパスは FFmpeg の `libdav1d` decoder を明示的に選択します。
-`xtask` はWindows と OpenHarmony を含む全ターゲット向けに dav1d 1.5.1 をソースからビルドし、8-bit と高ビット深度を
-有効にします。32-bit x86 では PIC 安全性のためアセンブリを無効にします。
+Android の FFmpeg は H.264、HEVC、MPEG-2、MPEG-4、VP8、VP9、AV1 の MediaCodec デコーダーを有効にします。
+対応機器では Vulkan が AHardwareBuffer 経由で Surface の出力を取り込みます。ByteBuffer 出力は CPU でアップロードし、個別に集計します。
+H.264 MediaCodec では長さプレフィックスを 4 バイトの開始コードに変換します。汎用フィルターの既定値は維持します。
+AV1 ソフトウェアデコードでは 8 ビットと高ビット深度に対応した dav1d 1.5.1 を使用します。
+32 ビット Android x86 では PIC のためアセンブリを無効にします。ARM64 では同梱の FFmpeg と dav1d は SVE が使える場合に限り SVE2 を選択します。
 
-### Android output negotiation の検証
+### Android カーネルテスト
 
-Android の optional high-headroom mode は `ExtendedLinear` で、FP16
-extended-linear scRGB として実装されています。HDR10/PQ ではなく、HDR10 metadata も
-出力しません。SDR は通常の `TextureView`、extended-linear の要求時は Flutter Hybrid
-Composition の `SurfaceView` を使います。active になるには HDR 対応 display、Vulkan、
-wgpu surface capabilities の `Rgba16Float`、configure 後の
-`ADATASPACE_SCRGB_LINEAR`（`406913024`、`0x18410000`）readback 成功も必要です。
-minimum API は 26 のままですが、API 26/27 は native-window dataspace API が無いため
-reason `5` で SDR に明示 fallback します。
+Linux または macOS で対応する Rust ターゲットをインストールし、`ANDROID_NDK_HOME` と `adb` の PATH を設定してください。
+複数の端末がある場合は `ANDROID_SERIAL` で指定します。スクリプトは依存関係をビルドし、テストバイナリと素材を端末の一時ディレクトリに転送し、終了時に消去します。Rust のテストフィルターを指定できます。
+
+```sh
+python3 scripts/check_android.py renderer::wgpu::
+python3 scripts/check_android.py
+```
+
+### Android 出力交渉の検証
+
+HDR10 の自動選択と SDR へのフォールバックは[レンダリングガイド](rendering.ja.md)を参照してください。
+SDR は `TextureView`、不透明な映像の `Auto` と `ExtendedLinear` は Flutter Hybrid Composition の `SurfaceView` を使います。
+`ExtendedLinear` には HDR 対応ディスプレイと Vulkan の `Rgba16Float` サーフェスが必要で、
+構成後に `ADATASPACE_SCRGB_LINEAR`（`406913024`、`0x18410000`）を読み戻して確認します。
+API 26/27 は native window dataspace API がないため、理由 `5` で SDR に戻ります。
 
 Flutter harness は `getOutputStatus()`、native harness は
 `erika_presenter_get_output_status()` を使い、requested mode だけで active output を

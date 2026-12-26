@@ -690,7 +690,7 @@ fn d3d11_sr_compile_benchmark() {
         let (model, _) = benchmark_model(mode);
         let started = Instant::now();
         let plan = plan(&model);
-        let blobs = compile_plan(&plan).expect("compile plan");
+        let blobs = compile_plan(&plan, &Cancellation::default()).expect("compile plan");
         eprintln!(
             "COLD {} {:.3}s kernels {} blobs {}",
             mode.label(),

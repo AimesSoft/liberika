@@ -1,4 +1,8 @@
+#[cfg(test)]
+mod avio_tests;
 mod p010;
+mod subtitle_bitmap;
+mod transport;
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -21,10 +25,12 @@ use crate::renderer::pipeline::{
     DoviSourceMetadata, HdrMetadata, MasteringDisplayMetadata, MatrixCoefficients, RgbMatrix,
 };
 use crate::renderer::pipeline::{DOVI_MAX_MMR_ORDER, DOVI_MAX_PIECES};
-use crate::source::{ByteRange, MediaSource, SourceError};
+#[cfg(test)]
+use crate::source::ByteRange;
+use crate::source::{MediaSource, SourceError};
 use crate::subtitle::{
-    AssTrackResources, DecodedSubtitleFrame, SubtitleBitmapPlane, SubtitleFontAttachment,
-    SubtitleTextFormat, SubtitleTextSegment, SubtitleTrackConfig,
+    AssTrackResources, DecodedSubtitleFrame, SubtitleFontAttachment, SubtitleTextFormat,
+    SubtitleTextSegment, SubtitleTrackConfig,
 };
 use erika_ffmpeg_sys as sys;
 use libc::{EAGAIN, EINVAL, EIO, ESPIPE, SEEK_CUR, SEEK_END, SEEK_SET};
@@ -493,6 +499,7 @@ impl Demuxer {
                 );
             }
 
+            self.context.observe_transport_packet(&packet);
             let stream_index = packet.stream_index();
             packet.time_base = self.stream_time_base(stream_index);
             packet.normalize_timeline(self.timeline_origin_micros);
@@ -549,6 +556,14 @@ impl Demuxer {
             })
             .to_string(),
         );
+        // MPEG-TS indexes decode timestamps, which may refer to delta pictures.
+        // Use the same packet verification as the browser worker.
+        let transport = self.context.transport_seek(stream_index, relative_target);
+        self.check_source_cancelled()?;
+        check(transport, "erika_transport_seek")?;
+        if transport > 0 {
+            return Ok(());
+        }
         let backward = unsafe {
             sys::av_seek_frame(
                 self.context.as_mut_ptr(),
@@ -619,13 +634,17 @@ impl Demuxer {
     /// like packet and frame timestamps.
     pub fn keyframe_at_or_before(&self, position: Duration) -> Option<Duration> {
         let stream_index = self.selected_video_seek_stream()?;
+        let relative = position.as_micros().min(i64::MAX as u128) as i64;
+        if self.probe.container.format.as_deref() == Some("mpegts") {
+            // The FFmpeg TS seek index may contain unverified delta frames.
+            return self.context.transport_keyframe(stream_index, relative);
+        }
         let time_base = self.stream_time_base(stream_index)?;
         let raw = self.context.as_ptr();
         let stream = unsafe { *(*raw).streams.add(usize::try_from(stream_index).ok()?) };
         if stream.is_null() || unsafe { sys::avformat_index_get_entries_count(stream) } <= 0 {
             return None;
         }
-        let relative = position.as_micros().min(i64::MAX as u128) as i64;
         let target = rescale_microseconds_to_time_base(
             absolute_seek_target_micros(relative, self.timeline_origin_micros),
             time_base,
@@ -844,6 +863,7 @@ impl SubtitleDecoder {
         )?;
         unsafe {
             (*decoder.context).pkt_timebase = time_base.to_av_rational();
+            (*decoder.context).max_pixels = subtitle_bitmap::MAX_PIXELS as i64;
         }
         check(
             unsafe { sys::avcodec_open2(decoder.context, codec, ptr::null_mut()) },
@@ -880,7 +900,7 @@ impl SubtitleDecoder {
         self.stream_index
     }
 
-    /// Draws through the same ASS resources as [`other`]: frames of this
+    /// Shares ASS rendering resources with `other`. Frames of this
     /// decoder and of `other` belong to one track.
     pub fn share_ass_track_with(&mut self, other: &SubtitleDecoder) {
         self.ass_track = other.ass_track.clone();
@@ -892,6 +912,46 @@ impl SubtitleDecoder {
 
     pub fn track(&self) -> &SubtitleTrackConfig {
         &self.track
+    }
+
+    /// These decoders return complete replacement pictures and explicit
+    /// clears. A fresh decoder is needed to replay a different timeline.
+    pub(crate) fn uses_bitmap_display_sets(&self) -> bool {
+        matches!(
+            unsafe { (*self.context).codec_id },
+            sys::AVCodecID_AV_CODEC_ID_HDMV_PGS_SUBTITLE
+                | sys::AVCodecID_AV_CODEC_ID_DVD_SUBTITLE
+                | sys::AVCodecID_AV_CODEC_ID_DVB_SUBTITLE
+        )
+    }
+
+    pub(crate) fn begins_bitmap_epoch(&self, packet: &Packet) -> bool {
+        // A PGS presentation segment with nonzero composition state
+        // invalidates all previous objects and palettes.
+        if unsafe { (*self.context).codec_id } != sys::AVCodecID_AV_CODEC_ID_HDMV_PGS_SUBTITLE {
+            return false;
+        }
+        let data = packet.data();
+        data.len() >= 14
+            && data[0] == 0x16
+            && u16::from_be_bytes([data[1], data[2]]) >= 11
+            && data[10] & 0xc0 != 0
+    }
+
+    /// A seek may land on the tail of a display set without its palette.
+    /// Let playback continue to the next complete picture or index replay.
+    /// Direct decoder users still receive the original FFmpeg error.
+    pub(crate) fn decode_playback_packet(
+        &mut self,
+        packet: &Packet,
+    ) -> Result<Option<DecodedSubtitleFrame>> {
+        const INVALID_DATA: i32 = -i32::from_le_bytes(*b"INDA");
+        match self.decode_packet(packet) {
+            Err(FfmpegError::Api {
+                code: INVALID_DATA, ..
+            }) if self.uses_bitmap_display_sets() => Ok(None),
+            result => result,
+        }
     }
 
     pub fn decode_packet(&mut self, packet: &Packet) -> Result<Option<DecodedSubtitleFrame>> {
@@ -2721,17 +2781,10 @@ impl Frame {
         if width == 0 || height == 0 {
             return None;
         }
-        let format = self.raw_pixel_format();
-        let (bytes_per_sample, layout) = if format == sys::AVPixelFormat_AV_PIX_FMT_YUV420P
-            || format == sys::AVPixelFormat_AV_PIX_FMT_NV12
-        {
-            (1, LumaSampleLayout::U8)
-        } else if format == sys::AVPixelFormat_AV_PIX_FMT_YUV420P10LE {
-            (2, LumaSampleLayout::Packed10)
-        } else if format == sys::AVPixelFormat_AV_PIX_FMT_P010LE {
-            (2, LumaSampleLayout::P010)
-        } else {
-            return None;
+        let layout = LumaSampleLayout::for_format(self.raw_pixel_format())?;
+        let bytes_per_sample = match layout {
+            LumaSampleLayout::U8 => 1,
+            LumaSampleLayout::Packed10 | LumaSampleLayout::P010 => 2,
         };
         unsafe {
             let frame = &*self.ptr;
@@ -3060,697 +3113,44 @@ impl Frame {
         Ok(frame)
     }
 
-    /// Repack a software-decoded 8-bit 4:2:0 frame (yuv420p or nv12) into tightly
-    /// packed NV12 planes, resolving the source row stride. Returns `None` for
-    /// hardware frames or unsupported pixel formats (e.g. 10-bit P010).
+    /// Return a tightly packed copy of 8-bit 4:2:0 data. Reject hardware and
+    /// other software formats before looking at any plane pointers.
     pub fn to_nv12(&self) -> Option<Nv12Frame> {
-        let width = self.width() as usize;
-        let height = self.height() as usize;
-        if width == 0 || height == 0 {
+        if !self.is_8bit_420_software() {
             return None;
         }
-        let format = self.raw_pixel_format();
-        let chroma_width = width.div_ceil(2);
-        let chroma_height = height.div_ceil(2);
-
-        // SAFETY: `self.ptr` is a valid AVFrame for this Frame's lifetime. For a
-        // software 4:2:0 frame `data[0]` is the luma plane and `data[1..]` the
-        // chroma plane(s); each row spans `linesize[i]` bytes with at least the
-        // visible width of valid samples. We read only the visible region, row by
-        // row, after checking the pointers are non-null and the strides are wide
-        // enough.
-        unsafe {
-            let frame = &*self.ptr;
-            let luma_ptr = frame.data[0] as *const u8;
-            if luma_ptr.is_null() {
-                return None;
-            }
-            let luma_stride = frame.linesize[0].max(0) as usize;
-            if luma_stride < width {
-                return None;
-            }
-            let mut luma = vec![0u8; width * height];
-            for row in 0..height {
-                let src = std::slice::from_raw_parts(luma_ptr.add(row * luma_stride), width);
-                luma[row * width..row * width + width].copy_from_slice(src);
-            }
-
-            let mut chroma = vec![0u8; chroma_width * chroma_height * 2];
-            if format == sys::AVPixelFormat_AV_PIX_FMT_YUV420P {
-                let u_ptr = frame.data[1] as *const u8;
-                let v_ptr = frame.data[2] as *const u8;
-                if u_ptr.is_null() || v_ptr.is_null() {
-                    return None;
-                }
-                let u_stride = frame.linesize[1].max(0) as usize;
-                let v_stride = frame.linesize[2].max(0) as usize;
-                if u_stride < chroma_width || v_stride < chroma_width {
-                    return None;
-                }
-                for row in 0..chroma_height {
-                    let u = std::slice::from_raw_parts(u_ptr.add(row * u_stride), chroma_width);
-                    let v = std::slice::from_raw_parts(v_ptr.add(row * v_stride), chroma_width);
-                    for col in 0..chroma_width {
-                        let idx = (row * chroma_width + col) * 2;
-                        chroma[idx] = u[col];
-                        chroma[idx + 1] = v[col];
-                    }
-                }
-            } else if format == sys::AVPixelFormat_AV_PIX_FMT_NV12 {
-                let uv_ptr = frame.data[1] as *const u8;
-                if uv_ptr.is_null() {
-                    return None;
-                }
-                let uv_stride = frame.linesize[1].max(0) as usize;
-                let row_bytes = chroma_width * 2;
-                if uv_stride < row_bytes {
-                    return None;
-                }
-                for row in 0..chroma_height {
-                    let src = std::slice::from_raw_parts(uv_ptr.add(row * uv_stride), row_bytes);
-                    chroma[row * row_bytes..row * row_bytes + row_bytes].copy_from_slice(src);
-                }
-            } else {
-                return None;
-            }
-
-            Some(Nv12Frame {
-                width: width as u32,
-                height: height as u32,
-                luma,
-                chroma,
-            })
-        }
+        let frame = self.to_planar_frame()?;
+        Some(Nv12Frame {
+            width: frame.width,
+            height: frame.height,
+            luma: frame.luma,
+            chroma: frame.chroma,
+        })
     }
 
-    /// Repack a software-decoded frame into GPU-ready planes. Native 4:2:0 inputs
-    /// preserve NV12/P010; other CPU pixel formats fall back through swscale to
-    /// 8-bit NV12 so unusual RGB, 4:2:2, or 4:4:4 sources can still play.
-    /// Returns `None` for hardware frames or formats swscale cannot convert.
+    /// Repack a software-decoded frame into GPU-ready planes. Native 4:2:0
+    /// inputs preserve NV12/P010. For other CPU formats swscale targets
+    /// P010 above eight bits per component, with NV12 as the fallback.
     pub fn to_planar_frame(&self) -> Option<PlanarFrame> {
-        let format = self.raw_pixel_format();
-        if format == sys::AVPixelFormat_AV_PIX_FMT_YUV420P
-            || format == sys::AVPixelFormat_AV_PIX_FMT_NV12
-        {
-            let nv12 = self.to_nv12()?;
-            return Some(PlanarFrame {
-                format: PlanarPixelFormat::Nv12,
-                width: nv12.width,
-                height: nv12.height,
-                luma: nv12.luma,
-                chroma: nv12.chroma,
-            });
-        }
-
-        let width = self.width() as usize;
-        let height = self.height() as usize;
-        if width == 0 || height == 0 {
-            return None;
-        }
-        let chroma_width = width.div_ceil(2);
-        let chroma_height = height.div_ceil(2);
-
-        // SAFETY: `self.ptr` is a valid AVFrame. For 10-bit planar 4:2:0 the planes
-        // hold 16-bit little-endian samples spanning `linesize[i]` bytes per row; the
-        // helpers read only the visible region after checking pointers and strides.
-        unsafe {
-            let frame = &*self.ptr;
-            if format == sys::AVPixelFormat_AV_PIX_FMT_YUV420P10LE {
-                let mut output = PlanarFrame {
-                    format: PlanarPixelFormat::P010,
-                    width: width as u32,
-                    height: height as u32,
-                    luma: Vec::new(),
-                    chroma: Vec::new(),
-                };
-                self.write_planar_frame(&mut output)?;
-                Some(output)
-            } else if format == sys::AVPixelFormat_AV_PIX_FMT_P010LE {
-                let luma = copy_16bit_rows(frame.data[0], frame.linesize[0], width, height)?;
-                let chroma = copy_16bit_rows(
-                    frame.data[1],
-                    frame.linesize[1],
-                    chroma_width * 2,
-                    chroma_height,
-                )?;
-                Some(PlanarFrame {
-                    format: PlanarPixelFormat::P010,
-                    width: width as u32,
-                    height: height as u32,
-                    luma,
-                    chroma,
-                })
-            } else {
-                self.to_nv12_with_swscale()
-            }
-        }
-    }
-
-    /// Reuses renderer-owned CPU storage for 10-bit planar software frames and
-    /// exact-layout 8-bit NV12 output. Other layouts retain the allocating path.
-    /// No AVFrame pointers escape: CreateTexture2D copies the planes synchronously.
-    pub(crate) fn write_planar_frame(&self, output: &mut PlanarFrame) -> Option<()> {
-        let format = self.raw_pixel_format();
-        if format == sys::AVPixelFormat_AV_PIX_FMT_YUV420P
-            || format == sys::AVPixelFormat_AV_PIX_FMT_NV12
-        {
-            let (width, height) = (self.width() as usize, self.height() as usize);
-            let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
-            if width != 0
-                && height != 0
-                && output.format == PlanarPixelFormat::Nv12
-                && output.width as usize == width
-                && output.height as usize == height
-                && width.checked_mul(height) == Some(output.luma.len())
-                && cw.checked_mul(ch).and_then(|len| len.checked_mul(2))
-                    == Some(output.chroma.len())
-            {
-                // Validate ALL source planes before changing either output.
-                // A failed source validation leaves bytes and metadata intact.
-                let validate_plane =
-                    |data: *const u8, stride: i32, row_bytes: usize, rows: usize| {
-                        let stride = usize::try_from(stride).ok()?;
-                        let span = rows
-                            .checked_sub(1)?
-                            .checked_mul(stride)?
-                            .checked_add(row_bytes)?;
-                        if data.is_null() || stride < row_bytes || span > isize::MAX as usize {
-                            return None;
-                        }
-                        (data as usize).checked_add(span)?;
-                        Some(stride)
-                    };
-                // SAFETY: the Frame owns each software plane. The checks above
-                // bound the visible layout; checked spans below bound every row
-                // offset. No borrowed source pointer survives this synchronous copy.
-                unsafe {
-                    let frame = &*self.ptr;
-                    let y_stride = validate_plane(frame.data[0], frame.linesize[0], width, height)?;
-                    let uv_row_bytes = cw.checked_mul(2)?;
-                    let source_chroma_bytes = if format == sys::AVPixelFormat_AV_PIX_FMT_NV12 {
-                        uv_row_bytes
-                    } else {
-                        cw
-                    };
-                    let u_stride =
-                        validate_plane(frame.data[1], frame.linesize[1], source_chroma_bytes, ch)?;
-                    let v_stride = if format == sys::AVPixelFormat_AV_PIX_FMT_YUV420P {
-                        validate_plane(frame.data[2], frame.linesize[2], cw, ch)?
-                    } else {
-                        0
-                    };
-                    for (row, dst) in output.luma.chunks_exact_mut(width).enumerate() {
-                        let src = slice::from_raw_parts(frame.data[0].add(row * y_stride), width);
-                        dst.copy_from_slice(src);
-                    }
-                    for (row, dst) in output.chroma.chunks_exact_mut(uv_row_bytes).enumerate() {
-                        let u = slice::from_raw_parts(
-                            frame.data[1].add(row * u_stride),
-                            source_chroma_bytes,
-                        );
-                        if format == sys::AVPixelFormat_AV_PIX_FMT_NV12 {
-                            dst.copy_from_slice(u);
-                        } else {
-                            let v = slice::from_raw_parts(frame.data[2].add(row * v_stride), cw);
-                            for col in 0..cw {
-                                dst[col * 2] = u[col];
-                                dst[col * 2 + 1] = v[col];
-                            }
-                        }
-                    }
-                }
-                return Some(());
-            }
-        }
-        if format != sys::AVPixelFormat_AV_PIX_FMT_YUV420P10LE {
-            *output = self.to_planar_frame()?;
-            return Some(());
-        }
-        let (width, height) = (self.width() as usize, self.height() as usize);
-        if width == 0 || height == 0 {
-            return None;
-        }
-        // SAFETY: the AVFrame owns these strided 16-bit LE planes. Helpers
-        // validate visible row sizes and write only initialized output storage.
-        unsafe {
-            let frame = &*self.ptr;
-            read_10bit_plane_as_p010(
-                frame.data[0],
-                frame.linesize[0],
-                width,
-                height,
-                &mut output.luma,
-            )?;
-            read_10bit_chroma_as_p010(
-                frame.data[1],
-                frame.linesize[1],
-                frame.data[2],
-                frame.linesize[2],
-                width.div_ceil(2),
-                height.div_ceil(2),
-                &mut output.chroma,
-            )?;
-        }
-        output.format = PlanarPixelFormat::P010;
-        output.width = width as u32;
-        output.height = height as u32;
-        Some(())
-    }
-
-    fn to_nv12_with_swscale(&self) -> Option<PlanarFrame> {
-        let width = self.width() as usize;
-        let height = self.height() as usize;
-        if width == 0 || height == 0 {
-            return None;
-        }
-        let width_i32 = i32::try_from(width).ok()?;
-        let height_i32 = i32::try_from(height).ok()?;
-        let chroma_width = width.div_ceil(2);
-        let chroma_height = height.div_ceil(2);
-        let chroma_row_bytes = chroma_width.checked_mul(2)?;
-        let chroma_linesize = i32::try_from(chroma_row_bytes).ok()?;
-        let format = self.raw_pixel_format();
-        if format < 0
-            || format == sys::AVPixelFormat_AV_PIX_FMT_VIDEOTOOLBOX
-            || format == sys::AVPixelFormat_AV_PIX_FMT_NONE
-        {
-            return None;
-        }
-
-        unsafe {
-            let frame = &*self.ptr;
-            let context = sys::sws_getContext(
-                width_i32,
-                height_i32,
-                format,
-                width_i32,
-                height_i32,
-                sys::AVPixelFormat_AV_PIX_FMT_NV12,
-                sys::ERIKA_SWS_BILINEAR,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null(),
-            );
-            if context.is_null() {
-                return None;
-            }
-
-            let mut luma = vec![0u8; width * height];
-            let mut chroma = vec![0u8; chroma_row_bytes * chroma_height];
-            let mut dst_data = [
-                luma.as_mut_ptr(),
-                chroma.as_mut_ptr(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            ];
-            let mut dst_linesize = [width_i32, chroma_linesize, 0, 0];
-            let converted = sys::sws_scale(
-                context,
-                frame.data.as_ptr() as *const *const u8,
-                frame.linesize.as_ptr(),
-                0,
-                height_i32,
-                dst_data.as_mut_ptr(),
-                dst_linesize.as_mut_ptr(),
-            );
-            sys::sws_freeContext(context);
-            if converted != height_i32 {
-                return None;
-            }
-
-            Some(PlanarFrame {
-                format: PlanarPixelFormat::Nv12,
-                width: width as u32,
-                height: height as u32,
-                luma,
-                chroma,
-            })
-        }
+        let mut output = PlanarFrame::empty();
+        SoftwareScaler::default()
+            .prepare(self)?
+            .write_planar_frame(&mut output)?;
+        Some(output)
     }
 }
 
-// Views internal to native uploads. Public packed conversion APIs and fallback
-// formats remain independent.
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "windows",
-    test
-))]
-mod software_planar_upload {
-    use super::{Frame, PhantomData, slice, sys};
+mod software_scaler;
+pub(crate) use software_scaler::{SoftwareScaler, SwsContext};
 
-    pub(crate) struct StridedPlane<'a> {
-        ptr: *const u8,
-        stride: usize,
-        row_bytes: usize,
-        rows: usize,
-        span: usize,
-        _frame: PhantomData<&'a Frame>,
-    }
-
-    impl<'a> StridedPlane<'a> {
-        fn from_frame(
-            frame: &'a Frame,
-            plane: usize,
-            row_bytes: usize,
-            rows: usize,
-        ) -> Option<Self> {
-            let raw = unsafe { &*frame.ptr };
-            let ptr = raw.data[plane] as *const u8;
-            let stride = usize::try_from(raw.linesize[plane]).ok()?;
-            let span = rows
-                .checked_sub(1)?
-                .checked_mul(stride)?
-                .checked_add(row_bytes)?;
-            if ptr.is_null() || row_bytes == 0 || stride < row_bytes || span > isize::MAX as usize {
-                return None;
-            }
-            (ptr as usize).checked_add(span)?;
-            Some(Self {
-                ptr,
-                stride,
-                row_bytes,
-                rows,
-                span,
-                _frame: PhantomData,
-            })
-        }
-
-        pub(crate) fn as_ptr(&self) -> *const u8 {
-            self.ptr
-        }
-        pub(crate) fn stride(&self) -> usize {
-            self.stride
-        }
-
-        pub(crate) fn visible_row(&self, row: usize) -> Option<&[u8]> {
-            let offset = row.checked_mul(self.stride)?;
-            if row >= self.rows || offset.checked_add(self.row_bytes)? > self.span {
-                return None;
-            }
-            // Only visible bytes form a Rust slice. Decoder row padding need
-            // not be initialized and is never covered by a &[u8].
-            Some(unsafe { slice::from_raw_parts(self.ptr.add(offset), self.row_bytes) })
-        }
-    }
-
-    #[cfg(any(
-        target_os = "windows",
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
-    pub(crate) struct SoftwareYuv420pUpload<'a> {
-        width: usize,
-        height: usize,
-        y: StridedPlane<'a>,
-        u: StridedPlane<'a>,
-        v: StridedPlane<'a>,
-    }
-
-    #[cfg(any(
-        target_os = "windows",
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
-    impl SoftwareYuv420pUpload<'_> {
-        pub(crate) fn dimensions(&self) -> (usize, usize) {
-            (self.width, self.height)
-        }
-
-        pub(crate) fn luma(&self) -> &StridedPlane<'_> {
-            &self.y
-        }
-
-        pub(crate) fn write_chroma_into(&self, uv: &mut [u8], uv_pitch: usize) -> Option<()> {
-            let cw = self.width.div_ceil(2);
-            let uv_row_bytes = cw.checked_mul(2)?;
-            if uv_pitch < uv_row_bytes || uv_pitch.checked_mul(self.height.div_ceil(2))? != uv.len()
-            {
-                return None;
-            }
-            for (row, dst) in uv.chunks_exact_mut(uv_pitch).enumerate() {
-                let (u, v) = (self.u.visible_row(row)?, self.v.visible_row(row)?);
-                // Keep the ordinary interleave loop available to the compiler's
-                // vectorizer; only visible bytes enter the new immutable backing.
-                for col in 0..cw {
-                    dst[col * 2] = u[col];
-                    dst[col * 2 + 1] = v[col];
-                }
-            }
-            Some(())
-        }
-    }
-
-    #[cfg(any(
-        target_os = "windows",
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
-    impl Frame {
-        pub(crate) fn software_yuv420p_upload(&self) -> Option<SoftwareYuv420pUpload<'_>> {
-            if self.raw_pixel_format() != sys::AVPixelFormat_AV_PIX_FMT_YUV420P {
-                return None;
-            }
-            let (width, height) = (self.width() as usize, self.height() as usize);
-            if width == 0 || height == 0 {
-                return None;
-            }
-            let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
-            let y = StridedPlane::from_frame(self, 0, width, height)?;
-            let u = StridedPlane::from_frame(self, 1, cw, ch)?;
-            let v = StridedPlane::from_frame(self, 2, cw, ch)?;
-            Some(SoftwareYuv420pUpload {
-                width,
-                height,
-                y,
-                u,
-                v,
-            })
-        }
-    }
-
-    #[cfg(any(
-        target_os = "windows",
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
-    pub(crate) struct SoftwareP010Upload<'a> {
-        width: usize,
-        height: usize,
-        y: StridedPlane<'a>,
-        u: StridedPlane<'a>,
-        v: StridedPlane<'a>,
-    }
-
-    #[cfg(any(
-        target_os = "windows",
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
-    impl SoftwareP010Upload<'_> {
-        pub(crate) fn dimensions(&self) -> (usize, usize) {
-            (self.width, self.height)
-        }
-
-        #[cfg(target_os = "windows")]
-        pub(crate) fn luma(&self) -> &StridedPlane<'_> {
-            &self.y
-        }
-
-        #[cfg(target_os = "windows")]
-        pub(crate) fn write_d3d11_chroma(&self, output: &mut Vec<u8>) -> Option<()> {
-            // SAFETY: These strided planes borrow the software AVFrame, and
-            // their visible layout has been checked. The CPU helper accesses
-            // only visible U/V bytes and accepts different source pitches.
-            unsafe {
-                super::read_10bit_chroma_as_p010(
-                    self.u.as_ptr().cast_mut(),
-                    self.u.stride() as i32,
-                    self.v.as_ptr().cast_mut(),
-                    self.v.stride() as i32,
-                    self.width.div_ceil(2),
-                    self.height.div_ceil(2),
-                    output,
-                )
-            }
-        }
-
-        #[cfg(target_os = "windows")]
-        pub(crate) fn write_mapped_d3d11_chroma(
-            &self,
-            output: &mut [std::mem::MaybeUninit<u8>],
-            pitch: usize,
-        ) -> Option<()> {
-            let row_bytes = self.width.div_ceil(2).checked_mul(4)?;
-            let rows = self.height.div_ceil(2);
-            let span = rows
-                .checked_sub(1)?
-                .checked_mul(pitch)?
-                .checked_add(row_bytes)?;
-            if pitch < row_bytes || span != output.len() {
-                return None;
-            }
-            for (row, dst) in output.chunks_mut(pitch).enumerate() {
-                super::p010::chroma_row_write_only(
-                    self.u.visible_row(row)?,
-                    self.v.visible_row(row)?,
-                    &mut dst[..row_bytes],
-                );
-            }
-            Some(())
-        }
-
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        pub(crate) fn write_into(
-            &self,
-            y: &mut [u8],
-            y_pitch: usize,
-            uv: &mut [u8],
-            uv_pitch: usize,
-        ) -> Option<()> {
-            let y_row_bytes = self.width.checked_mul(2)?;
-            let uv_row_bytes = self.width.div_ceil(2).checked_mul(4)?;
-            let ch = self.height.div_ceil(2);
-            // Check the entire destination before writing either plane. The
-            // caller initializes the backing memory before creating these slices.
-            if y_pitch < y_row_bytes
-                || uv_pitch < uv_row_bytes
-                || y_pitch.checked_mul(self.height)? != y.len()
-                || uv_pitch.checked_mul(ch)? != uv.len()
-            {
-                return None;
-            }
-            for (row, dst) in y.chunks_exact_mut(y_pitch).enumerate() {
-                super::p010::luma_row(self.y.visible_row(row)?, &mut dst[..y_row_bytes]);
-            }
-            for (row, dst) in uv.chunks_exact_mut(uv_pitch).enumerate() {
-                super::p010::chroma_row(
-                    self.u.visible_row(row)?,
-                    self.v.visible_row(row)?,
-                    &mut dst[..uv_row_bytes],
-                );
-            }
-            Some(())
-        }
-    }
-
-    #[cfg(any(
-        target_os = "windows",
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
-    impl Frame {
-        pub(crate) fn software_p010_upload(&self) -> Option<SoftwareP010Upload<'_>> {
-            if self.raw_pixel_format() != sys::AVPixelFormat_AV_PIX_FMT_YUV420P10LE {
-                return None;
-            }
-            let (width, height) = (self.width() as usize, self.height() as usize);
-            if width == 0 || height == 0 {
-                return None;
-            }
-            let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
-            // All three source planes are checked before any GPU allocation
-            // or destination write; each slice later covers visible bytes only.
-            let y = StridedPlane::from_frame(self, 0, width.checked_mul(2)?, height)?;
-            let u = StridedPlane::from_frame(self, 1, cw.checked_mul(2)?, ch)?;
-            let v = StridedPlane::from_frame(self, 2, cw.checked_mul(2)?, ch)?;
-            Some(SoftwareP010Upload {
-                width,
-                height,
-                y,
-                u,
-                v,
-            })
-        }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", test))]
-    enum Chroma<'a> {
-        Borrowed(StridedPlane<'a>),
-        Packed(Vec<u8>),
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", test))]
-    pub(crate) struct SoftwareNv12Upload<'a> {
-        width: usize,
-        height: usize,
-        luma: StridedPlane<'a>,
-        chroma: Chroma<'a>,
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", test))]
-    impl SoftwareNv12Upload<'_> {
-        pub(crate) fn dimensions(&self) -> (usize, usize) {
-            (self.width, self.height)
-        }
-        pub(crate) fn luma(&self) -> &StridedPlane<'_> {
-            &self.luma
-        }
-        pub(crate) fn chroma_parts(&self) -> (*const u8, usize) {
-            match &self.chroma {
-                Chroma::Borrowed(plane) => (plane.as_ptr(), plane.stride()),
-                Chroma::Packed(bytes) => (bytes.as_ptr(), self.width.div_ceil(2) * 2),
-            }
-        }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", test))]
-    impl Frame {
-        pub(crate) fn is_8bit_420_software(&self) -> bool {
-            matches!(
-                self.raw_pixel_format(),
-                sys::AVPixelFormat_AV_PIX_FMT_YUV420P | sys::AVPixelFormat_AV_PIX_FMT_NV12
-            )
-        }
-
-        pub(crate) fn software_nv12_upload(&self) -> Option<SoftwareNv12Upload<'_>> {
-            if !self.is_8bit_420_software() {
-                return None;
-            }
-            let (width, height) = (self.width() as usize, self.height() as usize);
-            if width == 0 || height == 0 {
-                return None;
-            }
-            let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
-            let uv_row_bytes = cw.checked_mul(2)?;
-            let uv_len = uv_row_bytes.checked_mul(ch)?;
-            let luma = StridedPlane::from_frame(self, 0, width, height)?;
-            let chroma = if self.raw_pixel_format() == sys::AVPixelFormat_AV_PIX_FMT_NV12 {
-                let uv = StridedPlane::from_frame(self, 1, uv_row_bytes, ch)?;
-                // RG8 requires a row pitch divisible by two. Keep the packed
-                // row-copy path for an otherwise valid odd source UV stride.
-                if uv.stride() % 2 == 0 {
-                    Chroma::Borrowed(uv)
-                } else {
-                    let mut bytes = Vec::with_capacity(uv_len);
-                    for row in 0..ch {
-                        bytes.extend_from_slice(uv.visible_row(row)?);
-                    }
-                    Chroma::Packed(bytes)
-                }
-            } else {
-                let u = StridedPlane::from_frame(self, 1, cw, ch)?;
-                let v = StridedPlane::from_frame(self, 2, cw, ch)?;
-                // All source planes have been checked before packing UV, and
-                // the complete packed UV exists before Metal creates textures.
-                let mut bytes = vec![0; uv_len];
-                for (row, dst) in bytes.chunks_exact_mut(uv_row_bytes).enumerate() {
-                    let (u, v) = (u.visible_row(row)?, v.visible_row(row)?);
-                    for col in 0..cw {
-                        dst[col * 2] = u[col];
-                        dst[col * 2 + 1] = v[col];
-                    }
-                }
-                Chroma::Packed(bytes)
-            };
-            Some(SoftwareNv12Upload {
-                width,
-                height,
-                luma,
-                chroma,
-            })
-        }
-    }
-}
+#[cfg(test)]
+mod software_conversion_tests;
+mod software_planar_upload;
+#[cfg(feature = "wgpu")]
+pub(crate) use software_planar_upload::PlanarView;
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
-pub(crate) use software_planar_upload::SoftwareNv12Upload;
+pub(crate) use software_planar_upload::SoftwareBiplanarUpload;
 
 #[cfg(any(
     target_os = "windows",
@@ -3776,15 +3176,49 @@ pub struct Nv12Frame {
 /// sample but not the same bit packing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LumaSampleLayout {
-    /// 8-bit `yuv420p` / `nv12`.
+    /// One byte per luma sample, e.g. `yuv420p` and `nv12`.
     U8,
-    /// 10-bit packed LE (`yuv420p10le`): code lives in bits `[9:0]`.
+    /// 10-bit planar LE, including 4:2:2 and 4:4:4, in bits `[9:0]`.
     Packed10,
-    /// 10-bit P010 LE: code left-aligned in bits `[15:6]`.
+    /// 10-bit P010, P210 or P410 LE, left-aligned in bits `[15:6]`.
     P010,
 }
 
 impl LumaSampleLayout {
+    fn for_format(format: sys::AVPixelFormat) -> Option<Self> {
+        match format {
+            sys::AVPixelFormat_AV_PIX_FMT_YUV420P | sys::AVPixelFormat_AV_PIX_FMT_NV12 => {
+                return Some(Self::U8);
+            }
+            sys::AVPixelFormat_AV_PIX_FMT_YUV420P10LE => return Some(Self::Packed10),
+            sys::AVPixelFormat_AV_PIX_FMT_P010LE => return Some(Self::P010),
+            _ => {}
+        }
+        // Chroma sampling is independent of the first plane. Only accept
+        // layouts where the entire first plane is little-endian luma.
+        let desc = unsafe { sys::av_pix_fmt_desc_get(format).as_ref()? };
+        let incompatible = sys::AV_PIX_FMT_FLAG_BE
+            | sys::AV_PIX_FMT_FLAG_RGB
+            | sys::AV_PIX_FMT_FLAG_HWACCEL
+            | sys::AV_PIX_FMT_FLAG_BITSTREAM
+            | sys::AV_PIX_FMT_FLAG_BAYER
+            | sys::AV_PIX_FMT_FLAG_PAL;
+        if desc.flags & incompatible as u64 != 0
+            || desc.flags & sys::AV_PIX_FMT_FLAG_PLANAR as u64 == 0
+            || desc.nb_components < 3
+            || desc.comp[1].plane == 0
+        {
+            return None;
+        }
+        let y = &desc.comp[0];
+        match (y.plane, y.offset, y.step, y.depth, y.shift) {
+            (0, 0, 1, 8, 0) => Some(Self::U8),
+            (0, 0, 2, 10, 0) => Some(Self::Packed10),
+            (0, 0, 2, 10, 6) => Some(Self::P010),
+            _ => None,
+        }
+    }
+
     /// Decode one little-endian sample into a 10-bit code in `[0, 1023]`.
     /// Returns `None` for the 8-bit layout.
     pub fn decode_10bit(self, sample: u16) -> Option<u16> {
@@ -3974,6 +3408,16 @@ pub enum PlanarFrameConversionError {
 }
 
 impl PlanarFrame {
+    pub(crate) fn empty() -> Self {
+        Self {
+            format: PlanarPixelFormat::Nv12,
+            width: 0,
+            height: 0,
+            luma: Vec::new(),
+            chroma: Vec::new(),
+        }
+    }
+
     /// Down-converts tightly packed P010 into tightly packed NV12 on the CPU.
     ///
     /// P010 stores each 10-bit code in the high bits of a little-endian 16-bit
@@ -4050,100 +3494,6 @@ fn downconvert_p010_samples_to_u8(source: &[u8]) -> Vec<u8> {
             (((u32::from(code) + 2) >> 2).min(u32::from(u8::MAX))) as u8
         })
         .collect()
-}
-
-/// Reads a 10-bit little-endian plane and rewrites it as P010 (value `<< 6`, so the
-/// 10 bits occupy the high bits of each 16-bit sample), tightly packed.
-///
-/// # Safety
-/// `ptr` must point to a plane with at least `stride` bytes per row for `height`
-/// rows and at least `width` 16-bit samples of valid data per row.
-unsafe fn read_10bit_plane_as_p010(
-    ptr: *mut u8,
-    stride: i32,
-    width: usize,
-    height: usize,
-    out: &mut Vec<u8>,
-) -> Option<()> {
-    let row_bytes = width.checked_mul(2)?;
-    let len = row_bytes.checked_mul(height)?;
-    let stride = usize::try_from(stride).ok()?;
-    if ptr.is_null() || row_bytes == 0 || stride < row_bytes {
-        return None;
-    }
-    stride.checked_mul(height)?;
-    out.resize(len, 0);
-    for (row, dst) in out.chunks_exact_mut(row_bytes).enumerate() {
-        let src = unsafe { std::slice::from_raw_parts(ptr.add(row * stride), row_bytes) };
-        p010::luma_row(src, dst);
-    }
-    Some(())
-}
-
-/// Interleaves two 10-bit LE chroma planes (Cb, Cr) into P010 (`value << 6`) order.
-///
-/// # Safety
-/// `u_ptr`/`v_ptr` must each point to at least `cw` 16-bit samples per row for `ch`
-/// rows, spanning the given strides.
-unsafe fn read_10bit_chroma_as_p010(
-    u_ptr: *mut u8,
-    u_stride: i32,
-    v_ptr: *mut u8,
-    v_stride: i32,
-    cw: usize,
-    ch: usize,
-    out: &mut Vec<u8>,
-) -> Option<()> {
-    let source_row_bytes = cw.checked_mul(2)?;
-    let row_bytes = cw.checked_mul(4)?;
-    let len = row_bytes.checked_mul(ch)?;
-    let u_stride = usize::try_from(u_stride).ok()?;
-    let v_stride = usize::try_from(v_stride).ok()?;
-    if u_ptr.is_null()
-        || v_ptr.is_null()
-        || row_bytes == 0
-        || u_stride < source_row_bytes
-        || v_stride < source_row_bytes
-    {
-        return None;
-    }
-    u_stride.checked_mul(ch)?;
-    v_stride.checked_mul(ch)?;
-    out.resize(len, 0);
-    for (row, dst) in out.chunks_exact_mut(row_bytes).enumerate() {
-        let u = unsafe { std::slice::from_raw_parts(u_ptr.add(row * u_stride), source_row_bytes) };
-        let v = unsafe { std::slice::from_raw_parts(v_ptr.add(row * v_stride), source_row_bytes) };
-        p010::chroma_row(u, v, dst);
-    }
-    Some(())
-}
-
-/// Copies `samples_per_row` 16-bit samples per row for `rows` rows, resolving stride.
-///
-/// # Safety
-/// `ptr` must point to at least `stride` bytes per row for `rows` rows with at least
-/// `samples_per_row` 16-bit samples of valid data per row.
-unsafe fn copy_16bit_rows(
-    ptr: *mut u8,
-    stride: i32,
-    samples_per_row: usize,
-    rows: usize,
-) -> Option<Vec<u8>> {
-    let ptr = ptr as *const u8;
-    if ptr.is_null() {
-        return None;
-    }
-    let stride = stride.max(0) as usize;
-    let row_bytes = samples_per_row * 2;
-    if stride < row_bytes {
-        return None;
-    }
-    let mut out = Vec::with_capacity(row_bytes * rows);
-    for row in 0..rows {
-        let src = unsafe { std::slice::from_raw_parts(ptr.add(row * stride), row_bytes) };
-        out.extend_from_slice(src);
-    }
-    Some(out)
 }
 
 impl AudioResampler {
@@ -4578,6 +3928,28 @@ impl Packet {
         unsafe { (*self.ptr).size.max(0) as usize }
     }
 
+    /// Charge the referenced allocation even when a demuxer handed us a
+    /// small slice. Side data and the padding read by a decoder count too.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let packet = unsafe { &*self.ptr };
+        let padding = sys::AV_INPUT_BUFFER_PADDING_SIZE as usize;
+        let payload = self.size().saturating_add(padding);
+        let buffer = unsafe { packet.buf.as_ref() }.map_or(0, |buf| buf.size);
+        let mut bytes = std::mem::size_of::<sys::AVPacket>().saturating_add(payload.max(buffer));
+        if !packet.side_data.is_null() && packet.side_data_elems > 0 {
+            // SAFETY: the packet owns side_data_elems entries until unref.
+            let side_data =
+                unsafe { slice::from_raw_parts(packet.side_data, packet.side_data_elems as usize) };
+            for side in side_data {
+                bytes = bytes
+                    .saturating_add(std::mem::size_of_val(side))
+                    .saturating_add(side.size)
+                    .saturating_add(padding);
+            }
+        }
+        bytes
+    }
+
     pub fn data(&self) -> &[u8] {
         let size = self.size();
         let data = unsafe { (*self.ptr).data };
@@ -4665,6 +4037,7 @@ pub fn probe_uri(uri: &str) -> Result<MediaProbe> {
 
 struct FormatContext {
     ptr: *mut sys::AVFormatContext,
+    transport: Option<transport::Index>,
     avio: Option<Box<CustomAvio>>,
 }
 
@@ -4673,17 +4046,17 @@ impl FormatContext {
         if ptr.is_null() {
             return Err(FfmpegError::NullPointer("avformat_open_input"));
         }
-        Ok(Self { ptr, avio: None })
+        Ok(Self {
+            ptr,
+            avio: None,
+            transport: None,
+        })
     }
 
     fn new_with_custom_io(ptr: *mut sys::AVFormatContext, avio: Box<CustomAvio>) -> Result<Self> {
-        if ptr.is_null() {
-            return Err(FfmpegError::NullPointer("avformat_open_input"));
-        }
-        Ok(Self {
-            ptr,
-            avio: Some(avio),
-        })
+        let mut context = Self::new(ptr)?;
+        context.avio = Some(avio);
+        Ok(context)
     }
 
     fn as_ptr(&self) -> *const sys::AVFormatContext {
@@ -4697,6 +4070,7 @@ impl FormatContext {
 
 impl Drop for FormatContext {
     fn drop(&mut self) {
+        drop(self.transport.take());
         unsafe { sys::avformat_close_input(&mut self.ptr) };
         let _ = self.avio.take();
     }
@@ -4792,15 +4166,9 @@ impl CustomAvio {
         })
     }
 
-    fn read_packet(&mut self, buffer: *mut u8, buffer_size: c_int) -> c_int {
-        if buffer.is_null() || buffer_size <= 0 {
-            return av_error(EINVAL);
-        }
-        let length = buffer_size as u64;
-        match self.source.read_range(ByteRange {
-            start: self.offset,
-            length: Some(length),
-        }) {
+    fn read_packet(&mut self, buffer: &mut [std::mem::MaybeUninit<u8>]) -> c_int {
+        let length = buffer.len();
+        match self.source.read_chunk(self.offset, length) {
             Ok(bytes) if bytes.is_empty() => {
                 // A source that answered is not the cause of any later failure:
                 // a sticky `last_error` would be appended to an unrelated one.
@@ -4809,10 +4177,15 @@ impl CustomAvio {
             }
             Ok(bytes) => {
                 self.last_error = None;
-                let copy_len = bytes.len().min(buffer_size as usize);
-                unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, copy_len) };
-                self.offset = self.offset.saturating_add(copy_len as u64);
-                copy_len as c_int
+                let n = bytes.len().min(length);
+                // fill_buffer retains the old bytes for backward seeks at
+                // EOF. Only replace the bytes returned on success.
+                // SAFETY: the two disjoint slices hold at least n bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.as_mut_ptr().cast::<u8>(), n)
+                };
+                self.offset = self.offset.saturating_add(n as u64);
+                n as c_int
             }
             Err(SourceError::Cancelled) => {
                 // Control-plane interruption is not an I/O failure. Keep its
@@ -4903,10 +4276,15 @@ unsafe extern "C" fn custom_avio_read_packet(
     buffer: *mut u8,
     buffer_size: c_int,
 ) -> c_int {
-    if opaque.is_null() {
+    if opaque.is_null() || buffer.is_null() || buffer_size <= 0 {
         return av_error(EINVAL);
     }
-    unsafe { (&mut *(opaque.cast::<CustomAvio>())).read_packet(buffer, buffer_size) }
+    // AVIO may supply uninitialized storage or a live seek-back buffer.
+    // SAFETY: FFmpeg provides a writable range and the original opaque state.
+    unsafe {
+        let bytes = slice::from_raw_parts_mut(buffer.cast(), buffer_size as usize);
+        (&mut *opaque.cast::<CustomAvio>()).read_packet(bytes)
+    }
 }
 
 unsafe extern "C" fn custom_avio_seek(opaque: *mut c_void, offset: i64, whence: c_int) -> i64 {
@@ -4976,7 +4354,9 @@ fn find_stream_info(context: &mut FormatContext) -> Result<()> {
     check(
         unsafe { sys::avformat_find_stream_info(context.as_mut_ptr(), ptr::null_mut()) },
         "avformat_find_stream_info",
-    )
+    )?;
+    context.init_transport();
+    Ok(())
 }
 
 fn stream_header_ready(raw: *const sys::AVFormatContext, stream_index: i32) -> bool {
@@ -5073,8 +4453,7 @@ fn inspect_format_context_with_options(
         track.codec = codec.clone();
         track.is_default = disposition & sys::AV_DISPOSITION_DEFAULT as i32 != 0;
         track.is_forced = disposition & sys::AV_DISPOSITION_FORCED as i32 != 0;
-        track.is_hearing_impaired =
-            disposition & sys::AV_DISPOSITION_HEARING_IMPAIRED as i32 != 0;
+        track.is_hearing_impaired = disposition & sys::AV_DISPOSITION_HEARING_IMPAIRED as i32 != 0;
         track.is_comment = disposition & sys::AV_DISPOSITION_COMMENT as i32 != 0;
         track.is_dub = disposition & sys::AV_DISPOSITION_DUB as i32 != 0;
         track.bit_rate = u64::try_from(unsafe { (*codecpar).bit_rate })
@@ -5467,7 +4846,9 @@ unsafe fn subtitle_font_attachment(
         })
         .to_string(),
     );
-    Some(SubtitleFontAttachment::new(name, mime_type, families, bytes))
+    Some(SubtitleFontAttachment::new(
+        name, mime_type, families, bytes,
+    ))
 }
 
 fn is_font_attachment_candidate(name: &str, mime_type: Option<&str>, codec: Option<&str>) -> bool {
@@ -5574,6 +4955,7 @@ unsafe fn import_av_subtitle(
         return Ok(frame);
     }
 
+    let mut remaining = subtitle_bitmap::MAX_PIXELS;
     for index in 0..rect_count {
         let rect = unsafe { *subtitle.rects.add(index) };
         if rect.is_null() {
@@ -5603,8 +4985,9 @@ unsafe fn import_av_subtitle(
                 // single damaged PGS/DVB packet would otherwise end subtitle
                 // decoding for the stream. Text and ASS rects above already
                 // degrade per rect, so skip the unusable one and keep going.
-                match unsafe { subtitle_bitmap_rect_to_rgba_plane(rect) } {
+                match unsafe { subtitle_bitmap::expand(rect, remaining) } {
                     Ok(Some(plane)) => {
+                        remaining -= plane.rgba.len() / 4;
                         frame.push_bitmap_plane(plane.with_canvas(canvas.0, canvas.1), forced);
                     }
                     Ok(None) => {}
@@ -5666,60 +5049,6 @@ unsafe fn subtitle_c_string(ptr: *const libc::c_char) -> Option<String> {
 
 fn subtitle_rect_forced(rect: &sys::AVSubtitleRect) -> bool {
     rect.flags & sys::AV_SUBTITLE_FLAG_FORCED as i32 != 0
-}
-
-unsafe fn subtitle_bitmap_rect_to_rgba_plane(
-    rect: &sys::AVSubtitleRect,
-) -> Result<Option<SubtitleBitmapPlane>> {
-    if rect.w <= 0 || rect.h <= 0 {
-        return Ok(None);
-    }
-    if rect.data[0].is_null()
-        || rect.data[1].is_null()
-        || rect.linesize[0] < rect.w
-        || rect.nb_colors <= 0
-        || rect.nb_colors > sys::AVPALETTE_COUNT as i32
-    {
-        return Err(FfmpegError::InvalidSubtitleBitmap {
-            width: rect.w,
-            height: rect.h,
-            stride: rect.linesize[0],
-            colors: rect.nb_colors,
-        });
-    }
-
-    let width = rect.w as usize;
-    let height = rect.h as usize;
-    let stride = rect.linesize[0] as usize;
-    let mut rgba = vec![0u8; width.saturating_mul(height).saturating_mul(4)];
-    let palette =
-        unsafe { std::slice::from_raw_parts(rect.data[1].cast::<u32>(), rect.nb_colors as usize) };
-
-    for y in 0..height {
-        let row = unsafe { std::slice::from_raw_parts(rect.data[0].add(y * stride), width) };
-        for (x, index) in row.iter().copied().enumerate() {
-            let color = palette.get(index as usize).copied().unwrap_or(0);
-            let dst = &mut rgba[(y * width + x) * 4..][..4];
-            dst.copy_from_slice(&palette_color_to_rgba(color));
-        }
-    }
-
-    Ok(Some(SubtitleBitmapPlane::new(
-        rect.x,
-        rect.y,
-        rect.w as u32,
-        rect.h as u32,
-        rgba,
-    )))
-}
-
-fn palette_color_to_rgba(color: u32) -> [u8; 4] {
-    [
-        ((color >> 16) & 0xff) as u8,
-        ((color >> 8) & 0xff) as u8,
-        (color & 0xff) as u8,
-        ((color >> 24) & 0xff) as u8,
-    ]
 }
 
 unsafe fn pixel_format_name(format: i32) -> Option<String> {
@@ -6522,16 +5851,56 @@ mod tests {
     }
 
     fn controlled_demuxer() -> (Demuxer, Arc<AtomicU8>) {
+        controlled_demuxer_for("testdata/playback/playback-fixture.mkv")
+    }
+
+    fn controlled_demuxer_for(path: &str) -> (Demuxer, Arc<AtomicU8>) {
         let failure = Arc::new(AtomicU8::new(0));
         let source = ControlledSource {
-            source: crate::source::LocalFileSource::open(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("testdata/playback/playback-fixture.mkv"),
-            )
-            .unwrap(),
+            source: crate::source::LocalFileSource::open(crate::test_manifest_dir().join(path))
+                .unwrap(),
             failure: failure.clone(),
         };
         (Demuxer::open_source(Box::new(source)).unwrap(), failure)
+    }
+
+    #[test]
+    fn transport_seek_starts_at_a_decodable_picture_before_the_target() {
+        let fixture = crate::test_manifest_dir().join("testdata/transport/bframes.mpegts");
+        let mut demuxer = Demuxer::open_path(&fixture).unwrap();
+        for second in [0, 5, 12, 8, 7, 15, 0] {
+            demuxer.seek(Duration::from_secs(second)).unwrap();
+            let packet = demuxer.read_packet().unwrap().expect("video packet");
+            let pts = packet.pts().unwrap().seconds();
+            assert!(
+                packet.is_key(),
+                "seek to {second}s returned a delta picture at {pts}s"
+            );
+            assert_eq!(pts, if second < 8 { 0.0 } else { 8.0 });
+        }
+    }
+
+    #[test]
+    fn transport_seek_uses_verified_keyframes_and_honors_source_cancellation() {
+        let (mut demuxer, failure) = controlled_demuxer_for("testdata/transport/bframes.mpegts");
+        let at = Duration::from_secs;
+        assert_eq!(demuxer.keyframe_at_or_before(at(9)), None);
+        demuxer.seek(at(12)).unwrap();
+        assert_eq!(demuxer.keyframe_at_or_before(at(12)), Some(at(8)));
+        assert_eq!(demuxer.keyframe_at_or_before(at(7)), None);
+        failure.store(3, Ordering::SeqCst);
+        assert!(matches!(
+            demuxer.seek(at(9)),
+            Err(FfmpegError::SourceCancelled)
+        ));
+        failure.store(0, Ordering::SeqCst);
+        demuxer.seek(at(9)).unwrap();
+        let packet = demuxer.read_packet().unwrap().unwrap();
+        assert!(packet.is_key());
+        assert_eq!(packet.pts().unwrap().seconds(), 8.0);
+        demuxer.seek(at(0)).unwrap();
+        assert!(demuxer.read_packet().unwrap().unwrap().is_key());
+        assert_eq!(demuxer.keyframe_at_or_before(at(1)), Some(at(0)));
     }
 
     #[test]
@@ -6617,7 +5986,7 @@ mod tests {
             ("av1-8bit.ivf", PlanarPixelFormat::Nv12, 1),
             ("av1-10bit.ivf", PlanarPixelFormat::P010, 2),
         ] {
-            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            let path = crate::test_manifest_dir()
                 .join("testdata/software")
                 .join(fixture);
             let mut demuxer = Demuxer::open_path(path).unwrap();
@@ -6651,8 +6020,7 @@ mod tests {
 
     #[test]
     fn mp3_attached_picture_is_not_a_video_track() {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/software/mp3-attached-pic.mp3");
+        let path = crate::test_manifest_dir().join("testdata/software/mp3-attached-pic.mp3");
         let probe = probe_path(path).unwrap();
         assert!(
             probe
@@ -6680,8 +6048,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn decoder_reports_the_route_ffmpeg_negotiated() {
-        let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/playback/playback-fixture.mkv");
+        let fixture = crate::test_manifest_dir().join("testdata/playback/playback-fixture.mkv");
         let mut demuxer = Demuxer::open_path(&fixture).unwrap();
         demuxer
             .set_stream_selection(StreamSelection::only([0]))
@@ -6729,7 +6096,7 @@ mod tests {
         let path = std::env::var_os("ERIKA_PLAYBACK_FIXTURE")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/playback/playback-fixture.mkv")
+                crate::test_manifest_dir().join("testdata/playback/playback-fixture.mkv")
             });
         let probe = probe_path(path).unwrap();
         let video = probe
@@ -7114,6 +6481,57 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "palette expansion including allocation of the final RGBA pixels"]
+    fn bench_bitmap_subtitle_palette() {
+        use std::{hint::black_box, time::Instant};
+        let palette = (0_u32..256)
+            .map(|i| i.wrapping_mul(0x9e37_79b9))
+            .collect::<Vec<_>>();
+        for (width, height, colors, runs) in [
+            (80, 24, 4, 2000),
+            (1024, 96, 4, 100),
+            (1920, 128, 256, 80),
+            (3840, 2160, 256, 6),
+        ] {
+            let stride = width + 7;
+            let pixels = (0..stride * height)
+                .map(|x| ((x / 6) ^ (x >> 7)) as u8)
+                .collect::<Vec<_>>();
+            let rect = sys::AVSubtitleRect {
+                w: width,
+                h: height,
+                nb_colors: colors,
+                data: [
+                    pixels.as_ptr().cast_mut(),
+                    palette.as_ptr().cast::<u8>().cast_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ],
+                linesize: [stride, 0, 0, 0],
+                type_: sys::AVSubtitleType_SUBTITLE_BITMAP,
+                ..Default::default()
+            };
+            let convert = || {
+                unsafe { subtitle_bitmap::expand(black_box(&rect), subtitle_bitmap::MAX_PIXELS) }
+                    .unwrap()
+                    .unwrap()
+            };
+            let checksum = convert().rgba.iter().enumerate().fold(0u64, |h, (i, v)| {
+                h.wrapping_add((i as u64 + 1) * u64::from(*v))
+            });
+            let start = Instant::now();
+            for _ in 0..runs {
+                black_box(convert());
+            }
+            let elapsed = start.elapsed();
+            eprintln!(
+                "palette {width}x{height} colors={colors} checksum={checksum} us={:.3}",
+                elapsed.as_secs_f64() * 1e6 / f64::from(runs)
+            );
+        }
+    }
+
+    #[test]
     fn imports_palette_bitmap_subtitle_as_rgba_plane() {
         let packet = Packet::alloc().unwrap();
         let pixels = [0u8, 1, 2, 1];
@@ -7256,7 +6674,7 @@ mod tests {
         let path = std::env::var_os("ERIKA_PLAYBACK_FIXTURE")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/playback/playback-fixture.mkv")
+                crate::test_manifest_dir().join("testdata/playback/playback-fixture.mkv")
             });
         let demuxer = Demuxer::open_path(&path).unwrap();
         let video = demuxer
@@ -7381,7 +6799,8 @@ mod tests {
         rect.data[0] = pixels.as_ptr().cast_mut();
         rect.data[1] = palette.as_ptr().cast::<u8>().cast_mut();
 
-        let error = unsafe { subtitle_bitmap_rect_to_rgba_plane(&rect) }.unwrap_err();
+        let error =
+            unsafe { subtitle_bitmap::expand(&rect, subtitle_bitmap::MAX_PIXELS) }.unwrap_err();
 
         assert!(matches!(error, FfmpegError::InvalidSubtitleBitmap { .. }));
     }
@@ -7586,7 +7005,7 @@ mod tests {
     fn decoded_subnit_mastering_peak_is_preserved_without_disabling_pq_tone_mapping() {
         use crate::renderer::pipeline::{SourceColorState, TargetColorState, VideoRenderPipeline};
 
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/software/av1-subnit.ivf");
+        let path = crate::test_manifest_dir().join("testdata/software/av1-subnit.ivf");
         let mut demuxer = Demuxer::open_path(path).unwrap();
         let mut decoder = demuxer.open_decoder(0).unwrap();
         let packet = demuxer.read_packet().unwrap().unwrap();

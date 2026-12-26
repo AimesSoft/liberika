@@ -288,6 +288,9 @@ typedef enum ErikaOutputFallbackReason {
   ErikaOutputFallbackReason_ScrgbDataSpaceVerificationFailed = 6,
   ErikaOutputFallbackReason_SurfaceConfigureFailed = 7,
   ErikaOutputFallbackReason_LegacyAppleEdrUnsupported = 8,
+  ErikaOutputFallbackReason_Hdr10SurfaceFormatUnavailable = 9,
+  ErikaOutputFallbackReason_Bt2020PqDataSpaceVerificationFailed = 10,
+  ErikaOutputFallbackReason_Hdr10OpaqueSurfaceRequired = 11,
 } ErikaOutputFallbackReason;
 
 typedef enum ErikaOutputSurfaceFormat {
@@ -338,6 +341,13 @@ typedef enum ErikaUpscalerBackendStatus {
   ErikaUpscalerBackendStatus_MetalFx = 9,
   ErikaUpscalerBackendStatus_TensorOps = 10,
 } ErikaUpscalerBackendStatus;
+
+typedef enum ErikaSubtitleLayout {
+  /* Place subtitles inside the aspect-fit video rectangle (default). */
+  ErikaSubtitleLayout_Picture = 0,
+  /* Use the entire playback or export target, including any black bars. */
+  ErikaSubtitleLayout_Output = 1,
+} ErikaSubtitleLayout;
 
 typedef enum ErikaVideoAlphaMode {
   ErikaVideoAlphaMode_Opaque = 0,
@@ -391,6 +401,9 @@ typedef struct ErikaSubtitleStyle {
 } ErikaSubtitleStyle;
 
 typedef struct ErikaSurfaceOutputCapabilities {
+  /* Android host eligibility for the requested signal. For Auto set this
+     only when the presenting display advertises HDR_TYPE_HDR10. For
+     ExtendedLinear it retains its original scRGB meaning. */
   bool extended_linear;
   bool direct_composition;
   float desired_headroom;
@@ -770,6 +783,9 @@ ErikaStatus erika_presenter_load_upscaler_model(
     const uint8_t *data,
     uintptr_t data_len);
 ErikaStatus erika_presenter_clear_upscaler_model(ErikaPresenterHandle *handle);
+/* Applies to playback, screenshots and texture export. Pass an ErikaSubtitleLayout
+ * value. The video fit and danmaku layout are unchanged. */
+ErikaStatus erika_presenter_set_subtitle_layout(ErikaPresenterHandle *handle, int32_t layout);
 ErikaStatus erika_presenter_set_subtitle_scale(ErikaPresenterHandle *handle, double scale);
 /* Shows subtitles later (positive delay_micros) or earlier (negative) than
  * their timestamps, embedded and external tracks alike; clamped to ten
@@ -1021,6 +1037,9 @@ ErikaStatus erika_presenter_render_tick_with_timing(
     double time_seconds,
     const double *presentation_delay_seconds,
     ErikaPresenterStats *out_stats);
+/* Drive background playback with video decoding suspended. Keep ticking to
+ * process transitions and start output. Once running, the native output thread
+ * delivers PCM and reports clock progress independently of the display. */
 ErikaStatus erika_presenter_audio_only_tick(
     ErikaPresenterHandle *handle,
     ErikaPresenterStats *out_stats);
@@ -1149,7 +1168,8 @@ typedef struct ErikaExternalTextureInfo {
  * surface, Flutter registrar, CPU pixel readback or GPU texture copy. Waits
  * for producer GPU completion before returning. Unsupported backends and
  * sizes fail before any playback work.
- * Call once per host frame; also pumps audio, so render_tick is not required.
+ * Call once per host frame. This drives playback including audio startup.
+ * No additional render_tick is required.
  * content_scale is physical pixels per logical point (as for resize_surface)
  * and sets danmaku size and speed. Danmaku is planned in the background like
  * on screen, so it can appear a few frames after a seek or size change.

@@ -622,6 +622,13 @@ pub enum ErikaPresenterOutputMode {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErikaSubtitleLayout {
+    Picture = 0,
+    Output = 1,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErikaOutputFallbackReason {
     None = 0,
     DisplayHdrUnsupported = 1,
@@ -632,6 +639,9 @@ pub enum ErikaOutputFallbackReason {
     ScrgbDataSpaceVerificationFailed = 6,
     SurfaceConfigureFailed = 7,
     LegacyAppleEdrUnsupported = 8,
+    Hdr10SurfaceFormatUnavailable = 9,
+    Bt2020PqDataSpaceVerificationFailed = 10,
+    Hdr10OpaqueSurfaceRequired = 11,
 }
 
 impl ErikaPresenterOutputMode {
@@ -2878,6 +2888,37 @@ pub unsafe extern "C" fn erika_presenter_clear_upscaler_model(
     target_env = "ohos"
 ))]
 #[unsafe(no_mangle)]
+/// Select the subtitle coordinate system and refresh a paused picture.
+///
+/// # Safety
+/// A non-null handle must point to a live presenter, with exclusive
+/// access on its owner thread for the duration of this call.
+pub unsafe extern "C" fn erika_presenter_set_subtitle_layout(
+    handle: *mut ErikaPresenterHandle,
+    layout: i32,
+) -> ErikaStatus {
+    with_presenter_mut(handle, |handle| {
+        let layout = match layout {
+            x if x == ErikaSubtitleLayout::Picture as i32 => erika::SubtitleLayout::Picture,
+            x if x == ErikaSubtitleLayout::Output as i32 => erika::SubtitleLayout::Output,
+            _ => return player_error(format!("invalid subtitle layout {layout}")),
+        };
+        match handle.presenter.set_subtitle_layout(layout) {
+            Ok(()) => ErikaStatus::Ok,
+            Err(error) => player_error(error.to_string()),
+        }
+    })
+}
+
+#[cfg(any(
+    target_os = "macos",
+    any(target_os = "ios", target_os = "tvos"),
+    target_os = "windows",
+    target_os = "android",
+    target_os = "linux",
+    target_env = "ohos"
+))]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn erika_presenter_set_subtitle_scale(
     handle: *mut ErikaPresenterHandle,
     scale: f64,
@@ -3453,19 +3494,12 @@ pub unsafe extern "C" fn erika_presenter_load_danmaku_json(
     json: *const c_char,
 ) -> ErikaStatus {
     with_presenter_mut(handle, |handle| {
-        let json = match c_string(json) {
-            Ok(json) => json,
-            Err(status) => return status,
-        };
-        match DanmakuTimeline::parse_auto(&json) {
+        match with_c_text(json, parse_danmaku_text) {
             Ok(timeline) => {
                 handle.presenter.set_danmaku_timeline(timeline);
                 ErikaStatus::Ok
             }
-            Err(error) => {
-                set_last_error(format!("failed to parse danmaku JSON: {error}"));
-                ErikaStatus::PlayerError
-            }
+            Err(status) => status,
         }
     })
 }
@@ -3534,24 +3568,19 @@ pub unsafe extern "C" fn erika_presenter_add_danmaku_track_json(
         return ErikaStatus::NullPointer;
     }
     with_presenter_mut(handle, |handle| {
-        let json = match c_string(json) {
-            Ok(json) => json,
+        let timeline = match with_c_text(json, parse_danmaku_text) {
+            Ok(timeline) => timeline,
             Err(status) => return status,
         };
         let name = optional_c_string(name).unwrap_or_else(|| "danmaku".to_string());
-        match DanmakuTimeline::parse_auto(&json) {
-            Ok(timeline) => {
-                let track_id = handle.presenter.add_danmaku_track(
-                    timeline,
-                    name,
-                    DanmakuTrackSource::Json,
-                    offset_micros,
-                );
-                unsafe { *out_track_id = track_id };
-                ErikaStatus::Ok
-            }
-            Err(_) => ErikaStatus::PlayerError,
-        }
+        let track_id = handle.presenter.add_danmaku_track(
+            timeline,
+            name,
+            DanmakuTrackSource::Json,
+            offset_micros,
+        );
+        unsafe { *out_track_id = track_id };
+        ErikaStatus::Ok
     })
 }
 
@@ -3842,11 +3871,7 @@ pub unsafe extern "C" fn erika_presenter_set_danmaku_block_words_json(
     json: *const c_char,
 ) -> ErikaStatus {
     with_presenter_mut(handle, |handle| {
-        let json = match c_string(json) {
-            Ok(json) => json,
-            Err(status) => return status,
-        };
-        let block_words = match danmaku_block_words_from_json(&json) {
+        let block_words = match with_c_text(json, danmaku_block_words_from_json) {
             Ok(words) => words,
             Err(status) => return status,
         };
@@ -4090,6 +4115,22 @@ pub unsafe extern "C" fn erika_presenter_load_upscaler_model(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn erika_presenter_clear_upscaler_model(
     _handle: *mut std::ffi::c_void,
+) -> ErikaStatus {
+    ErikaStatus::PlayerError
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    any(target_os = "ios", target_os = "tvos"),
+    target_os = "windows",
+    target_os = "android",
+    target_os = "linux",
+    target_env = "ohos"
+)))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn erika_presenter_set_subtitle_layout(
+    _handle: *mut std::ffi::c_void,
+    _layout: i32,
 ) -> ErikaStatus {
     ErikaStatus::PlayerError
 }
@@ -5248,17 +5289,26 @@ fn with_presenter_mut(
 }
 
 fn c_string(ptr: *const c_char) -> Result<String, ErikaStatus> {
+    with_c_text(ptr, |text| Ok(text.to_owned()))
+}
+
+// Limit the borrow to this synchronous operation. The result type cannot
+// carry a reference to the caller's buffer beyond the C call.
+fn with_c_text<T>(
+    ptr: *const c_char,
+    read: impl FnOnce(&str) -> Result<T, ErikaStatus>,
+) -> Result<T, ErikaStatus> {
     if ptr.is_null() {
         set_last_error("required C string pointer is null");
         return Err(ErikaStatus::NullPointer);
     }
-    unsafe { CStr::from_ptr(ptr) }
-        .to_str()
-        .map(str::to_string)
-        .map_err(|_| {
-            set_last_error("required C string is not valid UTF-8");
-            ErikaStatus::InvalidUtf8
-        })
+    // SAFETY: The ABI requires a readable NUL-terminated string that
+    // remains valid and unchanged for the duration of the call.
+    let text = unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|_| {
+        set_last_error("required C string is not valid UTF-8");
+        ErikaStatus::InvalidUtf8
+    })?;
+    read(text)
 }
 
 fn optional_c_string_result(ptr: *const c_char) -> Result<String, ErikaStatus> {
@@ -5584,12 +5634,19 @@ fn subtitle_memory_font_face_to_c(face: SubtitleMemoryFontFace) -> ErikaSubtitle
     }
 }
 
+fn parse_danmaku_text(text: &str) -> Result<DanmakuTimeline, ErikaStatus> {
+    DanmakuTimeline::parse_auto(text).map_err(|error| {
+        set_last_error(format!("failed to parse danmaku JSON: {error}"));
+        ErikaStatus::PlayerError
+    })
+}
+
 fn danmaku_timeline_from_uri(uri: &str) -> std::result::Result<DanmakuTimeline, String> {
     let bytes = erika::source::read_uri_to_end(uri)
         .map_err(|error| format!("failed to read danmaku source {uri}: {error}"))?;
     let input = String::from_utf8(bytes)
         .map_err(|error| format!("danmaku source {uri} is not valid UTF-8: {error}"))?;
-    DanmakuTimeline::parse_auto(input.strip_prefix('\u{feff}').unwrap_or(&input))
+    DanmakuTimeline::parse_auto(&input)
         .map_err(|error| format!("failed to parse danmaku source {uri}: {error}"))
 }
 
@@ -7298,6 +7355,27 @@ mod tests {
         });
         assert!(!handle.is_null());
         unsafe { erika_presenter_destroy(handle) };
+    }
+
+    #[test]
+    fn borrowed_danmaku_text_validates_utf8_and_produces_owned_rows() {
+        assert_eq!(
+            with_c_text(std::ptr::null(), parse_danmaku_text),
+            Err(ErikaStatus::NullPointer)
+        );
+        let invalid = [0xffu8, 0];
+        assert_eq!(
+            with_c_text(invalid.as_ptr().cast(), parse_danmaku_text),
+            Err(ErikaStatus::InvalidUtf8)
+        );
+        let text = CString::new("\u{feff}[{\"content\":\"弹幕\"}]").unwrap();
+        let timeline = with_c_text(text.as_ptr(), |s| {
+            assert_eq!(s.as_ptr(), text.as_bytes().as_ptr());
+            parse_danmaku_text(s)
+        })
+        .unwrap();
+        drop(text);
+        assert_eq!(timeline.items()[0].text, "弹幕");
     }
 
     #[cfg(any(

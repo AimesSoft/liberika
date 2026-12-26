@@ -1,5 +1,27 @@
 package dev.aimesoft.erika_flutter
 
+import android.view.Display
+
+internal const val OUTPUT_MODE_SDR = 0
+internal const val OUTPUT_MODE_EXTENDED_LINEAR = 2
+internal const val OUTPUT_MODE_AUTO = 3
+
+internal fun androidVideoSurfaceMode(outputMode: Int, videoAlphaMode: Int): Int = when {
+    outputMode == OUTPUT_MODE_EXTENDED_LINEAR -> OUTPUT_MODE_EXTENDED_LINEAR
+    outputMode == OUTPUT_MODE_AUTO && videoAlphaMode == 0 -> OUTPUT_MODE_AUTO
+    else -> OUTPUT_MODE_SDR
+}
+
+internal fun androidDisplaySupportsSignal(
+    surfaceMode: Int,
+    isHdr: Boolean,
+    supportedHdrTypes: IntArray?,
+): Boolean = isHdr && when (surfaceMode) {
+    OUTPUT_MODE_AUTO -> supportedHdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_HDR10) == true
+    OUTPUT_MODE_EXTENDED_LINEAR -> true
+    else -> false
+}
+
 internal const val OUTPUT_FALLBACK_NONE = 0
 internal const val OUTPUT_FALLBACK_DISPLAY_HDR_UNSUPPORTED = 1
 internal const val OUTPUT_FALLBACK_HYBRID_COMPOSITION_REQUIRED = 2
@@ -9,9 +31,12 @@ internal const val OUTPUT_FALLBACK_NATIVE_WINDOW_DATASPACE_API_UNAVAILABLE = 5
 internal const val OUTPUT_FALLBACK_SCRGB_DATASPACE_VERIFICATION_FAILED = 6
 internal const val OUTPUT_FALLBACK_SURFACE_CONFIGURE_FAILED = 7
 internal const val OUTPUT_FALLBACK_LEGACY_APPLE_EDR_UNSUPPORTED = 8
+internal const val OUTPUT_FALLBACK_HDR10_SURFACE_FORMAT_UNAVAILABLE = 9
+internal const val OUTPUT_FALLBACK_BT2020_PQ_DATASPACE_VERIFICATION_FAILED = 10
+internal const val OUTPUT_FALLBACK_HDR10_OPAQUE_SURFACE_REQUIRED = 11
 
 internal data class AndroidOutputCapabilityDecision(
-    val extendedLinearEligible: Boolean,
+    val signalEligible: Boolean,
     val fallbackReason: Int,
 )
 
@@ -37,31 +62,38 @@ internal fun androidHdrHeadroomState(
 }
 
 internal fun androidOutputCapabilityDecision(
-    extendedLinearRequested: Boolean,
+    hdrRequested: Boolean,
     sdkInt: Int,
     displayHdrSupported: Boolean,
     directComposition: Boolean,
+    requiresOpaqueFallback: Boolean = false,
 ): AndroidOutputCapabilityDecision {
-    if (!extendedLinearRequested) {
+    if (requiresOpaqueFallback) {
         return AndroidOutputCapabilityDecision(
-            extendedLinearEligible = false,
+            signalEligible = false,
+            fallbackReason = OUTPUT_FALLBACK_HDR10_OPAQUE_SURFACE_REQUIRED,
+        )
+    }
+    if (!hdrRequested) {
+        return AndroidOutputCapabilityDecision(
+            signalEligible = false,
             fallbackReason = OUTPUT_FALLBACK_NONE,
         )
     }
     if (sdkInt < 28) {
         return AndroidOutputCapabilityDecision(
-            extendedLinearEligible = false,
+            signalEligible = false,
             fallbackReason = OUTPUT_FALLBACK_NATIVE_WINDOW_DATASPACE_API_UNAVAILABLE,
         )
     }
     if (!displayHdrSupported) {
         return AndroidOutputCapabilityDecision(
-            extendedLinearEligible = false,
+            signalEligible = false,
             fallbackReason = OUTPUT_FALLBACK_DISPLAY_HDR_UNSUPPORTED,
         )
     }
     return AndroidOutputCapabilityDecision(
-        extendedLinearEligible = true,
+        signalEligible = true,
         fallbackReason = if (directComposition) {
             OUTPUT_FALLBACK_NONE
         } else {
@@ -83,5 +115,11 @@ internal fun androidOutputFallbackReasonLabel(reason: Int): String = when (reaso
         "scrgb_dataspace_verification_failed"
     OUTPUT_FALLBACK_SURFACE_CONFIGURE_FAILED -> "surface_configure_failed"
     OUTPUT_FALLBACK_LEGACY_APPLE_EDR_UNSUPPORTED -> "legacy_apple_edr_unsupported"
+    OUTPUT_FALLBACK_HDR10_SURFACE_FORMAT_UNAVAILABLE ->
+        "hdr10_surface_format_unavailable"
+    OUTPUT_FALLBACK_BT2020_PQ_DATASPACE_VERIFICATION_FAILED ->
+        "bt2020_pq_dataspace_verification_failed"
+    OUTPUT_FALLBACK_HDR10_OPAQUE_SURFACE_REQUIRED ->
+        "hdr10_opaque_surface_required"
     else -> "unknown($reason)"
 }

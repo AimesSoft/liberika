@@ -1164,6 +1164,12 @@ impl PhysicalDeviceProperties {
         // Require `VK_KHR_swapchain`
         extensions.push(khr::swapchain::NAME);
 
+        // Optional per-swapchain mastering and content light metadata.
+        #[cfg(target_os = "android")]
+        if self.supports_extension(ext::hdr_metadata::NAME) {
+            extensions.push(ext::hdr_metadata::NAME);
+        }
+
         if self.device_api_version < vk::API_VERSION_1_1 {
             // Require `VK_KHR_maintenance1`
             extensions.push(khr::maintenance1::NAME);

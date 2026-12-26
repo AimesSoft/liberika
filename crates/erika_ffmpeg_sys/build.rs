@@ -23,9 +23,15 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TVOS_DEPLOYMENT_TARGET");
     println!("cargo:rerun-if-env-changed=ERIKA_USE_SYSTEM_LIBS");
 
+    println!("cargo:rustc-check-cfg=cfg(erika_xtask_ffmpeg)");
     let include_dirs = if use_system_libraries() {
         configure_system_ffmpeg()
     } else {
+        // Only xtask builds are expected to include the repository's BSF
+        // options. System FFmpeg and externally supplied SDKs remain usable.
+        if env::var_os("ERIKA_FFMPEG_DIR").is_none() {
+            println!("cargo:rustc-cfg=erika_xtask_ffmpeg");
+        }
         configure_bundled_ffmpeg()
     };
     generate_bindings(&include_dirs);

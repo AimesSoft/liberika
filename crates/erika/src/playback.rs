@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,6 +24,11 @@ use crate::subtitle::{
     DecodedSubtitleFrame, SubtitleFontAttachment, SubtitleTrackConfig, SubtitleTrackSource,
 };
 use crate::trace;
+
+mod audio_timing;
+mod subtitle_backfill;
+use audio_timing::AudioStartup;
+use subtitle_backfill::{EarlierCues, SubtitleBackfill, subtitle_backfill_source_is_local};
 
 #[derive(Debug, Error)]
 pub enum PlaybackError {
@@ -2131,8 +2135,8 @@ impl PlaybackSession {
     /// one. Read from the file again, the subtitle stream alone; what is on
     /// at [`position`] goes in front of what the stream delivers. A cue that
     /// began long before (a sign, a song's lyrics) is found through the
-    /// track's cue index, see [`SubtitleCueIndex`]; while that is still being
-    /// built only the cues of the last [`SUBTITLE_BACKFILL_WINDOW`] are read
+    /// track's cue index in [`SubtitleBackfill`]. While that is still being
+    /// built only the cues of the last [`subtitle_backfill::SUBTITLE_BACKFILL_WINDOW`] are read
     /// back, and [`Self::finish_subtitle_backfill`] adds the rest once the
     /// index is complete. Local files only: a network source is not read
     /// twice for this, and keeps what the stream delivers.
@@ -2165,9 +2169,10 @@ impl PlaybackSession {
         let Some(backfill) = self.subtitle_backfill.as_mut() else {
             return;
         };
-        let main = self.subtitle_decoder.as_ref().expect("checked above");
+        let main = self.subtitle_decoder.as_mut().expect("checked above");
         match backfill.active_at(position, main, track_id) {
             Ok(read_back) => {
+                backfill.transfer_bitmap_state(main);
                 self.subtitle_backfilled_until = Some(position);
                 if read_back.earlier_cues_pending {
                     self.subtitle_backfill_catch_up = Some(position);
@@ -2199,17 +2204,22 @@ impl PlaybackSession {
         };
         let (Some(track_id), Some(main), Some(backfill)) = (
             self.info.selected_subtitle_track,
-            self.subtitle_decoder.as_ref(),
+            self.subtitle_decoder.as_mut(),
             self.subtitle_backfill.as_mut(),
         ) else {
             self.subtitle_backfill_catch_up = None;
             return;
         };
-        match backfill.earlier_active_at(position, main, track_id) {
+        match backfill.earlier_active_at(position, media_time, main, track_id) {
             Ok(EarlierCues::Scanning) => {}
             Ok(EarlierCues::Unavailable) => self.subtitle_backfill_catch_up = None,
             Ok(EarlierCues::Frames(frames)) => {
                 self.subtitle_backfill_catch_up = None;
+                // If no newer display was queued, keep the recovered
+                // decoder state for the next palette-only update too.
+                if self.subtitle_frames.is_empty() {
+                    backfill.transfer_bitmap_state(main);
+                }
                 // They began before everything queued, so they go first; a
                 // cue that has ended by now is not worth showing.
                 for frame in frames
@@ -2799,7 +2809,7 @@ impl PlaybackSession {
                 .subtitle_decoder
                 .as_mut()
                 .expect("subtitle decoder exists");
-            if let Some(frame) = decoder.decode_packet(&packet)? {
+            if let Some(frame) = decoder.decode_playback_packet(&packet)? {
                 let read_back = self
                     .subtitle_backfilled_until
                     .zip(frame.start)
@@ -3880,372 +3890,6 @@ fn decoded_subtitle_start(frame: &DecodedSubtitleFrame) -> Duration {
     frame.start.unwrap_or(Duration::ZERO)
 }
 
-/// How far before a seek's target the backfill starts reading.
-const SUBTITLE_BACKFILL_WINDOW: Duration = Duration::from_secs(15);
-
-fn subtitle_backfill_source_is_local(uri: &str) -> bool {
-    match uri.split_once("://") {
-        None => uri.starts_with('/') || uri.chars().nth(1) == Some(':'),
-        Some((scheme, _)) => scheme.eq_ignore_ascii_case("file"),
-    }
-}
-
-/// What a backfill found at a seek's target.
-struct BackfilledCues {
-    frames: Vec<DecodedSubtitleFrame>,
-    /// The cue index was not complete, so cues that began before the window
-    /// may be missing; ask [`SubtitleBackfill::earlier_active_at`] later.
-    earlier_cues_pending: bool,
-}
-
-enum EarlierCues {
-    /// The index is still being built.
-    Scanning,
-    /// There is no index to ask (it failed, or the source has none).
-    Unavailable,
-    Frames(Vec<DecodedSubtitleFrame>),
-}
-
-/// A second reader of the media file with only the selected subtitle
-/// stream on, to read the cues that are on at a seek's target.
-struct SubtitleBackfill {
-    demuxer: Demuxer,
-    decoder: SubtitleDecoder,
-    stream_index: i32,
-    index: Option<SubtitleCueIndex>,
-}
-
-impl SubtitleBackfill {
-    #[cfg(test)]
-    fn open(uri: &str, stream_index: i32) -> Option<Self> {
-        Self::open_with_origin(uri, stream_index, None)
-    }
-
-    fn open_with_origin(
-        uri: &str,
-        stream_index: i32,
-        timeline_origin_micros: Option<i64>,
-    ) -> Option<Self> {
-        let source = source_from_uri_with_hint(uri, crate::core::MediaSourceHint::Auto).ok()?;
-        let mut demuxer = Demuxer::open_source_for_subtitle_stream(
-            source,
-            stream_index,
-            timeline_origin_micros,
-        )
-        .ok()?;
-        let decoder = demuxer.open_subtitle_decoder(stream_index).ok()?;
-        demuxer
-            .set_stream_selection(StreamSelection::only([stream_index]))
-            .ok()?;
-        Some(Self {
-            demuxer,
-            decoder,
-            stream_index,
-            index: SubtitleCueIndex::start(uri, stream_index, timeline_origin_micros),
-        })
-    }
-
-    /// The frames whose cues are on at `position`. With a complete cue index
-    /// (or one that has been built past `position`) they all come from it.
-    /// Otherwise the stream is read from [`SUBTITLE_BACKFILL_WINDOW`] before
-    /// `position`, which finds every cue that began in the window.
-    fn active_at(
-        &mut self,
-        position: Duration,
-        main: &SubtitleDecoder,
-        track_id: i64,
-    ) -> Result<BackfilledCues> {
-        self.decoder.share_ass_track_with(main);
-        let window_start = position.saturating_sub(SUBTITLE_BACKFILL_WINDOW);
-        if let Some(index) = &self.index {
-            let packets = index.lock();
-            if packets.covers(position) {
-                self.decoder.flush();
-                let frames = decode_active(
-                    &mut self.decoder,
-                    packets.candidates(position, window_start, CueScope::All),
-                    position,
-                    track_id,
-                )?;
-                return Ok(BackfilledCues {
-                    frames,
-                    earlier_cues_pending: false,
-                });
-            }
-        }
-        self.demuxer.seek(window_start)?;
-        self.decoder.flush();
-        let mut active = Vec::new();
-        while let Some(packet) = self.demuxer.read_packet()? {
-            if packet
-                .pts()
-                .and_then(|pts| pts.as_duration())
-                .is_some_and(|pts| pts > position)
-            {
-                break;
-            }
-            if let Some(frame) = self.decoder.decode_packet(&packet)?
-                && cue_is_active_at(&frame, position)
-            {
-                active.push(frame.with_track_id(track_id));
-            }
-        }
-        Ok(BackfilledCues {
-            frames: active,
-            earlier_cues_pending: self.index.as_ref().is_some_and(|index| !index.failed()),
-        })
-    }
-
-    /// The cues that began before the window of an [`Self::active_at`] that
-    /// ran while the index was incomplete and are on at `position`.
-    fn earlier_active_at(
-        &mut self,
-        position: Duration,
-        main: &SubtitleDecoder,
-        track_id: i64,
-    ) -> Result<EarlierCues> {
-        let Some(index) = &self.index else {
-            return Ok(EarlierCues::Unavailable);
-        };
-        let packets = index.lock();
-        if packets.failed() {
-            return Ok(EarlierCues::Unavailable);
-        }
-        if !packets.complete() {
-            return Ok(EarlierCues::Scanning);
-        }
-        self.decoder.share_ass_track_with(main);
-        self.decoder.flush();
-        let window_start = position.saturating_sub(SUBTITLE_BACKFILL_WINDOW);
-        let frames = decode_active(
-            &mut self.decoder,
-            packets.candidates(position, window_start, CueScope::BeforeWindow),
-            position,
-            track_id,
-        )?;
-        Ok(EarlierCues::Frames(frames))
-    }
-}
-
-fn cue_is_active_at(frame: &DecodedSubtitleFrame, position: Duration) -> bool {
-    frame.start.is_none_or(|start| start <= position) && frame.end.is_none_or(|end| end > position)
-}
-
-fn decode_active<'a>(
-    decoder: &mut SubtitleDecoder,
-    packets: impl Iterator<Item = &'a ffmpeg::Packet>,
-    position: Duration,
-    track_id: i64,
-) -> Result<Vec<DecodedSubtitleFrame>> {
-    let mut active = Vec::new();
-    for packet in packets {
-        if let Some(frame) = decoder.decode_packet(packet)?
-            && cue_is_active_at(&frame, position)
-        {
-            active.push(frame.with_track_id(track_id));
-        }
-    }
-    Ok(active)
-}
-
-/// Which of the indexed cues a query wants.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CueScope {
-    /// Every cue on at the position.
-    All,
-    /// Only those that began before the backfill window.
-    BeforeWindow,
-}
-
-/// Every packet of one subtitle stream of a local file, read once by a
-/// background thread the first time a seek needs it. Subtitle packets are
-/// small (a few hundred bytes a cue), so a whole film's worth fits in memory,
-/// and a cue that began at any time before a seek's target is found by
-/// looking at the packets' times, however long it has been on screen.
-///
-/// The container's own index is no help: Matroska cues point at video
-/// keyframes, and nothing in the format says how long before a position a
-/// cue may have started. The scan reads the file once through the
-/// subtitle-only demuxer, so it costs sequential I/O but no decoding; it
-/// never runs on the playback thread, and the queries only take the lock for
-/// the few packets they decode. While it runs, [`SubtitleBackfill`] falls
-/// back to the window read and adds the earlier cues when the scan is done.
-/// A scan that fails or outgrows [`SUBTITLE_CUE_INDEX_BYTE_LIMIT`] leaves the
-/// window read as the only backfill. Dropping the index stops the scan.
-struct SubtitleCueIndex {
-    shared: Arc<SubtitleCueIndexShared>,
-}
-
-struct SubtitleCueIndexShared {
-    cancelled: AtomicBool,
-    state: Mutex<IndexedCues>,
-}
-
-#[derive(Default)]
-struct IndexedCues {
-    packets: Vec<ffmpeg::Packet>,
-    bytes: usize,
-    /// The latest packet start seen: the scan has read everything up to it.
-    scanned_until: Duration,
-    status: CueScanStatus,
-}
-
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum CueScanStatus {
-    #[default]
-    Scanning,
-    Complete,
-    Failed,
-}
-
-/// The packets kept at most, so a hostile or odd file cannot grow the index
-/// without bound. Ordinary subtitle tracks are a few hundred KiB.
-const SUBTITLE_CUE_INDEX_BYTE_LIMIT: usize = 64 * 1024 * 1024;
-
-impl SubtitleCueIndex {
-    /// Starts the scan of a local file's stream; `None` for any other
-    /// source, which is not read a second time.
-    fn start(
-        uri: &str,
-        stream_index: i32,
-        timeline_origin_micros: Option<i64>,
-    ) -> Option<Self> {
-        if !subtitle_backfill_source_is_local(uri) {
-            return None;
-        }
-        let shared = Arc::new(SubtitleCueIndexShared {
-            cancelled: AtomicBool::new(false),
-            state: Mutex::new(IndexedCues::default()),
-        });
-        let scan = Arc::clone(&shared);
-        let uri = uri.to_string();
-        thread::Builder::new()
-            .name("erika-subtitle-index".into())
-            .spawn(move || {
-                let status = match scan_subtitle_cues(
-                    &uri,
-                    stream_index,
-                    timeline_origin_micros,
-                    &scan,
-                ) {
-                    Ok(true) => CueScanStatus::Complete,
-                    Ok(false) => return,
-                    Err(_) => CueScanStatus::Failed,
-                };
-                let mut state = scan.state.lock().unwrap_or_else(|e| e.into_inner());
-                if status == CueScanStatus::Failed {
-                    state.packets = Vec::new();
-                }
-                state.status = status;
-            })
-            .ok()?;
-        Some(Self { shared })
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, IndexedCues> {
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-    }
-
-    fn failed(&self) -> bool {
-        self.lock().failed()
-    }
-
-    #[cfg(test)]
-    fn wait_until_scanned(&self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !self.lock().complete() {
-            assert!(Instant::now() < deadline, "the cue scan did not finish");
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
-}
-
-impl Drop for SubtitleCueIndex {
-    fn drop(&mut self) {
-        self.shared.cancelled.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Reads all packets of the stream into `shared`. `Ok(false)` when stopped.
-fn scan_subtitle_cues(
-    uri: &str,
-    stream_index: i32,
-    timeline_origin_micros: Option<i64>,
-    shared: &SubtitleCueIndexShared,
-) -> Result<bool> {
-    let source = source_from_uri_with_hint(uri, crate::core::MediaSourceHint::Auto)?;
-    let mut demuxer =
-        Demuxer::open_source_for_subtitle_stream(source, stream_index, timeline_origin_micros)?;
-    demuxer.set_stream_selection(StreamSelection::only([stream_index]))?;
-    while let Some(packet) = demuxer.read_packet()? {
-        if shared.cancelled.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
-        let Some(start) = packet.pts().and_then(|pts| pts.as_duration()) else {
-            continue;
-        };
-        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.bytes += packet.size() + std::mem::size_of::<ffmpeg::Packet>();
-        if state.bytes > SUBTITLE_CUE_INDEX_BYTE_LIMIT {
-            state.packets = Vec::new();
-            state.status = CueScanStatus::Failed;
-            return Ok(false);
-        }
-        state.scanned_until = state.scanned_until.max(start);
-        state.packets.push(packet);
-    }
-    Ok(!shared.cancelled.load(Ordering::Relaxed))
-}
-
-impl IndexedCues {
-    fn complete(&self) -> bool {
-        self.status == CueScanStatus::Complete
-    }
-
-    fn failed(&self) -> bool {
-        self.status == CueScanStatus::Failed
-    }
-
-    /// Whether every packet that starts at or before `position` is in.
-    fn covers(&self, position: Duration) -> bool {
-        match self.status {
-            CueScanStatus::Complete => true,
-            CueScanStatus::Scanning => self.scanned_until > position,
-            CueScanStatus::Failed => false,
-        }
-    }
-
-    /// The packets that may hold a cue on at `position`, in file order: those
-    /// that started before it and last past it, and, for packets that carry
-    /// no duration (a bitmap cue ends where the next packet says), those from
-    /// the backfill window, like the window read.
-    fn candidates(
-        &self,
-        position: Duration,
-        window_start: Duration,
-        scope: CueScope,
-    ) -> impl Iterator<Item = &ffmpeg::Packet> {
-        self.packets.iter().filter(move |packet| {
-            let Some(start) = packet.pts().and_then(|pts| pts.as_duration()) else {
-                return false;
-            };
-            if start > position || (scope == CueScope::BeforeWindow && start >= window_start) {
-                return false;
-            }
-            match packet
-                .duration_seconds()
-                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-            {
-                Some(duration) => start.saturating_add(duration) > position,
-                None => scope == CueScope::All && start >= window_start,
-            }
-        })
-    }
-}
-
 struct ExternalSubtitleSession {
     demuxer: Demuxer,
     decoder: SubtitleDecoder,
@@ -4323,7 +3967,7 @@ impl ExternalSubtitleSession {
 
             match self.demuxer.read_packet()? {
                 Some(packet) => {
-                    if let Some(frame) = self.decoder.decode_packet(&packet)? {
+                    if let Some(frame) = self.decoder.decode_playback_packet(&packet)? {
                         self.frames.push_back(frame.with_track_id(self.track.id));
                     }
                 }
@@ -4965,6 +4609,7 @@ pub struct VideoPlaybackEngine {
     pending_audio: Option<PcmAudioFrame>,
     pending_subtitle: Option<DecodedSubtitleFrame>,
     last_audio_output_end: Option<Duration>,
+    audio_startup: AudioStartup,
     audio_output_active: bool,
     audio_eof_stall_started_at: Option<Instant>,
     audio_eof_stall_pending_frames: usize,
@@ -4992,6 +4637,10 @@ pub struct VideoPlaybackEngine {
 
 impl VideoPlaybackEngine {
     pub fn set_video_decode_suspended(&mut self, suspended: bool) -> Result<()> {
+        if self.info().selected_video_track.is_none() {
+            // Audio-only media never needs a foreground video seek.
+            return Ok(());
+        }
         let resume_position = (!suspended).then(|| self.media_time_at(Instant::now()));
         if suspended {
             self.pending_frame = None;
@@ -5001,6 +4650,15 @@ impl VideoPlaybackEngine {
             self.session.seek_with_decoder_flush(position, true, true)?;
         } else {
             self.session.set_video_decode_suspended(true);
+            // The first display frame cannot arrive in background playback.
+            // Release its gate. A native audio output can then arm its own
+            // prefill gate, and direct PCM clients run on the wall clock.
+            if self.waiting_for_first_frame {
+                self.waiting_for_first_frame = false;
+                if self.state == PlaybackRunState::Playing && !self.buffering {
+                    self.clock.play(Instant::now());
+                }
+            }
         }
         if !suspended {
             self.pending_frame = None;
@@ -5102,6 +4760,7 @@ impl VideoPlaybackEngine {
             pending_audio: None,
             pending_subtitle: None,
             last_audio_output_end: None,
+            audio_startup: AudioStartup::default(),
             audio_output_active: true,
             audio_eof_stall_started_at: None,
             audio_eof_stall_pending_frames: 0,
@@ -5388,7 +5047,9 @@ impl VideoPlaybackEngine {
         // position drift forward over frames nobody has seen yet, which the
         // first-frame `sync_to` then has to pull back — a visible backward step
         // for every clock consumer. `tick_with_now` starts it on that frame.
-        self.clock.reset(media_time, false, now);
+        let playing = self.state == PlaybackRunState::Playing;
+        let needs_video = self.has_video_output();
+        self.clock.reset(media_time, playing && !needs_video, now);
         self.reset_audio_clock_tracking(media_time);
         trace_clock_reset("reset_streams_at", before, media_time, self.state);
         self.last_presented_pts = None;
@@ -5397,8 +5058,8 @@ impl VideoPlaybackEngine {
         self.buffering_video_pts = None;
         self.last_buffering_video_drain_at = None;
         self.buffering_video_drained_frames = 0;
-        self.waiting_for_first_frame = self.state == PlaybackRunState::Playing;
-        self.paused_seek_frame_pending = self.state == PlaybackRunState::Paused;
+        self.waiting_for_first_frame = playing && needs_video;
+        self.paused_seek_frame_pending = self.state == PlaybackRunState::Paused && needs_video;
         self.video_seek_floor = Some(media_time);
         self.audio_seek_floor = Some(media_time);
         self.reset_video_seek_preroll_budget(now);
@@ -5436,7 +5097,7 @@ impl VideoPlaybackEngine {
     }
 
     pub(crate) fn has_video_output(&self) -> bool {
-        self.info().selected_video_track.is_some()
+        !self.session.video_decode_suspended && self.info().selected_video_track.is_some()
     }
 
     pub(crate) fn begin_buffering_at(&mut self, now: Instant) -> bool {
@@ -5586,7 +5247,7 @@ impl VideoPlaybackEngine {
 
     fn start_playback_at(&mut self, now: Instant) {
         let before = self.clock.media_time_at(now);
-        let waiting_for_first_frame = self.last_presented_pts.is_none();
+        let waiting_for_first_frame = self.has_video_output() && self.last_presented_pts.is_none();
         if !waiting_for_first_frame {
             self.clock.play(now);
         }
@@ -5736,7 +5397,9 @@ impl VideoPlaybackEngine {
         // Park on the seek target; the first presented frame starts the clock
         // (see `reset_streams_at`). Running it through preroll would report a
         // position no frame has reached yet and then step backward.
-        self.clock.reset(position, false, now);
+        let playing = state_after == PlaybackRunState::Playing;
+        let needs_video = self.has_video_output();
+        self.clock.reset(position, playing && !needs_video, now);
         self.reset_audio_clock_tracking(position);
         trace_clock_reset("seek", before, position, state_after);
         self.last_presented_pts = None;
@@ -5746,8 +5409,8 @@ impl VideoPlaybackEngine {
         self.buffering_video_pts = None;
         self.last_buffering_video_drain_at = None;
         self.buffering_video_drained_frames = 0;
-        self.waiting_for_first_frame = state_after == PlaybackRunState::Playing;
-        self.paused_seek_frame_pending = state_after == PlaybackRunState::Paused;
+        self.waiting_for_first_frame = playing && needs_video;
+        self.paused_seek_frame_pending = state_after == PlaybackRunState::Paused && needs_video;
         self.video_seek_floor = Some(position);
         self.audio_seek_floor = Some(position);
         self.reset_video_seek_preroll_budget(now);
@@ -5844,225 +5507,6 @@ impl VideoPlaybackEngine {
         ));
     }
 
-    pub fn sync_to_audio_clock(&mut self, snapshot: AudioClockSnapshot) -> Option<ClockCorrection> {
-        self.sync_to_audio_clock_with_now(snapshot, Instant::now)
-    }
-
-    #[cfg(test)]
-    fn sync_to_audio_clock_at(
-        &mut self,
-        snapshot: AudioClockSnapshot,
-        now: Instant,
-    ) -> Option<ClockCorrection> {
-        self.sync_to_audio_clock_with_now(snapshot, || now)
-    }
-
-    fn sync_to_audio_clock_with_now(
-        &mut self,
-        snapshot: AudioClockSnapshot,
-        now: impl FnOnce() -> Instant,
-    ) -> Option<ClockCorrection> {
-        let now = now();
-        self.discipline_audio_observation(snapshot, now, now)
-    }
-
-    pub(crate) fn sync_to_audio_clock_observed(
-        &mut self,
-        snapshot: AudioClockSnapshot,
-        captured_at: Instant,
-        output_epoch: u64,
-    ) -> Option<ClockCorrection> {
-        if self.audio_clock_output_epoch != Some(output_epoch) {
-            self.last_audio_clock_sample = None;
-            self.audio_clock_output_epoch = Some(output_epoch);
-        }
-        self.discipline_audio_observation(snapshot, captured_at, Instant::now())
-    }
-
-    fn reset_audio_clock_tracking(&mut self, floor: Duration) {
-        self.last_audio_clock_sample = None;
-        self.audio_clock_output_epoch = None;
-        self.audio_clock_floor = floor;
-    }
-
-    fn discipline_audio_observation(
-        &mut self,
-        snapshot: AudioClockSnapshot,
-        captured_at: Instant,
-        now: Instant,
-    ) -> Option<ClockCorrection> {
-        if self.state != PlaybackRunState::Playing || self.buffering || !self.clock.is_running() {
-            return None;
-        }
-        let elapsed = now.checked_duration_since(captured_at)?;
-        // AudioRingBuffer keeps media-time segments rate-aware, including the
-        // SoundTouch output ratio. Once a rate transition is committed by the
-        // presenter, the audio clock is therefore valid at every playback
-        // rate and must remain available to correct the video clock.
-        let media_time = snapshot.media_time?;
-        if media_time < self.audio_clock_floor
-            || self
-                .last_audio_clock_sample
-                .is_some_and(|(_, last_at)| captured_at <= last_at)
-        {
-            trace::log(format!(
-                "[erika-clock-trace] stage=output_audio_clock_skip reason=before_floor_or_out_of_order media={} floor={}",
-                trace::duration_label(Some(media_time)),
-                trace::duration_label(Some(self.audio_clock_floor)),
-            ));
-            return None;
-        }
-        // Prime each output epoch before trusting it. Read counters can survive
-        // a clear, so a nonzero first counter alone does not prove playback.
-        // Silence callbacks advance underflow, but not the media timeline.
-        let Some((previous, last_captured_at)) = self.last_audio_clock_sample.as_mut() else {
-            self.last_audio_clock_sample = Some((snapshot, captured_at));
-            return None;
-        };
-        // Preserve capture ordering even when this observation cannot establish
-        // progress. Only the timestamp watermark advances on rejection.
-        *last_captured_at = captured_at;
-        if snapshot.read_frames <= previous.read_frames
-            || previous
-                .media_time
-                .is_none_or(|previous| media_time <= previous)
-        {
-            return None;
-        }
-        // Rejected observations must not lower the progress baseline. A counter
-        // or timeline reset establishes a new baseline through the output epoch.
-        *previous = snapshot;
-        // Account for delivery latency only within PCM known to be queued at
-        // capture. Never extrapolate silence past the last media sample.
-        let queued_elapsed = elapsed.min(snapshot.queued_duration.unwrap_or_default());
-        let reference =
-            media_time.saturating_add(scale_duration(queued_elapsed, self.clock.rate()));
-        let before = self.clock.media_time_at(now);
-        let correction = self.clock.discipline_to(
-            reference,
-            now,
-            PlaybackClockSource::Audio,
-            self.timing.audio_sync,
-        );
-        let after = self.clock.media_time_at(now);
-        self.timing_counters.record_clock_correction(&correction);
-        trace_clock_correction(
-            "output_audio_clock",
-            before,
-            reference,
-            after,
-            correction,
-            Some(snapshot),
-        );
-        Some(correction)
-    }
-
-    pub fn next_audio_frame(&mut self) -> Result<Option<PcmAudioFrame>> {
-        self.session.next_audio_frame()
-    }
-
-    pub fn tick_audio(&mut self) -> Result<Option<TimedAudioFrame>> {
-        self.tick_audio_with_now(Instant::now)
-    }
-
-    #[cfg(test)]
-    fn tick_audio_at(&mut self, now: Instant) -> Result<Option<TimedAudioFrame>> {
-        self.tick_audio_with_now(|| now)
-    }
-
-    fn tick_audio_with_now(
-        &mut self,
-        now: impl FnOnce() -> Instant,
-    ) -> Result<Option<TimedAudioFrame>> {
-        if self.state != PlaybackRunState::Playing {
-            return Ok(None);
-        }
-        self.ensure_pending_audio()?;
-        let Some(frame) = self.pending_audio.as_ref() else {
-            return Ok(None);
-        };
-
-        let pts = frame.pts;
-        let now = now();
-        let media_time = self.clock.media_time_at(now);
-        let audio_lead_time = self.effective_audio_lead_time();
-        if pts.is_some_and(|pts| pts > media_time + audio_lead_time) {
-            if self.buffering || self.session.buffering_audio_recovery_suspended {
-                self.session.suspend_buffering_audio_recovery(
-                    "future_audio_frame",
-                    format!(
-                        "next audio frame at {:.3}s is ahead of the {:.3}s playback clock lead window",
-                        pts.map_or(0.0, |value| value.as_secs_f64()),
-                        media_time.as_secs_f64(),
-                    ),
-                );
-            }
-            return Ok(None);
-        }
-
-        let frame = self.pending_audio.take().expect("pending audio exists");
-        self.session.resume_buffering_audio_recovery();
-        let late_by = pts.and_then(|pts| media_time.checked_sub(pts));
-        Ok(Some(TimedAudioFrame {
-            frame,
-            pts,
-            media_time,
-            late_by,
-        }))
-    }
-
-    pub fn tick_audio_bounded(
-        &mut self,
-        max_packets: usize,
-        max_decode_duration: Duration,
-    ) -> Result<Option<TimedAudioFrame>> {
-        if self.state != PlaybackRunState::Playing {
-            return Ok(None);
-        }
-        self.ensure_pending_audio_bounded(max_packets, max_decode_duration)?;
-        let Some(frame) = self.pending_audio.as_ref() else {
-            return Ok(None);
-        };
-
-        let pts = frame.pts;
-        let now = Instant::now();
-        let media_time = self.clock.media_time_at(now);
-        let audio_lead_time = self.effective_audio_lead_time();
-        if pts.is_some_and(|pts| pts > media_time + audio_lead_time) {
-            if self.buffering || self.session.buffering_audio_recovery_suspended {
-                self.session.suspend_buffering_audio_recovery(
-                    "future_audio_frame",
-                    format!(
-                        "next audio frame at {:.3}s is ahead of the {:.3}s playback clock lead window",
-                        pts.map_or(0.0, |value| value.as_secs_f64()),
-                        media_time.as_secs_f64(),
-                    ),
-                );
-            }
-            return Ok(None);
-        }
-
-        let frame = self.pending_audio.take().expect("pending audio exists");
-        self.session.resume_buffering_audio_recovery();
-        let late_by = pts.and_then(|pts| media_time.checked_sub(pts));
-        Ok(Some(TimedAudioFrame {
-            frame,
-            pts,
-            media_time,
-            late_by,
-        }))
-    }
-
-    pub(crate) fn restore_pending_audio_frame(&mut self, frame: PcmAudioFrame) {
-        debug_assert!(self.pending_audio.is_none());
-        self.pending_audio = Some(frame);
-    }
-
-    /// Records PCM only after a successful handoff to the audio consumer.
-    pub(crate) fn record_audio_output_end(&mut self, end: Option<Duration>) {
-        self.last_audio_output_end = end;
-    }
-
     pub fn tick_subtitle(&mut self) -> Result<Option<TimedSubtitleFrame>> {
         // Paused too: the cue on at a paused seek's frame is delivered with it.
         if !matches!(
@@ -6096,17 +5540,25 @@ impl VideoPlaybackEngine {
     }
 
     pub fn tick(&mut self) -> Result<Option<TimedVideoFrame>> {
-        self.tick_with_now(Instant::now)
+        self.tick_with_audio_drain(|| false)
+    }
+
+    pub(crate) fn tick_with_audio_drain(
+        &mut self,
+        mut wait_for_output: impl FnMut() -> bool,
+    ) -> Result<Option<TimedVideoFrame>> {
+        self.tick_with_now(Instant::now, &mut wait_for_output)
     }
 
     #[cfg(test)]
     fn tick_at(&mut self, now: Instant) -> Result<Option<TimedVideoFrame>> {
-        self.tick_with_now(|| now)
+        self.tick_with_now(|| now, &mut || false)
     }
 
     fn tick_with_now(
         &mut self,
         mut now: impl FnMut() -> Instant,
+        wait_for_output: &mut dyn FnMut() -> bool,
     ) -> Result<Option<TimedVideoFrame>> {
         let paused_seek_preview =
             self.state == PlaybackRunState::Paused && self.paused_seek_frame_pending;
@@ -6138,7 +5590,7 @@ impl VideoPlaybackEngine {
             }) {
                 return Ok(None);
             }
-            self.ensure_pending_frame_with_now(&mut || drain_now)?;
+            self.ensure_pending_frame_with_now(&mut || drain_now, wait_for_output)?;
             let Some(frame) = self.pending_frame.as_ref() else {
                 return Ok(None);
             };
@@ -6161,7 +5613,7 @@ impl VideoPlaybackEngine {
         let mut consecutive_drops = 0usize;
         let mut seek_preroll_drops = 0usize;
         loop {
-            self.ensure_pending_frame_with_now(&mut now)?;
+            self.ensure_pending_frame_with_now(&mut now, wait_for_output)?;
             let Some(frame) = self.pending_frame.as_ref() else {
                 // A paused seek past the last frame never produces the preview
                 // frame that would clear the flag. Give it up at EOF so the
@@ -6200,11 +5652,15 @@ impl VideoPlaybackEngine {
             if should_present_first && self.waiting_for_first_frame {
                 let now = now();
                 let before = self.clock.media_time_at(now);
-                self.clock.sync_to(
-                    pts.unwrap_or(Duration::ZERO),
-                    now,
-                    PlaybackClockSource::Wall,
-                );
+                // A foreground resume seeks the video decoder while audio
+                // keeps playing. Its first video PTS may already be stale.
+                if !self.clock.is_running() || self.clock.source() != PlaybackClockSource::Audio {
+                    self.clock.sync_to(
+                        pts.unwrap_or(Duration::ZERO),
+                        now,
+                        PlaybackClockSource::Wall,
+                    );
+                }
                 if !self.buffering {
                     self.clock.play(now);
                 }
@@ -6361,7 +5817,11 @@ impl VideoPlaybackEngine {
         self.last_video_seek_preroll_log = None;
     }
 
-    fn ensure_pending_frame_with_now(&mut self, now: &mut impl FnMut() -> Instant) -> Result<()> {
+    fn ensure_pending_frame_with_now(
+        &mut self,
+        now: &mut impl FnMut() -> Instant,
+        wait_for_output: &mut dyn FnMut() -> bool,
+    ) -> Result<()> {
         if self.pending_frame.is_some() || self.eof {
             return Ok(());
         }
@@ -6445,6 +5905,14 @@ impl VideoPlaybackEngine {
             ) {
                 return Ok(());
             }
+            if self.state == PlaybackRunState::Playing
+                && self.audio_output_active
+                && wait_for_output()
+            {
+                // A late device still needs a running clock to discipline.
+                // The worker caps only its published copy at the duration.
+                return Ok(());
+            }
             self.eof = true;
             self.state = PlaybackRunState::Ended;
             self.buffering = false;
@@ -6460,95 +5928,6 @@ impl VideoPlaybackEngine {
             self.clock.reset(media_time, false, eof_now);
             trace_clock_reset("eof", before, media_time, self.state);
         }
-        Ok(())
-    }
-
-    fn observe_audio_eof_stall(&mut self, pending_frames: usize) -> Result<()> {
-        let now = Instant::now();
-        if self.audio_eof_stall_started_at.is_none()
-            || pending_frames < self.audio_eof_stall_pending_frames
-        {
-            self.audio_eof_stall_started_at = Some(now);
-        }
-        self.audio_eof_stall_pending_frames = pending_frames;
-        if !self.audio_eof_stall_logged {
-            self.audio_eof_stall_logged = true;
-            trace::diagnostic(
-                serde_json::json!({
-                    "event": "playback_audio_eof",
-                    "stage": "pending_output",
-                    "pendingAudioFrames": pending_frames,
-                    "timeoutSeconds": AUDIO_EOF_OUTPUT_STALL_TIMEOUT.as_secs_f64(),
-                    "retryOwner": "playback_audio_pump",
-                })
-                .to_string(),
-            );
-        }
-        let stalled_for = now.saturating_duration_since(
-            self.audio_eof_stall_started_at
-                .expect("audio EOF stall timestamp initialized"),
-        );
-        if stalled_for < AUDIO_EOF_OUTPUT_STALL_TIMEOUT {
-            return Ok(());
-        }
-
-        let reason = format!(
-            "{} decoded audio frame(s) remained blocked for {:.3}s after video and decoder EOF",
-            pending_frames,
-            stalled_for.as_secs_f64(),
-        );
-        trace::diagnostic(
-            serde_json::json!({
-                "event": "playback_audio_eof",
-                "stage": "output_timeout",
-                "pendingAudioFrames": pending_frames,
-                "stalledSeconds": stalled_for.as_secs_f64(),
-                "reason": reason.as_str(),
-            })
-            .to_string(),
-        );
-        Err(PlaybackError::AudioOutputStall { reason })
-    }
-
-    fn reset_audio_eof_stall_state(&mut self) {
-        self.audio_eof_stall_started_at = None;
-        self.audio_eof_stall_pending_frames = 0;
-        self.audio_eof_stall_logged = false;
-    }
-
-    fn ensure_pending_audio(&mut self) -> Result<()> {
-        if self.pending_audio.is_some() || self.eof {
-            return Ok(());
-        }
-        while let Some(mut frame) = self.session.next_audio_frame()? {
-            if keep_audio_frame_after_seek_floor(&mut self.audio_seek_floor, &mut frame) {
-                self.pending_audio = Some(frame);
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn ensure_pending_audio_bounded(
-        &mut self,
-        max_packets: usize,
-        max_decode_duration: Duration,
-    ) -> Result<()> {
-        if self.pending_audio.is_some() || self.eof {
-            return Ok(());
-        }
-        let audio_seek_floor = &mut self.audio_seek_floor;
-        let demand = if self.buffering {
-            PlaybackPumpDemand::BufferingAudio
-        } else {
-            PlaybackPumpDemand::Audio
-        };
-        self.pending_audio = self.session.next_audio_frame_bounded_where(
-            max_packets,
-            max_decode_duration,
-            demand,
-            |frame| keep_audio_frame_after_seek_floor(audio_seek_floor, frame),
-        )?;
         Ok(())
     }
 
@@ -7079,7 +6458,9 @@ fn add_signed_duration(base: Duration, delta_nanos: i128) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    mod audio_startup;
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::{fs, path::PathBuf, thread};
 
     const FIXTURE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -7334,8 +6715,7 @@ mod tests {
         std::env::var_os("ERIKA_PLAYBACK_FIXTURE")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("testdata/playback/playback-fixture.mkv")
+                crate::test_manifest_dir().join("testdata/playback/playback-fixture.mkv")
             })
     }
 
@@ -7766,8 +7146,7 @@ mod tests {
 
     #[test]
     fn software_only_wmv_plays_and_seeks_with_every_decoder_preference() {
-        let path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/software/wmv2-wmav2.asf");
+        let path = crate::test_manifest_dir().join("testdata/software/wmv2-wmav2.asf");
         for preference in [
             VideoDecodePreference::Software,
             VideoDecodePreference::VideoToolbox,
@@ -8755,6 +8134,12 @@ mod tests {
                 .sync_to_audio_clock_at(ring.clock_snapshot(), t0 + Duration::from_millis(200))
                 .is_some()
         );
+        let at = t0 + Duration::from_millis(320);
+        let expected = engine.clock_snapshot_at(at);
+        let _ = next_fixture_video_at(&mut engine, at);
+        assert!(!engine.is_waiting_for_first_frame());
+        assert_eq!(expected.source, PlaybackClockSource::Audio);
+        assert_eq!(engine.clock_snapshot_at(at), expected);
     }
 
     #[test]
@@ -10169,92 +9554,12 @@ mod tests {
         assert_eq!(diagnostics.record_el_frame(), 2);
     }
 
-    fn subtitle_seek_fixture(name: &str) -> String {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    pub(super) fn subtitle_seek_fixture(name: &str) -> String {
+        crate::test_manifest_dir()
             .join("testdata/subtitle-seek")
             .join(name)
             .to_string_lossy()
             .into_owned()
-    }
-
-    fn long_cue_fixture() -> (String, SubtitleDecoder) {
-        let path = subtitle_seek_fixture("long.mkv");
-        let main = Demuxer::open_path(&path)
-            .unwrap()
-            .open_subtitle_decoder(1)
-            .unwrap();
-        (path, main)
-    }
-
-    #[test]
-    fn backfill_keeps_long_cue() {
-        let (path, main) = long_cue_fixture();
-        let mut backfill = SubtitleBackfill::open(&path, 1).unwrap();
-        backfill.index.as_ref().unwrap().wait_until_scanned();
-        let read_back = backfill
-            .active_at(Duration::from_secs(40), &main, 1)
-            .unwrap();
-        assert!(
-            !read_back.frames.is_empty(),
-            "LONG covers 0-50 s and must be recovered at 40 s"
-        );
-        assert!(!read_back.earlier_cues_pending);
-        // A cue that ended before the target is not among them.
-        let read_back = backfill
-            .active_at(Duration::from_secs(55), &main, 1)
-            .unwrap();
-        assert!(read_back.frames.is_empty());
-    }
-
-    #[test]
-    fn backfill_adds_cues_before_the_window_when_the_scan_finishes() {
-        let (path, main) = long_cue_fixture();
-        let mut backfill = SubtitleBackfill::open(&path, 1).unwrap();
-        let index = backfill.index.as_ref().unwrap();
-        index.wait_until_scanned();
-        // Go back to a scan that has not got anywhere yet.
-        {
-            let mut state = index.lock();
-            state.status = CueScanStatus::Scanning;
-            state.scanned_until = Duration::ZERO;
-        }
-        let target = Duration::from_secs(40);
-        let read_back = backfill.active_at(target, &main, 1).unwrap();
-        assert!(read_back.earlier_cues_pending);
-        assert!(
-            read_back.frames.is_empty(),
-            "only the 15 s window is read while the scan runs"
-        );
-        assert!(matches!(
-            backfill.earlier_active_at(target, &main, 1).unwrap(),
-            EarlierCues::Scanning
-        ));
-        backfill.index.as_ref().unwrap().lock().status = CueScanStatus::Complete;
-        let EarlierCues::Frames(frames) = backfill.earlier_active_at(target, &main, 1).unwrap()
-        else {
-            panic!("the finished scan must give the earlier cues");
-        };
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].start, Some(Duration::ZERO));
-        assert_eq!(frames[0].end, Some(Duration::from_secs(50)));
-    }
-
-    #[test]
-    fn backfill_window_still_finds_recent_cues_before_the_scan_finishes() {
-        let (path, main) = long_cue_fixture();
-        let mut backfill = SubtitleBackfill::open(&path, 1).unwrap();
-        backfill.index.as_ref().unwrap().wait_until_scanned();
-        {
-            let mut state = backfill.index.as_ref().unwrap().lock();
-            state.status = CueScanStatus::Scanning;
-            state.scanned_until = Duration::ZERO;
-        }
-        // NEXT is on 30-31 s, inside the window of a seek to 30.5 s.
-        let read_back = backfill
-            .active_at(Duration::from_millis(30_500), &main, 1)
-            .unwrap();
-        assert_eq!(read_back.frames.len(), 1);
-        assert_eq!(read_back.frames[0].start, Some(Duration::from_secs(30)));
     }
 
     #[test]
@@ -10359,7 +9664,10 @@ mod tests {
         engine.play_at(now);
 
         assert_eq!(DEFAULT_AUDIO_LEAD_TIME, Duration::from_millis(300));
-        assert_eq!(engine.effective_audio_lead_time(), Duration::from_millis(300));
+        assert_eq!(
+            engine.effective_audio_lead_time(),
+            Duration::from_millis(300)
+        );
 
         engine.set_playback_rate_at(0.5, now);
         assert_eq!(

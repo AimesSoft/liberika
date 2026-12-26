@@ -1,3 +1,5 @@
+#[cfg(all(test, target_os = "macos"))]
+mod bitmap_benchmark;
 #[cfg(test)]
 mod danmaku;
 mod video_cache;
@@ -11,7 +13,7 @@ use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
 use crate::core::{PlayerError, Result};
-use crate::ffmpeg::{PlanarFrame, PlanarPixelFormat, SoftwareNv12Upload};
+use crate::ffmpeg::{PlanarFrame, PlanarPixelFormat, SoftwareBiplanarUpload};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::ffmpeg::{SoftwareP010Upload, SoftwareYuv420pUpload};
 use objc2::rc::Retained;
@@ -63,7 +65,8 @@ use crate::danmaku::{
 };
 use crate::overlay::OverlayViewport;
 use crate::renderer::gamut::{
-    GamutLut, GamutLutJob, GamutLutParams, LUT_SIZE_C, LUT_SIZE_H, LUT_SIZE_I, pack_rgba16f,
+    GamutLutParams, LUT_SIZE_C, LUT_SIZE_H, LUT_SIZE_I,
+    texture::{Packing, TextureCache},
 };
 use crate::renderer::metal::post_process::MetalPostProcess;
 use crate::renderer::metal::upscaler::LumaUpscaler;
@@ -74,9 +77,10 @@ use crate::renderer::metal::{
     VideoFrameTextureSource, VideoRenderFrame, fourcc_string, metal_drawable_pixel_format,
     metal_target_color,
 };
+#[cfg(target_os = "macos")]
 use crate::renderer::output::negotiate_output_mode;
 use crate::renderer::pipeline::{ColorRange, DoviUniforms, LumaUpscalerMode};
-use crate::renderer::pipeline::{SourceColorState, TargetColorState, VideoRenderPipeline};
+use crate::renderer::pipeline::{SourceColorState, TargetColorState};
 use crate::renderer::pipeline::{UpscalerCapabilities, UpscalerDescriptor};
 use crate::renderer::post_process::{
     PostProcessRuntimeInfo, PostProcessShader, PostProcessStage, PostProcessUniforms,
@@ -142,49 +146,6 @@ pub struct ImportedVideoFrameResult {
     pub textures: ImportedVideoFrameTextures,
 }
 
-/// Identity of a perceptual gamut LUT: it is only valid for one
-/// (source, target, target-black, target-peak) combination. The black/peak
-/// pair sets the LUT's I range. A cached LUT whose key does not match the
-/// current frame must never be bound — the shader would sample a LUT built for
-/// a different display/gamut.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct GamutLutKey {
-    source: u32,
-    target: u32,
-    target_black_pq: u32,
-    target_peak_pq: u32,
-}
-
-impl GamutLutKey {
-    /// The key for a frame's color pipeline. It deliberately reads only the
-    /// static target/primaries state: per-frame content brightness (Dolby
-    /// Vision L1, measured scene average) must not force LUT regeneration.
-    fn for_pipeline(pipeline: &VideoRenderPipeline) -> Self {
-        let packed = pipeline.gamut_primaries_code();
-        let target_black_nits = pipeline.tone_map_extra()[2];
-        Self {
-            source: packed >> 8,
-            target: packed & 0xff,
-            target_black_pq: quantize_luma_pq(target_black_nits),
-            target_peak_pq: quantize_luma_pq(pipeline.target.peak_nits),
-        }
-    }
-}
-
-/// Quantize a luminance (nits) to its PQ code for the LUT cache key. The key
-/// only has to change when the LUT's I axis changes, so 16-bit PQ resolution
-/// is ample (and resolves the sub-1-nit target blacks of SDR targets, which a
-/// linear nits quantization would collapse together).
-fn quantize_luma_pq(nits: f32) -> u32 {
-    (pq_code_for_lut(nits) * 65535.0) as u32
-}
-
-/// Cache of the generated perceptual gamut LUT for [`GamutLutKey`].
-struct GamutLutCache {
-    key: GamutLutKey,
-    texture: Retained<ProtocolObject<dyn MTLTexture>>,
-}
-
 #[derive(Default)]
 struct MetalPipelines {
     video: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
@@ -212,7 +173,11 @@ pub struct MetalRendererImpl {
     sdr_pipeline_without_dovi:
         OnceCell<Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>>,
     video_sampler: Option<Retained<ProtocolObject<dyn MTLSamplerState>>>,
+    last_bitmap_draw: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    overlay_bitmap_cache:
+        crate::renderer::bitmap_cache::BitmapCache<Retained<ProtocolObject<dyn MTLTexture>>>,
     overlay_alpha_atlas_cache: Option<OverlayAlphaAtlasCache>,
+    pub(super) subtitle_layout: crate::core::SubtitleLayout,
     danmaku_alpha_atlas_cache: Option<DanmakuAlphaAtlasCache>,
     danmaku_color_atlas_cache: Option<(u64, Retained<ProtocolObject<dyn MTLTexture>>)>,
     danmaku_vertex_buffers: Vec<DanmakuVertexBufferSlot>,
@@ -225,12 +190,7 @@ pub struct MetalRendererImpl {
     pending_gpu_timing: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     stats: MetalRendererStats,
     layer_color_space_label: &'static str,
-    /// Perceptual gamut LUT (3D RGBA16Float) cached per (source, target,
-    /// peak) key; `None` when the fast path is in use.
-    gamut_lut: Option<GamutLutCache>,
-    /// Background generation for a cache miss; the fast `gamut_compress`
-    /// path renders until the LUT lands.
-    gamut_lut_job: Option<GamutLutJob>,
+    gamut_lut: TextureCache<Retained<ProtocolObject<dyn MTLTexture>>>,
     dummy_gamut_lut: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     logged_first_video_frame: bool,
     /// EDR headroom of the display the layer is presented on, published by
@@ -257,16 +217,6 @@ fn hdr_debug_enabled() -> bool {
         .unwrap_or(false)
 }
 
-fn pq_code_for_lut(nits: f32) -> f32 {
-    let m1 = 0.1593017578125_f32;
-    let m2 = 78.84375_f32;
-    let c1 = 0.8359375_f32;
-    let c2 = 18.8515625_f32;
-    let c3 = 18.6875_f32;
-    let p = (nits / 10000.0).clamp(0.0, 1.0).powf(m1);
-    ((c1 + c2 * p) / (1.0 + c3 * p).max(0.000_001)).powf(m2)
-}
-
 /// Metal has no query for the 2D texture size limit; the feature set tables
 /// give 16384 for every Mac family and for Apple3 onwards, and 8192 for the
 /// Apple1 and Apple2 GPUs before them. A descriptor above it aborts the process
@@ -276,14 +226,6 @@ fn max_texture_dimension_2d(device: &ProtocolObject<dyn MTLDevice>) -> usize {
         16_384
     } else {
         8_192
-    }
-}
-
-fn code_to_primaries(code: u32) -> ColorPrimaries {
-    match code {
-        1 => ColorPrimaries::Bt2020,
-        2 => ColorPrimaries::DisplayP3,
-        _ => ColorPrimaries::Bt709,
     }
 }
 
@@ -339,7 +281,10 @@ impl MetalRendererImpl {
             #[cfg(target_os = "macos")]
             sdr_pipeline_without_dovi: OnceCell::new(),
             video_sampler: None,
+            last_bitmap_draw: None,
+            overlay_bitmap_cache: Default::default(),
             overlay_alpha_atlas_cache: None,
+            subtitle_layout: Default::default(),
             danmaku_alpha_atlas_cache: None,
             danmaku_color_atlas_cache: None,
             danmaku_vertex_buffers: Vec::new(),
@@ -356,8 +301,7 @@ impl MetalRendererImpl {
             pending_gpu_timing: None,
             stats: MetalRendererStats::default(),
             layer_color_space_label: "unconfigured",
-            gamut_lut: None,
-            gamut_lut_job: None,
+            gamut_lut: TextureCache::default(),
             dummy_gamut_lut: None,
             logged_first_video_frame: false,
             reported_display_headroom: None,
@@ -438,8 +382,16 @@ impl MetalRendererImpl {
         Ok(())
     }
 
-    pub fn detach_surface(&mut self) {
+    pub(super) fn clear_playback_resources(&mut self) {
         self.clear_video_cache();
+        self.gamut_lut.cancel_pending();
+        self.overlay_bitmap_cache.clear();
+        self.last_bitmap_draw = None;
+        self.overlay_alpha_atlas_cache = None;
+    }
+
+    pub fn detach_surface(&mut self) {
+        self.clear_playback_resources();
         self.layer = None;
         self.flutter_texture_attached = false;
         self.flutter_texture = None;
@@ -509,11 +461,16 @@ impl MetalRendererImpl {
             .upscaler
             .allocated_bytes()
             .saturating_add(self.post_process.allocated_bytes());
-        let video_frame_bytes = self.tone_map_cache.allocated_bytes();
+        let video_frame_bytes = self.tone_map_cache.allocated_bytes().saturating_add(
+            self.gamut_lut
+                .ready()
+                .map_or(0, |tex| tex.allocatedSize() as u64),
+        );
         let renderer_tracked_bytes = drawable_estimated_bytes
             .saturating_add(video_frame_bytes)
             .saturating_add(overlay_atlas_bytes)
             .saturating_add(overlay_key_bytes)
+            .saturating_add(self.overlay_bitmap_cache.tracked_bytes())
             .saturating_add(danmaku_atlas_bytes)
             .saturating_add(danmaku_vertex_buffer_bytes)
             .saturating_add(upscaler_bytes);
@@ -532,7 +489,8 @@ impl MetalRendererImpl {
             device_recommended_working_set_bytes,
             drawable_estimated_bytes,
             video_frame_bytes,
-            overlay_atlas_bytes,
+            overlay_atlas_bytes: overlay_atlas_bytes
+                .saturating_add(self.overlay_bitmap_cache.texture_bytes()),
             danmaku_atlas_bytes,
             danmaku_vertex_buffer_bytes,
             upscaler_bytes,
@@ -555,6 +513,7 @@ impl MetalRendererImpl {
             )
     }
 
+    #[cfg(target_os = "macos")]
     /// EDR headroom of the display the player window is presented on, as
     /// published by the host through `RendererBackend::set_output_headroom`.
     ///
@@ -657,6 +616,8 @@ impl MetalRendererImpl {
         if let Some(color_space) = CGColorSpace::with_name(color_space_name) {
             layer.setColorspace(Some(&color_space));
         }
+        self.overlay_bitmap_cache.clear();
+        self.last_bitmap_draw = None;
         self.overlay_alpha_atlas_cache = None;
         self.danmaku_vertex_buffers.clear();
         self.danmaku_vertex_buffer_cursor = 0;
@@ -817,49 +778,19 @@ impl MetalRendererImpl {
         &mut self,
         frame: &VideoRenderFrame<'_>,
     ) -> Result<Option<Retained<ProtocolObject<dyn MTLTexture>>>> {
-        if !frame.pipeline.gamut_lut_active() {
-            return Ok(None);
-        }
-        let key = GamutLutKey::for_pipeline(&frame.pipeline);
-        if let Some(cached) = &self.gamut_lut {
-            if cached.key == key {
-                return Ok(Some(cached.texture.clone()));
-            }
-        }
-        let params = GamutLutParams {
-            source: code_to_primaries(key.source),
-            target: code_to_primaries(key.target),
-            // Same target black the shader derives from tone_map_extra.z.
-            min_luma: pq_code_for_lut(frame.pipeline.tone_map_extra()[2]),
-            max_luma: pq_code_for_lut(frame.pipeline.target.peak_nits),
-        };
-        let job_params = self
-            .gamut_lut_job
-            .as_ref()
-            .map(GamutLutJob::params)
-            .filter(|job_params| *job_params == params);
-        if job_params.is_none() {
-            // First request (or the key changed): spawn generation and keep
-            // the fast path for this frame.
-            self.gamut_lut_job = Some(GamutLutJob::spawn(params));
-            return Ok(None);
-        }
-        let Some(lut) = self.gamut_lut_job.as_ref().and_then(GamutLutJob::poll) else {
-            return Ok(None);
-        };
-        self.gamut_lut_job = None;
-        let texture = self.upload_gamut_lut(&lut)?;
-        self.gamut_lut = Some(GamutLutCache {
-            key,
-            texture: texture.clone(),
-        });
-        Ok(Some(texture))
+        let params = frame
+            .pipeline
+            .gamut_lut_active()
+            .then(|| GamutLutParams::for_pipeline(&frame.pipeline));
+        self.gamut_lut
+            .get_or_upload(params, Packing::Float16, |bytes| {
+                Self::upload_gamut_lut(&self.device, bytes)
+            })
     }
 
-    /// Pack (I, P+0.5, T+0.5) into a fresh 3D RGBA16Float texture.
     fn upload_gamut_lut(
-        &mut self,
-        lut: &GamutLut,
+        device: &ProtocolObject<dyn MTLDevice>,
+        rgba16: &[u8],
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
         // Metal lacks a 3D convenience constructor in this binding; build the
         // descriptor from the 2D factory and switch the type/depth.
@@ -877,15 +808,13 @@ impl MetalRendererImpl {
         }
         descriptor.setUsage(MTLTextureUsage::ShaderRead);
         descriptor.setResourceOptions(MTLResourceOptions::StorageModeShared);
-        let texture = self
-            .device
+        let texture = device
             .newTextureWithDescriptor(&descriptor)
             .ok_or_else(|| {
                 PlayerError::Renderer(
                     "newTextureWithDescriptor (gamut LUT) returned nil".to_string(),
                 )
             })?;
-        let rgba16 = pack_rgba16f(&lut.texels, 1.0);
         let region = MTLRegion {
             origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
             size: objc2_metal::MTLSize {
@@ -1033,6 +962,7 @@ impl MetalRendererImpl {
             );
             self.draw_overlay_planes(
                 &encoder,
+                &command_buffer,
                 overlay,
                 layout,
                 metal_target_color(
@@ -1076,6 +1006,10 @@ impl MetalRendererImpl {
             .map_or(0usize, |danmaku| danmaku.plan.items.len());
         let mut upscaled_luma_used = false;
         let has_overlay = overlay.is_some();
+        if !has_overlay {
+            self.overlay_bitmap_cache.clear();
+            self.last_bitmap_draw = None;
+        }
         self.stats.last_danmaku_atlas_duration = Duration::ZERO;
         self.stats.last_danmaku_vertex_build_duration = Duration::ZERO;
         self.stats.last_danmaku_vertex_copy_duration = Duration::ZERO;
@@ -1328,7 +1262,7 @@ impl MetalRendererImpl {
             let cache_key = frame
                 .frame_token
                 .filter(|_| tonemap_to_sdr && target.pixelFormat() == MTLPixelFormat::BGRA8Unorm)
-                .filter(|_| self.prepare_video_cache(target, post_main_active))
+                .filter(|&token| self.prepare_video_cache(target, post_main_active, token))
                 .map(|token| video_cache::Key {
                     token,
                     uniforms,
@@ -1407,6 +1341,7 @@ impl MetalRendererImpl {
                 if let Some(overlay) = overlay.take() {
                     renderer.draw_overlay_planes(
                         encoder,
+                        &command_buffer,
                         overlay,
                         layout,
                         target_color,
@@ -1716,6 +1651,7 @@ impl MetalRendererImpl {
             if let Some(overlay) = overlay {
                 self.draw_overlay_planes(
                     &encoder,
+                    &command_buffer,
                     overlay,
                     layout,
                     target_color,
@@ -1836,15 +1772,18 @@ impl MetalRendererImpl {
     fn draw_overlay_planes(
         &mut self,
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        command_buffer: &Retained<ProtocolObject<dyn MTLCommandBuffer>>,
         overlay: OverlayRenderFrame<'_>,
         layout: VideoPresentationLayout,
         target: TargetColorState,
         output_mode: MetalOutputMode,
     ) -> Result<()> {
         let _ = crate::renderer::metal::inspect_overlay_frame(overlay.frame)?;
-        if overlay.frame.subtitle_planes.is_empty()
-            && overlay.frame.subtitle_alpha_planes.is_empty()
-        {
+        if overlay.frame.subtitle_planes.is_empty() {
+            self.overlay_bitmap_cache.clear();
+            self.last_bitmap_draw = None;
+        }
+        if overlay.frame.is_empty() {
             return Ok(());
         }
 
@@ -1852,18 +1791,43 @@ impl MetalRendererImpl {
         let sampler = self.video_sampler_state()?;
         let viewport_width = overlay.frame.viewport.width;
         let viewport_height = overlay.frame.viewport.height;
-        let layout = layout.with_source_size(viewport_width, viewport_height);
+        let layout = layout.for_subtitles(self.subtitle_layout, viewport_width, viewport_height);
         let edr = output_mode.is_edr();
         unsafe {
             encoder.setRenderPipelineState(&pipeline);
             encoder.setFragmentSamplerState_atIndex(Some(&sampler), 0);
         }
-        for plane in &overlay.frame.subtitle_planes {
-            let texture = self.create_overlay_texture(
-                plane.width as usize,
-                plane.height as usize,
-                &plane.rgba,
-            )?;
+        // Track the actual last reader, including captures. An in-flight
+        // command must keep its immutable pixels, even on a same-size update.
+        let last_draw = self.last_bitmap_draw.take();
+        let textures = self.overlay_bitmap_cache.prepare_with_update(
+            &overlay.frame.subtitle_planes,
+            |texture, plane| {
+                if last_draw
+                    .as_ref()
+                    .is_none_or(|buffer| buffer.status() != MTLCommandBufferStatus::Completed)
+                {
+                    return false;
+                }
+                Self::update_overlay_texture(texture, &plane.rgba);
+                true
+            },
+            |plane| {
+                let texture = Self::create_overlay_texture(
+                    &self.device,
+                    self.max_texture_dimension,
+                    plane.width as usize,
+                    plane.height as usize,
+                    &plane.rgba,
+                )?;
+                let bytes = texture.allocatedSize() as u64;
+                Ok((texture, bytes))
+            },
+        )?;
+        if !textures.is_empty() {
+            self.last_bitmap_draw = Some(command_buffer.clone());
+        }
+        for (plane, texture) in textures {
             let (x, y, width, height) = plane.scaled_rect(viewport_width, viewport_height);
             let uniforms = OverlayUniforms::from_plane(x, y, width, height, layout, target, edr);
             unsafe {
@@ -2036,8 +2000,13 @@ impl MetalRendererImpl {
         {
             return Ok(texture.clone());
         }
-        let texture =
-            self.create_overlay_texture(atlas.width as usize, atlas.height as usize, &atlas.rgba)?;
+        let texture = Self::create_overlay_texture(
+            &self.device,
+            self.max_texture_dimension,
+            atlas.width as usize,
+            atlas.height as usize,
+            &atlas.rgba,
+        )?;
         self.danmaku_color_atlas_cache = Some((atlas.version, texture.clone()));
         Ok(texture)
     }
@@ -2334,11 +2303,23 @@ impl MetalRendererImpl {
     }
 
     fn create_overlay_texture(
-        &self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        max_dimension: usize,
         width: usize,
         height: usize,
         rgba: &[u8],
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+        if width == 0
+            || height == 0
+            || width > max_dimension
+            || height > max_dimension
+            || width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(rgba.len())
+        {
+            return Err(PlayerError::Renderer(format!(
+                "invalid Metal RGBA overlay {width}x{height} ({} bytes, dimension limit {max_dimension})",
+                rgba.len()
+            )));
+        }
         let descriptor = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 MTLPixelFormat::RGBA8Unorm,
@@ -2349,12 +2330,19 @@ impl MetalRendererImpl {
         };
         descriptor.setUsage(MTLTextureUsage::ShaderRead);
         descriptor.setResourceOptions(MTLResourceOptions::StorageModeShared);
-        let texture = self
-            .device
+        let texture = device
             .newTextureWithDescriptor(&descriptor)
             .ok_or_else(|| {
                 PlayerError::Renderer("newTextureWithDescriptor returned nil".to_string())
             })?;
+        Self::update_overlay_texture(&texture, rgba);
+        Ok(texture)
+    }
+
+    fn update_overlay_texture(texture: &ProtocolObject<dyn MTLTexture>, rgba: &[u8]) {
+        let width = texture.width();
+        let height = texture.height();
+        debug_assert_eq!(rgba.len(), width * height * 4);
         let region = MTLRegion {
             origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
             size: objc2_metal::MTLSize {
@@ -2367,12 +2355,10 @@ impl MetalRendererImpl {
             texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
                 region,
                 0,
-                NonNull::new(rgba.as_ptr().cast::<c_void>().cast_mut())
-                    .expect("overlay rgba pointer is non-null"),
+                NonNull::from(rgba).cast::<c_void>(),
                 width * 4,
             );
         }
-        Ok(texture)
     }
 
     fn create_overlay_alpha_texture(
@@ -2549,12 +2535,24 @@ impl MetalRendererImpl {
         ))
     }
 
-    pub(super) fn upload_software_nv12(
+    pub(super) fn upload_software_biplanar(
         &self,
-        frame: &SoftwareNv12Upload<'_>,
+        frame: &SoftwareBiplanarUpload<'_>,
         full_range: bool,
     ) -> Result<ImportedVideoFrameResult> {
         let (width, height) = frame.dimensions();
+        let (format, luma_format, chroma_format) = match frame.format {
+            PlanarPixelFormat::Nv12 => (
+                ImportedVideoFormat::Nv12,
+                MTLPixelFormat::R8Unorm,
+                MTLPixelFormat::RG8Unorm,
+            ),
+            PlanarPixelFormat::P010 => (
+                ImportedVideoFormat::P010,
+                MTLPixelFormat::R16Unorm,
+                MTLPixelFormat::RG16Unorm,
+            ),
+        };
         let y = frame.luma();
         let (uv, uv_stride) = frame.chroma_parts();
         // The prepared view validated every source plane and finished UV
@@ -2565,26 +2563,21 @@ impl MetalRendererImpl {
                 self.create_video_plane_texture_from_ptr(
                     width,
                     height,
-                    MTLPixelFormat::R8Unorm,
+                    luma_format,
                     y.stride(),
                     y.as_ptr(),
                 )?,
                 self.create_video_plane_texture_from_ptr(
                     width.div_ceil(2),
                     height.div_ceil(2),
-                    MTLPixelFormat::RG8Unorm,
+                    chroma_format,
                     uv_stride,
                     uv,
                 )?,
             )
         };
         Ok(Self::planar_video_frame_result(
-            width,
-            height,
-            ImportedVideoFormat::Nv12,
-            full_range,
-            luma,
-            chroma,
+            width, height, format, full_range, luma, chroma,
         ))
     }
 
@@ -4534,8 +4527,17 @@ fragment float4 erika_video_fragment(
         ? float2(in.tex_coord.x * 0.5, in.tex_coord.y)
         : in.tex_coord;
     float2 alpha_coord = float2(0.5 + in.tex_coord.x * 0.5, in.tex_coord.y);
+    float2 chroma_coord = color_coord;
+    if (packed_alpha) {
+        // Clamp filtering to each half, accounting for chroma subsampling.
+        float y_half_texel = 0.5 / float(luma_texture.get_width());
+        float uv_half_texel = 0.5 / float(chroma_texture.get_width());
+        color_coord.x = min(color_coord.x, 0.5 - y_half_texel);
+        chroma_coord.x = min(chroma_coord.x, 0.5 - uv_half_texel);
+        alpha_coord.x = max(alpha_coord.x, 0.5 + y_half_texel);
+    }
     float y_sample = luma_texture.sample(video_sampler, color_coord).r;
-    float2 cbcr_sample = chroma_texture.sample(video_sampler, color_coord).rg;
+    float2 cbcr_sample = chroma_texture.sample(video_sampler, chroma_coord).rg;
 #ifdef ERIKA_NO_DOLBY_VISION
     const bool dovi_enabled = false;
 #else
@@ -4987,85 +4989,6 @@ mod tests {
     }
 
     #[test]
-    fn gamut_lut_key_tracks_only_static_pipeline_state() {
-        // Regression guard for the placeholder-LUT black frames: the cache may
-        // only be reused when the key equals the current frame's key, so the
-        // key must change for anything that changes the LUT (target black and
-        // peak, source/target primaries) and must not change for per-frame
-        // content brightness.
-        use super::{GamutLutKey, quantize_luma_pq};
-        use crate::renderer::pipeline::{SourceColorState, ToneMapConfig, VideoRenderPipeline};
-
-        let source = |peak_nits: f32| {
-            SourceColorState::new(ColorPrimaries::Bt2020, TransferFunction::Pq)
-                .nominal_peak_nits(peak_nits)
-        };
-        let sdr_target = TargetColorState::sdr_tone_map_target(ColorPrimaries::Bt709);
-        let key = |source: SourceColorState, target: TargetColorState| {
-            GamutLutKey::for_pipeline(&VideoRenderPipeline::new(source, target))
-        };
-
-        let base = key(source(1000.0), sdr_target);
-        // Dolby Vision L1 / measured brightness move `nominal_peak_nits` every
-        // frame; the LUT must not be regenerated for them.
-        assert_eq!(
-            base,
-            key(source(4000.0), sdr_target),
-            "a per-frame source peak must not invalidate the LUT"
-        );
-        // A different target peak (EDR headroom) changes the LUT's I axis.
-        let edr_target = TargetColorState {
-            primaries: ColorPrimaries::Bt709,
-            transfer: TransferFunction::Srgb,
-            peak_nits: 400.0,
-            reference_white_nits: 100.0,
-            edr_headroom: 4.0,
-        };
-        assert_ne!(
-            base,
-            key(source(1000.0), edr_target),
-            "a stale cache key must never match the current frame"
-        );
-        // So does the target black (`contrast_ratio`): 1000:1 vs 10000:1 on the
-        // same 203-nit target must not reuse the LUT.
-        let contrast_source = SourceColorState::new(ColorPrimaries::Bt2020, TransferFunction::Pq);
-        let target_black = |contrast_ratio: f32| VideoRenderPipeline {
-            tone_map: ToneMapConfig {
-                contrast_ratio,
-                ..ToneMapConfig::default()
-            },
-            ..VideoRenderPipeline::new(contrast_source, sdr_target)
-        };
-        assert_ne!(
-            GamutLutKey::for_pipeline(&target_black(0.0)),
-            GamutLutKey::for_pipeline(&target_black(10_000.0)),
-            "a different target black changes the LUT's I axis"
-        );
-        // Primaries on either side change the mapping.
-        assert_ne!(
-            base,
-            key(
-                source(1000.0),
-                TargetColorState::sdr_tone_map_target(ColorPrimaries::DisplayP3)
-            )
-        );
-        assert_ne!(
-            base,
-            key(
-                SourceColorState::new(ColorPrimaries::DisplayP3, TransferFunction::Pq),
-                sdr_target
-            )
-        );
-        // The luma quantization is monotonic and stable, and keeps sub-1-nit
-        // target blacks distinguishable.
-        assert_eq!(quantize_luma_pq(203.0), quantize_luma_pq(203.0));
-        assert!(quantize_luma_pq(203.0) < quantize_luma_pq(400.0));
-        assert!(quantize_luma_pq(0.1) < quantize_luma_pq(0.203));
-        assert_eq!(quantize_luma_pq(10_000.0), 65535);
-        assert_eq!(quantize_luma_pq(-1.0), 0);
-    }
-
-    #[test]
     fn video_shader_reconstructs_packed_alpha_as_premultiplied_output() {
         assert!(VIDEO_SHADER_SOURCE.contains("uniforms.video_alpha_mode == 1"));
         assert!(VIDEO_SHADER_SOURCE.contains("in.tex_coord.x * 0.5"));
@@ -5171,6 +5094,7 @@ mod tests {
             .expect("dual-atlas danmaku pipeline");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn reported_display_headroom_drives_output_mode_negotiation() {
         // The renderer negotiates on the render thread, where AppKit must not
@@ -5291,6 +5215,81 @@ mod tests {
         assert_eq!(at(14, 14), [255, 0, 0, 255]);
         assert!(at(18, 1)[0] > 0 && at(18, 1)[0] < at(28, 1)[0]);
         assert!(at(28, 1)[0] > 100 && at(28, 1)[3] == 255);
+    }
+
+    #[test]
+    fn bitmap_texture_reuse_preserves_moves_and_in_place_pixel_changes() {
+        use crate::ffmpeg::{PlanarFrame, PlanarPixelFormat};
+        use crate::overlay::{OverlayFrame, OverlayViewport};
+        use crate::renderer::metal::{
+            ImportedVideoFrame, MetalRendererConfig, OverlayRenderFrame, VideoRenderFrame,
+        };
+        use crate::renderer::pipeline::SourceColorState;
+        use crate::subtitle::SubtitleBitmapPlane;
+
+        if objc2_metal::MTLCreateSystemDefaultDevice().is_none() {
+            return;
+        }
+        let mut renderer = super::MetalRendererImpl::new(MetalRendererConfig::default()).unwrap();
+        let upload = renderer
+            .upload_planar_video_frame(
+                &PlanarFrame {
+                    format: PlanarPixelFormat::Nv12,
+                    width: 16,
+                    height: 8,
+                    luma: vec![0; 128],
+                    chroma: vec![128; 64],
+                },
+                true,
+            )
+            .unwrap();
+        let frame = ImportedVideoFrame {
+            info: upload.info,
+            source_color: SourceColorState::new(ColorPrimaries::Bt709, TransferFunction::Bt1886),
+            inner: Some(upload.textures),
+        };
+        let mut overlay = OverlayFrame {
+            pts: std::time::Duration::ZERO,
+            viewport: OverlayViewport::new(16, 8),
+            subtitle_planes: vec![SubtitleBitmapPlane::new(
+                0,
+                0,
+                4,
+                4,
+                [255, 0, 0, 255].repeat(16),
+            )],
+            subtitle_alpha_planes: vec![],
+            subtitle_changed: false,
+        };
+        let capture = |r: &mut super::MetalRendererImpl, o: &OverlayFrame| {
+            let image = r
+                .capture_video_frame_rgba(
+                    VideoRenderFrame::new(&frame),
+                    Some(OverlayRenderFrame::new(o)),
+                    None,
+                    16,
+                    8,
+                )
+                .unwrap();
+            let pixel = |x| <[u8; 4]>::try_from(&image[(16 + x) * 4..][..4]).unwrap();
+            (pixel(1usize), pixel(9usize))
+        };
+        let black = [0, 0, 0, 255];
+        let red = [255, 0, 0, 255];
+        assert_eq!(capture(&mut renderer, &overlay), (red, black));
+        let stats = renderer.resource_stats();
+        assert!(stats.overlay_atlas_bytes >= 64);
+        assert!(stats.renderer_tracked_bytes >= stats.overlay_atlas_bytes + 64);
+        overlay.subtitle_planes[0].x = 8;
+        assert_eq!(capture(&mut renderer, &overlay), (black, red));
+        overlay.subtitle_planes[0].rgba[(4 + 1) * 4 + 1] = 255;
+        assert_eq!(
+            capture(&mut renderer, &overlay),
+            (black, [255, 255, 0, 255])
+        );
+        overlay.subtitle_planes.clear();
+        assert_eq!(capture(&mut renderer, &overlay), (black, black));
+        assert_eq!(renderer.resource_stats().overlay_atlas_bytes, 0);
     }
 
     #[test]

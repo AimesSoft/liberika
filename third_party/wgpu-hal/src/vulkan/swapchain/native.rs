@@ -2,6 +2,8 @@
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::any::Any;
+#[cfg(target_os = "android")]
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use ash::{khr, vk};
 use parking_lot::{Mutex, MutexGuard};
@@ -17,6 +19,8 @@ pub(crate) struct NativeSurface {
     raw: vk::SurfaceKHR,
     functor: khr::surface::Instance,
     instance: Arc<InstanceShared>,
+    #[cfg(target_os = "android")]
+    android_hdr10: AtomicBool,
 }
 
 impl NativeSurface {
@@ -26,11 +30,52 @@ impl NativeSurface {
             raw,
             functor,
             instance: Arc::clone(&instance.shared),
+            #[cfg(target_os = "android")]
+            android_hdr10: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn enable_android_hdr10(&self) -> bool {
+        if !self
+            .instance
+            .extensions()
+            .contains(&ash::ext::swapchain_colorspace::NAME)
+        {
+            return false;
+        }
+        self.android_hdr10.store(true, Ordering::Release);
+        true
+    }
+
+    fn android_hdr10(&self) -> bool {
+        #[cfg(target_os = "android")]
+        return self.android_hdr10.load(Ordering::Acquire);
+        #[cfg(not(target_os = "android"))]
+        false
     }
 
     pub fn as_raw(&self) -> vk::SurfaceKHR {
         self.raw
+    }
+}
+
+// A wgpu format carries no color space. On an explicitly opted-in surface,
+// reserve RGB10A2 exclusively for the exact HDR10 WSI pair. Never expose
+// an SDR-only 10-bit format as a PQ-capable swapchain.
+fn map_surface_format(pair: vk::SurfaceFormatKHR, hdr10: bool) -> Option<wgt::TextureFormat> {
+    if hdr10 && pair.format == vk::Format::A2B10G10R10_UNORM_PACK32 {
+        return (pair.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT)
+            .then_some(wgt::TextureFormat::Rgb10a2Unorm);
+    }
+    conv::map_vk_surface_formats(pair)
+}
+
+fn surface_color_space(format: wgt::TextureFormat, hdr10: bool) -> vk::ColorSpaceKHR {
+    match format {
+        wgt::TextureFormat::Rgba16Float => vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT,
+        wgt::TextureFormat::Rgb10a2Unorm if hdr10 => vk::ColorSpaceKHR::HDR10_ST2084_EXT,
+        _ => vk::ColorSpaceKHR::SRGB_NONLINEAR,
     }
 }
 
@@ -130,9 +175,10 @@ impl Surface for NativeSurface {
             }
         };
 
+        let hdr10 = self.android_hdr10();
         let formats = raw_surface_formats
             .into_iter()
-            .filter_map(conv::map_vk_surface_formats)
+            .filter_map(|pair| map_surface_format(pair, hdr10))
             .collect();
         Some(crate::SurfaceCapabilities {
             formats,
@@ -165,13 +211,7 @@ impl Surface for NativeSurface {
             None => vk::SwapchainKHR::null(),
         };
 
-        let color_space = if config.format == wgt::TextureFormat::Rgba16Float {
-            // Enable wide color gamut mode
-            // Vulkan swapchain for Android only supports DISPLAY_P3_NONLINEAR_EXT and EXTENDED_SRGB_LINEAR_EXT
-            vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT
-        } else {
-            vk::ColorSpaceKHR::SRGB_NONLINEAR
-        };
+        let color_space = surface_color_space(config.format, self.android_hdr10());
 
         let original_format = device.shared.private_caps.map_texture_format(config.format);
         let mut raw_flags = vk::SwapchainCreateFlagsKHR::empty();
@@ -900,5 +940,47 @@ impl<'a> SwapchainSubmissionSemaphoreGuard for NativeSwapchainSubmissionSemaphor
         self.present_semaphores_guard
             .get_submit_signal_semaphore(device)
             .map(SemaphoreType::Binary)
+    }
+}
+
+#[cfg(test)]
+mod hdr10_tests {
+    use super::{map_surface_format, surface_color_space};
+    use ash::vk::{ColorSpaceKHR as Cs, Format as F, SurfaceFormatKHR};
+    use wgt::TextureFormat as Tf;
+
+    #[test]
+    fn only_the_opted_in_packed_hdr10_pair_is_exposed_as_pq() {
+        let map = |format, color_space, hdr10| {
+            map_surface_format(
+                SurfaceFormatKHR {
+                    format,
+                    color_space,
+                },
+                hdr10,
+            )
+        };
+        let rgb10 = F::A2B10G10R10_UNORM_PACK32;
+        let pq = Cs::HDR10_ST2084_EXT;
+        let sdr = Cs::SRGB_NONLINEAR;
+        assert_eq!(map(rgb10, pq, false), None);
+        assert_eq!(map(rgb10, sdr, false), Some(Tf::Rgb10a2Unorm));
+        assert_eq!(map(rgb10, sdr, true), None);
+        assert_eq!(map(rgb10, pq, true), Some(Tf::Rgb10a2Unorm));
+        assert_eq!(map(rgb10, Cs::DISPLAY_P3_NONLINEAR_EXT, true), None);
+        assert_eq!(map(F::A2R10G10B10_UNORM_PACK32, pq, true), None);
+        assert_eq!(map(F::R8G8B8A8_UNORM, pq, true), None);
+        for hdr10 in [false, true] {
+            assert_eq!(map(F::R8G8B8A8_UNORM, sdr, hdr10), Some(Tf::Rgba8Unorm));
+            assert_eq!(surface_color_space(Tf::Rgba8Unorm, hdr10), sdr);
+            assert_eq!(
+                surface_color_space(Tf::Rgba16Float, hdr10),
+                Cs::EXTENDED_SRGB_LINEAR_EXT
+            );
+            assert_eq!(
+                surface_color_space(Tf::Rgb10a2Unorm, hdr10),
+                if hdr10 { pq } else { sdr }
+            );
+        }
     }
 }

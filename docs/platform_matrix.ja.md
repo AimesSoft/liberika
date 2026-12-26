@@ -13,15 +13,15 @@
 | Android | 8 / API 26 | MediaCodec / ソフトウェア + wgpu | AAudio | 4 ABI；Flutter |
 | OpenHarmony | API 18 | AVCodec / ソフトウェア + wgpu | OHAudio | arm64；Flutter / ArkTS OHPM |
 | Linux（実験的） | glibc 2.35；system は FFmpeg 8 共有ライブラリも必要 | NVDEC / VA-API / ソフトウェア + wgpu | PulseAudio / pipewire-pulse | x64 / ARM64 × bundled / system；Rust / C ABI / Flutter |
-| ブラウザ | HTTPS / localhost、WebCodecs 動画・音声、OffscreenCanvas、WebGL2、Web Audio | WebCodecs + WebGL2 / Canvas | Web Audio | npm `@aimessoft/liberika-web`、Release アーカイブ、または JS / WASM ソースビルド |
+| ブラウザ | HTTPS / localhost、WebCodecs 動画・音声、OffscreenCanvas、WebGPU または WebGL2、Web Audio | WebCodecs + WebGPU / WebGL2 | Web Audio | npm `@aimessoft/liberika-web`、Release アーカイブ、または JS / WASM ソースビルド |
 
 ネイティブプラットフォームは C ABI Presenter を提供し、ブラウザは JavaScript / TypeScript の `Player` を使用します。ハードウェアデコードの可否はコーデック、デバイス、ドライバに依存し、ブラウザのコーデック設定は実行時に対応を確認します。
 
 ## ブラウザ再生
 
-FFmpeg WASM がコンテナを分離し、libass が MKV 内の ASS/SSA と添付フォントを使って字幕を描画し、Rust DFM エンジンが弾幕を描画します。字幕と弾幕は再生クロックと WebGL2 コンポジタを共有し、それぞれ 2 倍のスーパーサンプリングを使用できます。外部 ASS/SSA、SRT、WebVTT 字幕に対応します。サーバーは元ファイルを HTTP Range で提供します。
+音声と映像は WebCodecs がデコードします。FFmpeg WASM は MPEG-TS の Annex B H.264 / HEVC と ADTS AAC を読み取れます。WebGPU を優先し、使えない場合は WebGL2 で描画します。Rust DFM の弾幕と libass の字幕には個別に 2 倍のスーパーサンプリングを使えます。埋め込み ASS/SSA と添付フォント、SubRip、WebVTT、UTF-8 テキスト、MP4 時刻付きテキストと埋め込み PGS、DVD（VobSub）、DVB 字幕に対応します。外部字幕には ASS/SSA、SRT、WebVTT が使えます。大きなリモートファイルには HTTP Range が必要です。
 
-出力は SDR で、音声と動画は WebCodecs がデコードします。HDR/EDR、Dolby Vision、ArtCNN、ビットマップ字幕、内蔵非 ASS 字幕の変換は未移植です。要件、制限、ビルドとデプロイの詳細は [ブラウザガイド](web.md) を参照してください。
+出力は SDR です。WebGPU は ArtCNN、Anime4K、FSR 1.0 とカスタム超解像モデルに対応し、WebGL2 は元の解像度で描画します。ブラウザー版は HDR/EDR と Dolby Vision 処理に未対応です。コーデックの要件とシークの制限は[ブラウザーガイド](web.ja.md)を参照してください。
 
 ## 動画サーフェスと HDR
 
@@ -29,11 +29,11 @@ FFmpeg WASM がコンテナを分離し、libass が MKV 内の ASS/SSA と添�
 |---|---|---|
 | Apple | EDR 対応 CAMetalLayer | macOS の IOSurface / Metal テクスチャで Flutter のクリッピングとフィルタを利用可能 |
 | Windows | HDR10 対応 HWND / D3D11。透過動画には DirectComposition を利用可能 | 共有 D3D11 SDR テクスチャ。overlay ブレンドはネイティブレイヤーに切り替わる |
-| Android | SDR は TextureView。scRGB は SurfaceView、Vulkan、FP16 / data space のネゴシエーションを使用 | TextureView 互換パスは SDR |
+| Android | SDR は TextureView。直接合成の SurfaceView と Vulkan で [Auto HDR10 または FP16 scRGB](rendering.ja.md) に対応 | TextureView 互換パスは SDR |
 | OpenHarmony | OHNativeWindow、wgpu / AVCodec、OHNativeBuffer インポート | Flutter 外部テクスチャ |
 | Linux | X11 / Wayland。Wayland ではネイティブ動画レイヤーを利用可能 | RGBA SDR テクスチャは読み戻しが必要。ネイティブレイヤーは透明な Flutter UI の下に配置 |
 
-Android scRGB と Linux HDR には、それぞれのエンコーディングをサポートするサーフェスが必要です。`erika_presenter_get_output_status` で現在の出力、ヘッドルーム、フォールバック理由を確認できます。
+Android HDR10 / scRGB と Linux HDR には、それぞれのエンコーディングをサポートするサーフェスが必要です。`erika_presenter_get_output_status` で現在の出力、ヘッドルーム、フォールバック理由を確認できます。
 
 Linux VA-API → Vulkan の直接インポートと WSL GPU コピーパスは実験的です。テクスチャ合成、ハードウェアデコード、デコードフレームのゼロコピーは別のパスです。選択方法は [Linux ガイド](linux.ja.md) を参照してください。
 
@@ -71,4 +71,4 @@ Fallback を使います。
 
 ネイティブビルドは 7 プラットフォームを対象とします。Linux workflow は両 CPU・両モードをネイティブビルドし、Xvfb・Mesa・PulseAudio でソースと展開済み Release の再生を確認し、クリーンな Ubuntu 22.04 で実行依存と ABI 基準を検証します。Flutter consumer workflow は従来の 6 プラットフォームを確認し、Linux は `ERIKA_LIBRARY_DIR` による手動組み込みです。HDR 出力とプラットフォームのライフサイクルに関する実機検証は [検証記録](investigations/README.md) にあります。
 
-Web workflow は完全な WASM パッケージをビルドし、独立プレーヤーの回帰テストを実行します。Erika Web は macOS の Chrome 155.0.8059.85 で H.264/AAC/ASS・添付フォント付き MKV、VP9/Opus WebM、2,000 件の弾幕、リアルタイム設定、チャプター、スクリーンショット、プレーヤーのライフサイクルを検証しました。Safari 27.0.1 の HEVC Main 10 / Opus / ASS 再生と seek も手動検証済みです。[ブラウザーガイド](web.ja.md)を参照してください。Firefox は未検証です。
+Web workflow は完全な WASM パッケージをビルドし、独立プレーヤーの回帰テストを実行します。Erika Web は macOS の Chrome 155.0.8059.85 で H.264/AAC/ASS・添付フォント付き MKV、VP9/Opus WebM、2,000 件の弾幕、リアルタイム設定、チャプター、スクリーンショット、プレーヤーのライフサイクルを検証しました。Safari 27.0.1 の HEVC Main 10 / Opus / ASS 再生と seek も手動検証済みです。[ブラウザーガイド](web.ja.md)を参照してください。2026-12-25 に macOS の Chrome、Playwright Firefox、WebKit でそれぞれ WebGPU と WebGL2 の単体回帰テストが通りました。HEVC の検証は Chrome と WebKit のみです。

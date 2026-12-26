@@ -96,17 +96,15 @@ impl D3d11Renderer {
                 &target,
                 target_rect,
             )?;
-            state.draw_overlays(&overlays, &target, target_rect)?;
-            state.draw_danmaku(
-                &danmaku,
-                &target,
-                D3d11DrawRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: width as f32,
-                    height: height as f32,
-                },
-            )
+            let output_rect = D3d11DrawRect {
+                x: 0.0,
+                y: 0.0,
+                width: width as f32,
+                height: height as f32,
+            };
+            let subtitle_rect = self.subtitle_layout.select(target_rect, output_rect);
+            state.draw_overlays(&overlays, &target, subtitle_rect)?;
+            state.draw_danmaku(&danmaku, &target, output_rect)
         })();
         unsafe {
             state.context.OMSetRenderTargets(None, None);

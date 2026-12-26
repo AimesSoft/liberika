@@ -1,37 +1,22 @@
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use super::{AudioPushResult, AudioRingBufferStats, apply_volume_ramp, normalize_volume};
 
-const EMPTY_POSITION: u64 = u64::MAX;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PcmSpscPushResult {
-    pub start_position: u64,
     pub input_offset_frames: usize,
     pub accepted_frames: usize,
     pub dropped_frames: usize,
 }
 
-struct PcmSpscSlot {
-    version: AtomicU64,
-    position: AtomicU64,
-}
-
-impl PcmSpscSlot {
-    fn empty() -> Self {
-        Self {
-            version: AtomicU64::new(0),
-            position: AtomicU64::new(EMPTY_POSITION),
-        }
-    }
-}
-
 /// A bounded single-producer/single-consumer interleaved PCM ring.
 ///
-/// Storage is allocated once. The consumer path performs only atomic loads,
-/// sample copies, zero filling, and atomic counter updates. Slot
-/// versions prevent a producer-side drop-oldest overwrite from exposing a torn
-/// multi-channel frame to the realtime consumer.
+/// One control thread publishes (or clears) whole blocks. One audio callback
+/// copies at most two spans per read. Only the producer may evict unread
+/// frames, and always from the front. The consumer commits a copy by
+/// advancing the same monotonic read cursor and discards any prefix revoked
+/// during the copy. Atomic samples allow a racing overwrite without a data
+/// race, a lock, a retry loop or per-frame version tags.
 ///
 /// Samples are stored at source gain. Volume is applied on the consumer side
 /// as a per-callback linear ramp from the last applied gain to the current
@@ -40,7 +25,6 @@ impl PcmSpscSlot {
 pub(crate) struct PcmSpscRing {
     capacity_frames: usize,
     channels: usize,
-    slots: Box<[PcmSpscSlot]>,
     samples: Box<[AtomicU32]>,
     read_position: AtomicU64,
     write_position: AtomicU64,
@@ -62,19 +46,13 @@ impl PcmSpscRing {
             return None;
         }
         let sample_capacity = capacity_frames.checked_mul(channels)?;
-        let slots = (0..capacity_frames)
-            .map(|_| PcmSpscSlot::empty())
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let samples = (0..sample_capacity)
-            .map(|_| AtomicU32::new(0.0f32.to_bits()))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(sample_capacity).ok()?;
+        samples.resize_with(sample_capacity, || AtomicU32::new(0.0f32.to_bits()));
         Some(Self {
             capacity_frames,
             channels,
-            slots,
-            samples,
+            samples: samples.into_boxed_slice(),
             read_position: AtomicU64::new(0),
             write_position: AtomicU64::new(0),
             written_frames: AtomicU64::new(0),
@@ -92,6 +70,18 @@ impl PcmSpscRing {
 
     pub(crate) fn read_position(&self) -> u64 {
         self.read_position.load(Ordering::Acquire)
+    }
+
+    fn spans(&self, position: u64, frames: usize) -> (&[AtomicU32], &[AtomicU32]) {
+        debug_assert!(frames <= self.capacity_frames);
+        // Reduce before narrowing. At 48 kHz a u32 frame index wraps in <25 h.
+        let start = (position % self.capacity_frames as u64) as usize * self.channels;
+        let length = frames * self.channels;
+        let first = length.min(self.samples.len() - start);
+        (
+            &self.samples[start..start + first],
+            &self.samples[..length - first],
+        )
     }
 
     pub(crate) fn push_interleaved(
@@ -124,20 +114,17 @@ impl PcmSpscRing {
             candidate_frames.min(self.capacity_frames.saturating_sub(queued))
         };
 
-        for frame_index in 0..accepted_frames {
-            let position = write.saturating_add(frame_index as u64);
-            let slot_index = position as usize % self.capacity_frames;
-            let slot = &self.slots[slot_index];
-            slot.version.fetch_add(1, Ordering::AcqRel);
-            let input_frame = input_offset_frames + frame_index;
-            let input_base = input_frame * self.channels;
-            let output_base = slot_index * self.channels;
-            for channel in 0..self.channels {
-                self.samples[output_base + channel]
-                    .store(input[input_base + channel].to_bits(), Ordering::Relaxed);
-            }
-            slot.position.store(position, Ordering::Relaxed);
-            slot.version.fetch_add(1, Ordering::Release);
+        let (front, back) = self.spans(write, accepted_frames);
+        let input = &input[input_offset_frames * self.channels..];
+        // A slot is only reused after the read cursor has passed it. Publish
+        // that fact before any replacement sample, including after clear().
+        // Paired with the acquire fence following the consumer's loads.
+        fence(Ordering::Release);
+        for (slot, sample) in front.iter().zip(input) {
+            slot.store(sample.to_bits(), Ordering::Relaxed);
+        }
+        for (slot, sample) in back.iter().zip(&input[front.len()..]) {
+            slot.store(sample.to_bits(), Ordering::Relaxed);
         }
         self.write_position.store(
             write.saturating_add(accepted_frames as u64),
@@ -153,7 +140,6 @@ impl PcmSpscRing {
             .fetch_add(dropped_frames as u64, Ordering::Relaxed);
 
         PcmSpscPushResult {
-            start_position: write,
             input_offset_frames,
             accepted_frames,
             dropped_frames,
@@ -162,52 +148,45 @@ impl PcmSpscRing {
 
     pub(crate) fn read_interleaved(&self, output: &mut [f32]) -> usize {
         let requested_frames = output.len() / self.channels;
-        let requested_samples = requested_frames * self.channels;
-        output[requested_samples..].fill(0.0);
-
-        let read = self.read_position.load(Ordering::Acquire);
+        // Acquire the complete block before loading its samples.
         let write = self.write_position.load(Ordering::Acquire);
-        let available_frames = write.saturating_sub(read).min(self.capacity_frames as u64) as usize;
-        let candidate_frames = requested_frames.min(available_frames);
-        let mut valid_frames = 0usize;
+        let read = self.read_position.load(Ordering::Acquire);
+        let available = write.saturating_sub(read).min(self.capacity_frames as u64) as usize;
+        let frames = requested_frames.min(available);
+        let valid_frames = if frames == 0 {
+            0
+        } else {
+            let (front, back) = self.spans(read, frames);
+            for (sample, slot) in output.iter_mut().zip(front) {
+                *sample = f32::from_bits(slot.load(Ordering::Relaxed));
+            }
+            for (sample, slot) in output[front.len()..].iter_mut().zip(back) {
+                *sample = f32::from_bits(slot.load(Ordering::Relaxed));
+            }
 
-        for frame_index in 0..candidate_frames {
-            let position = read.saturating_add(frame_index as u64);
-            let slot_index = position as usize % self.capacity_frames;
-            let slot = &self.slots[slot_index];
-            let output_base = frame_index * self.channels;
-            let version_before = slot.version.load(Ordering::Acquire);
-            let position_before = slot.position.load(Ordering::Acquire);
-            if version_before & 1 != 0 || position_before != position {
-                output[output_base..output_base + self.channels].fill(0.0);
-                continue;
+            // If any load saw a replacement sample, fence-to-fence
+            // synchronization makes its producer's read-cursor advance
+            // happen before this fetch_max. The previous cursor tells us
+            // exactly which whole frames to discard, across both spans.
+            fence(Ordering::Acquire);
+            let prior = self
+                .read_position
+                .fetch_max(read.saturating_add(frames as u64), Ordering::AcqRel);
+            let revoked = prior.saturating_sub(read).min(frames as u64) as usize;
+            if revoked != 0 {
+                output.copy_within(revoked * self.channels..frames * self.channels, 0);
             }
-            let sample_base = slot_index * self.channels;
-            for channel in 0..self.channels {
-                output[output_base + channel] =
-                    f32::from_bits(self.samples[sample_base + channel].load(Ordering::Relaxed));
-            }
-            let version_after = slot.version.load(Ordering::Acquire);
-            let read_floor = self.read_position.load(Ordering::Acquire);
-            if version_before != version_after || version_after & 1 != 0 || read_floor > position {
-                output[output_base..output_base + self.channels].fill(0.0);
-            } else {
-                valid_frames += 1;
-            }
-        }
-        output[candidate_frames * self.channels..requested_samples].fill(0.0);
-        self.read_position.fetch_max(
-            read.saturating_add(candidate_frames as u64),
-            Ordering::AcqRel,
-        );
+            frames - revoked
+        };
+        output[valid_frames * self.channels..].fill(0.0);
 
         // Ramp from the previous callback's gain to the current target so a
         // control-thread volume step never lands as an audible discontinuity.
         let from = f32::from_bits(self.last_applied_volume.load(Ordering::Relaxed));
         let to = f32::from_bits(self.target_volume.load(Ordering::Relaxed));
-        // Only the leading `candidate_frames` carry ring data; the rest of the
+        // Only the leading `valid_frames` carry ring data; the rest of the
         // buffer was zero-filled above and must not consume ramp progress.
-        let reached = apply_volume_ramp(output, self.channels, from, to, candidate_frames);
+        let reached = apply_volume_ramp(output, self.channels, from, to, valid_frames);
         self.last_applied_volume
             .store(reached.to_bits(), Ordering::Relaxed);
 
@@ -221,7 +200,7 @@ impl PcmSpscRing {
 
     pub(crate) fn clear(&self) {
         let write = self.write_position.load(Ordering::Acquire);
-        self.read_position.store(write, Ordering::Release);
+        self.read_position.fetch_max(write, Ordering::AcqRel);
     }
 
     /// Publishes a new gain target for the consumer-side ramp. Queued samples
@@ -243,17 +222,24 @@ impl PcmSpscRing {
     }
 
     pub(crate) fn stats(&self) -> AudioRingBufferStats {
+        self.snapshot().1
+    }
+
+    pub(super) fn snapshot(&self) -> (u64, AudioRingBufferStats) {
         let write = self.write_position.load(Ordering::Acquire);
         let read = self.read_position.load(Ordering::Acquire).min(write);
         let queued_frames = write.saturating_sub(read).min(self.capacity_frames as u64) as usize;
-        AudioRingBufferStats {
-            queued_frames,
-            queued_samples: queued_frames.saturating_mul(self.channels),
-            written_frames: self.written_frames.load(Ordering::Relaxed),
-            read_frames: self.read_frames.load(Ordering::Relaxed),
-            dropped_frames: self.dropped_frames.load(Ordering::Relaxed),
-            underflow_frames: self.underflow_frames.load(Ordering::Relaxed),
-        }
+        (
+            read,
+            AudioRingBufferStats {
+                queued_frames,
+                queued_samples: queued_frames.saturating_mul(self.channels),
+                written_frames: self.written_frames.load(Ordering::Relaxed),
+                read_frames: self.read_frames.load(Ordering::Relaxed),
+                dropped_frames: self.dropped_frames.load(Ordering::Relaxed),
+                underflow_frames: self.underflow_frames.load(Ordering::Relaxed),
+            },
+        )
     }
 }
 
@@ -272,6 +258,120 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn oversized_and_partial_blocks_apply_one_policy_to_complete_frames() {
+        let ring = PcmSpscRing::new(3, 2).unwrap();
+        ring.push_interleaved(&[1.0, -1.0, 2.0, -2.0], true);
+        let pushed =
+            ring.push_interleaved(&[3.0, -3.0, 4.0, -4.0, 5.0, -5.0, 6.0, -6.0, 99.0], true);
+        assert_eq!(pushed.input_offset_frames, 1);
+        assert_eq!(pushed.dropped_frames, 3);
+        let mut output = [9.0; 5];
+        assert_eq!(ring.read_interleaved(&mut output), 2);
+        assert_eq!(output, [4.0, -4.0, 5.0, -5.0, 0.0]);
+        let pushed = ring.push_interleaved(&[7.0, -7.0, 8.0, -8.0, 9.0, -9.0, 10.0, -10.0], false);
+        assert_eq!(pushed.input_offset_frames, 0);
+        assert_eq!(pushed.accepted_frames, 2);
+        assert_eq!(pushed.dropped_frames, 2);
+        let mut output = [9.0; 8];
+        assert_eq!(ring.read_interleaved(&mut output), 3);
+        assert_eq!(output, [6.0, -6.0, 7.0, -7.0, 8.0, -8.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn positions_crossing_u32_and_the_end_of_the_ring_keep_their_order() {
+        let ring = PcmSpscRing::new(5, 1).unwrap();
+        let start = u64::from(u32::MAX) - 1;
+        ring.write_position.store(start, Ordering::Release);
+        ring.read_position.store(start, Ordering::Release);
+        ring.push_interleaved(&[1.0, 2.0], true);
+        ring.push_interleaved(&[3.0, 4.0, 5.0], true);
+        let mut output = [0.0; 5];
+        assert_eq!(ring.read_interleaved(&mut output), 5);
+        assert_eq!(output, [1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(ring.read_position(), start + 5);
+        assert!(PcmSpscRing::new(usize::MAX, 1).is_none());
+        assert!(PcmSpscRing::new(usize::MAX / 2, 4).is_none());
+    }
+
+    #[test]
+    fn concurrent_batch_overwrites_keep_whole_fresh_frames_and_account_each_once() {
+        const FRAMES: usize = 100_000;
+        const CHANNELS: usize = 6;
+        let ring = PcmSpscRing::new(41, CHANNELS).unwrap();
+        thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut block = [0.0; CHANNELS * 17];
+                for begin in (0..FRAMES).step_by(17) {
+                    let n = (FRAMES - begin).min(17) * CHANNELS;
+                    for (offset, sample) in block[..n].iter_mut().enumerate() {
+                        *sample = (begin * CHANNELS + offset + 1) as f32;
+                    }
+                    ring.push_interleaved(&block[..n], true);
+                }
+            });
+            let mut prev = 0;
+            let mut dst = [0.0; CHANNELS * 13 + 2];
+            while !writer.is_finished() || ring.stats().queued_frames > 0 {
+                let read = ring.read_interleaved(&mut dst);
+                let (audible, tail) = dst.split_at(read * CHANNELS);
+                assert!(tail.iter().all(|v| *v == 0.0));
+                for frame in audible.chunks_exact(CHANNELS) {
+                    let position = frame[0] as usize;
+                    assert!(position > prev);
+                    assert_eq!(position % CHANNELS, 1);
+                    for (channel, &sample) in frame.iter().enumerate() {
+                        assert_eq!(sample, (position + channel) as f32);
+                    }
+                    prev = position;
+                }
+                thread::yield_now();
+            }
+        });
+        let stats = ring.stats();
+        assert_eq!(stats.queued_frames, 0);
+        assert_eq!(stats.read_frames + stats.dropped_frames, FRAMES as u64);
+    }
+
+    #[test]
+    #[ignore = "measure preallocated mobile PCM callbacks and producer overflow"]
+    fn bench_mobile_spsc_callbacks() {
+        use std::{hint::black_box, time::Instant};
+        for (channels, frames, overflow, iterations) in [
+            (2, 128, false, 24_000),
+            (2, 480, false, 16_000),
+            (8, 480, false, 8_000),
+            (2, 1024, true, 2_000),
+            (6, 4800, true, 600),
+        ] {
+            let capacity = 12_000;
+            let ring = PcmSpscRing::new(capacity, channels).unwrap();
+            let warm = if overflow { capacity } else { frames + 17 };
+            ring.push_interleaved(&vec![0.0; warm * channels], true);
+            let src = vec![0.0; frames * channels];
+            let mut dst = vec![0.0; src.len()];
+            let start = Instant::now();
+            for _ in 0..iterations {
+                let written = ring.push_interleaved(black_box(&src), true);
+                assert_eq!(written.accepted_frames, frames);
+                if !overflow {
+                    assert_eq!(ring.read_interleaved(&mut dst), frames);
+                    black_box(&dst);
+                }
+            }
+            let elapsed = start.elapsed();
+            let stats = ring.stats();
+            assert_eq!(stats.underflow_frames, 0);
+            let total = stats.read_frames + stats.dropped_frames;
+            assert_eq!(total, (frames * iterations) as u64);
+            eprintln!(
+                "spsc channels={channels} frames={frames} overflow={overflow} samples={} ns={:.1}",
+                total * channels as u64,
+                elapsed.as_secs_f64() * 1e9 / iterations as f64
+            );
+        }
+    }
 
     #[test]
     fn ring_reads_interleaved_frames_and_zero_fills_underflow() {
@@ -334,11 +434,7 @@ mod tests {
     fn set_volume_leaves_queued_samples_untouched() {
         let ring = PcmSpscRing::new(2, 2).unwrap();
         ring.push_interleaved(&[1.0, -1.0, 0.5, -0.5], true);
-        let versions_before: Vec<u64> = ring
-            .slots
-            .iter()
-            .map(|slot| slot.version.load(Ordering::Acquire))
-            .collect();
+        let cursor_before = (ring.read_position(), ring.stats());
         let samples_before: Vec<u32> = ring
             .samples
             .iter()
@@ -347,17 +443,13 @@ mod tests {
 
         ring.set_volume(0.25);
 
-        let versions_after: Vec<u64> = ring
-            .slots
-            .iter()
-            .map(|slot| slot.version.load(Ordering::Acquire))
-            .collect();
+        let cursor_after = (ring.read_position(), ring.stats());
         let samples_after: Vec<u32> = ring
             .samples
             .iter()
             .map(|sample| sample.load(Ordering::Relaxed))
             .collect();
-        assert_eq!(versions_before, versions_after);
+        assert_eq!(cursor_before, cursor_after);
         assert_eq!(samples_before, samples_after);
         assert_eq!(
             f32::from_bits(ring.target_volume.load(Ordering::Relaxed)),

@@ -1,7 +1,14 @@
-#[cfg(all(feature = "wgpu", target_os = "android"))]
-pub(crate) mod android_vulkan;
+#[cfg(any(target_os = "windows", feature = "wgpu", test))]
+mod alpha_atlas;
 #[doc(hidden)]
 pub mod artcnn;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(target_vendor = "apple", target_os = "windows", test)
+))]
+mod bitmap_cache;
+#[cfg(any(target_vendor = "apple", target_os = "windows", feature = "wgpu", test))]
+mod build_worker;
 #[cfg(target_os = "windows")]
 pub mod d3d11;
 #[cfg(target_os = "windows")]
@@ -39,8 +46,6 @@ pub mod gamut;
 pub(crate) mod linux_vulkan;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod metal;
-#[cfg(all(feature = "wgpu", target_env = "ohos"))]
-pub(crate) mod ohos_vulkan;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod output;
 #[cfg(not(target_arch = "wasm32"))]
@@ -58,10 +63,14 @@ pub(crate) mod presentation;
 #[doc(hidden)]
 pub mod sr;
 pub mod upscaler_mode;
+#[cfg(any(target_os = "windows", target_vendor = "apple", feature = "wgpu", test))]
+mod video_cache;
 #[cfg(all(feature = "wgpu", target_os = "linux", not(target_env = "ohos")))]
 pub(crate) mod vulkan_dmabuf_export;
 #[cfg(all(feature = "wgpu", target_os = "linux", not(target_env = "ohos")))]
 pub(crate) mod vulkan_export;
+#[cfg(all(feature = "wgpu", any(target_os = "android", target_env = "ohos")))]
+pub(crate) mod vulkan_video;
 #[cfg(feature = "wgpu")]
 pub mod wgpu;
 #[cfg(feature = "wgpu")]

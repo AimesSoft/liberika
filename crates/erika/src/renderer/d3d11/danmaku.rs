@@ -68,7 +68,7 @@ impl D3d11DanmakuBatch {
         outline: D3d11OverlayTexture,
         target: TargetColorState,
     ) -> Result<Option<Self>> {
-        let batch = DanmakuBatch::new(&plan.items);
+        let mut batch = DanmakuBatch::new(&plan.items);
         if batch.instances.is_empty() {
             return Ok(None);
         }
@@ -84,10 +84,7 @@ impl D3d11DanmakuBatch {
             PlayerError::Renderer("d3d11: danmaku glyph texture exceeds device limits".into())
         })?;
         let bytes = unsafe {
-            std::slice::from_raw_parts(
-                texels.as_ptr().cast::<u8>(),
-                mem::size_of_val(texels.as_slice()),
-            )
+            std::slice::from_raw_parts(texels.as_ptr().cast::<u8>(), mem::size_of_val(texels))
         };
         let glyph_data = create_cpu_texture(
             state,

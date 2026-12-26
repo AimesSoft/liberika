@@ -109,6 +109,10 @@ struct VideoPage {
 
 `renderTick()` 返回 `ErikaNativeResponse`，用于诊断和获取帧状态。纯音频播放使用 `audioOnlyTick()`，无需渲染 surface。
 
+## 字幕位置
+
+从同一包导入 `ErikaSubtitleLayout`。调用 `player.setSubtitleLayout(ErikaSubtitleLayout.Output)` 让字幕使用包含黑边的整个输出区域。`ErikaSubtitleLayout.Picture` 恢复默认的画面内定位。
+
 ## HTTP 选项
 
 播放 HTTP(S) 时，`open` 接受请求头、预读窗口和回退缓存预算：

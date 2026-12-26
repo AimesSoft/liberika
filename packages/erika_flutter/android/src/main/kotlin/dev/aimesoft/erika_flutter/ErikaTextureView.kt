@@ -4,6 +4,7 @@ import android.annotation.TargetApi
 import android.content.Context
 import android.graphics.SurfaceTexture
 import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -55,6 +56,12 @@ internal class ErikaAndroidVideoView(
     private val hybridComposition = creationParams["composition"] == "hybrid"
     private val videoAlphaMode =
         (creationParams["videoAlphaMode"] as? Number)?.toInt() ?: 0
+    private val surfaceMode = if (!useHdrSurface) {
+        OUTPUT_MODE_SDR
+    } else {
+        (creationParams["outputMode"] as? Number)?.toInt() ?: OUTPUT_MODE_EXTENDED_LINEAR
+    }
+    private val usesLinearHeadroom = surfaceMode == OUTPUT_MODE_EXTENDED_LINEAR
     private val mainHandler = Handler(Looper.getMainLooper())
     private var outputSurface: Surface? = null
     private var ownsOutputSurface = false
@@ -83,12 +90,23 @@ internal class ErikaAndroidVideoView(
     private val surfaceRecoveryAttempts = AndroidSurfaceRecoveryAttemptTracker()
     private var surfaceRecoveryRunnable: Runnable? = null
     private var observedHdrDisplay: Display? = null
+    private var displayManager: DisplayManager? = null
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayManager != null && displayId == nativeView.display?.displayId) {
+                refreshHdrObservation()
+            }
+        }
+
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+    }
     private var hdrRatioListenerRegistered = false
     private var attachedDisplayId: Int? = null
     private var attachedDisplayHdrSupported: Boolean? = null
     private var lastPublishedHdrHeadroom: AndroidHdrHeadroomState? = null
     private val hdrRatioListener = Consumer<Display> {
-        mainHandler.post { refreshHdrHeadroomObservation() }
+        mainHandler.post { refreshHdrObservation() }
     }
     private val attachStateListener = object : View.OnAttachStateChangeListener {
         override fun onViewAttachedToWindow(view: View) {
@@ -101,20 +119,22 @@ internal class ErikaAndroidVideoView(
                     val attempt = attachIfReady(host)
                     handleImmediateAttempt(host, attempt)
                 }
-                refreshHdrHeadroomObservation()
+                refreshHdrObservation()
             }
         }
 
         override fun onViewDetachedFromWindow(view: View) {
-            stopHdrHeadroomObservation(publishUnknown = true)
+            stopHdrObservation(publishUnknown = true)
         }
     }
 
     internal val boundPlayerHost: AndroidPlayerHost?
         get() = boundHost
 
-    internal val isExtendedLinearSurface: Boolean
-        get() = useHdrSurface
+    internal fun isCompatibleWith(host: AndroidPlayerHost): Boolean =
+        surfaceMode == host.surfaceMode &&
+            useHdrSurface == (host.surfaceMode != OUTPUT_MODE_SDR) &&
+            videoAlphaMode == host.videoAlphaMode
 
     init {
         if (rawRequestedHdrHeadroom != null && rawRequestedHdrHeadroom != requestedHdrHeadroom) {
@@ -129,9 +149,13 @@ internal class ErikaAndroidVideoView(
             surfaceTextureListener = this@ErikaAndroidVideoView
         }
         surfaceView?.apply {
-            holder.setFormat(PixelFormat.RGBA_F16)
+            // Auto starts opaque. Vulkan chooses an 8-bit or HDR10 buffer
+            // when it configures each swapchain, including SDR fallback.
+            if (usesLinearHeadroom) {
+                holder.setFormat(PixelFormat.RGBA_F16)
+            }
             holder.addCallback(this@ErikaAndroidVideoView)
-            if (Build.VERSION.SDK_INT >= 35) {
+            if (usesLinearHeadroom && Build.VERSION.SDK_INT >= 35) {
                 runCatching { setDesiredHdrHeadroom(requestedHdrHeadroom) }
                     .onFailure { error ->
                         Log.w(
@@ -167,7 +191,7 @@ internal class ErikaAndroidVideoView(
         if (disposed) {
             return
         }
-        stopHdrHeadroomObservation(publishUnknown = false)
+        stopHdrObservation(publishUnknown = false)
         cancelSurfaceRecovery()
         disposed = true
         failPendingBind(
@@ -228,7 +252,7 @@ internal class ErikaAndroidVideoView(
         cancelSurfaceRecovery()
         val attempt = attachIfReady(host)
         handleImmediateAttempt(host, attempt)
-        refreshHdrHeadroomObservation()
+        refreshHdrObservation()
         plugin.onPlayerRenderStateChanged()
         return attempt.response
     }
@@ -275,7 +299,7 @@ internal class ErikaAndroidVideoView(
             )
         }
         unbindRequested = true
-        stopHdrHeadroomObservation(publishUnknown = true)
+        stopHdrObservation(publishUnknown = true)
         cancelSurfaceRecovery()
         if (!androidUnbindNeedsNewSurfaceDetach(lifecycleDetachPending)) {
             // The already queued lifecycle detach owns this unbind. Its real
@@ -320,7 +344,7 @@ internal class ErikaAndroidVideoView(
             return unbind(host)
         }
         unbindRequested = false
-        stopHdrHeadroomObservation(publishUnknown = true)
+        stopHdrObservation(publishUnknown = true)
         cancelSurfaceRecovery()
         val response = detachNativeSurface(host)
         reportImmediateSurfaceAttempt(host, SurfaceAttempt("detachSurface", response))
@@ -342,7 +366,7 @@ internal class ErikaAndroidVideoView(
         // The detach queued below owns the lifecycle transition. Avoid a synchronous
         // setOutputHeadroom JNI call on the UI thread while the presenter may still be
         // finishing an in-flight frame.
-        stopHdrHeadroomObservation(publishUnknown = false)
+        stopHdrObservation(publishUnknown = false)
         cancelSurfaceRecovery()
         if (
             androidShouldRetainSurfaceDuringActivityStop(
@@ -431,7 +455,7 @@ internal class ErikaAndroidVideoView(
         cancelSurfaceRecovery()
         val attempt = attachIfReady(host)
         handleImmediateAttempt(host, attempt)
-        refreshHdrHeadroomObservation()
+        refreshHdrObservation()
         plugin.onPlayerRenderStateChanged()
         return attempt.response
     }
@@ -588,7 +612,7 @@ internal class ErikaAndroidVideoView(
             val attempt = attachIfReady(currentHost)
             handleImmediateAttempt(currentHost, attempt)
         }
-        refreshHdrHeadroomObservation()
+        refreshHdrObservation()
         plugin.onPlayerRenderStateChanged()
     }
 
@@ -617,13 +641,13 @@ internal class ErikaAndroidVideoView(
             val attempt = attachIfReady(host)
             handleImmediateAttempt(host, attempt)
         }
-        refreshHdrHeadroomObservation()
+        refreshHdrObservation()
         plugin.onPlayerRenderStateChanged()
     }
 
     private fun onNativeSurfaceDestroyed(surfaceTexture: SurfaceTexture?): Boolean {
         advanceSurfaceBindingGeneration(boundHost)
-        stopHdrHeadroomObservation(publishUnknown = true)
+        stopHdrObservation(publishUnknown = true)
         cancelSurfaceRecovery()
         val host = boundHost
         val response = host?.let { host ->
@@ -700,7 +724,8 @@ internal class ErikaAndroidVideoView(
         val displayHdrSupported = display?.let(::displaySupportsHdr) == true
         val directComposition = useHdrSurface && hybridComposition
         val outputCapability = androidOutputCapabilityDecision(
-            extendedLinearRequested = useHdrSurface,
+            hdrRequested = useHdrSurface,
+            requiresOpaqueFallback = host.requestedOutputMode == OUTPUT_MODE_AUTO && videoAlphaMode != 0,
             sdkInt = Build.VERSION.SDK_INT,
             displayHdrSupported = displayHdrSupported,
             directComposition = directComposition,
@@ -708,8 +733,8 @@ internal class ErikaAndroidVideoView(
         Log.i(
             TAG,
             "surfaceOutputCapability playerId=${host.handle} viewId=$viewId " +
-                "requestedExtendedLinear=$useHdrSurface " +
-                "eligible=${outputCapability.extendedLinearEligible} " +
+                "requestedMode=${host.requestedOutputMode} surfaceMode=$surfaceMode " +
+                "eligible=${outputCapability.signalEligible} " +
                 "directComposition=$directComposition sdk=${Build.VERSION.SDK_INT} " +
                 "requestedHeadroom=$requestedHdrHeadroom " +
                 "fallbackReason=${androidOutputFallbackReasonLabel(outputCapability.fallbackReason)}" +
@@ -725,7 +750,7 @@ internal class ErikaAndroidVideoView(
             metrics.width,
             metrics.height,
             metrics.scale,
-            outputCapability.extendedLinearEligible,
+            outputCapability.signalEligible,
             directComposition,
             requestedHdrHeadroom,
             outputCapability.fallbackReason,
@@ -750,9 +775,9 @@ internal class ErikaAndroidVideoView(
                     return@post
                 }
                 if (response.ok) {
-                    finishSurfaceRecovery(host, "attachSurface")
                     attachedDisplayId = display?.displayId
                     attachedDisplayHdrSupported = displayHdrSupported
+                    finishSurfaceRecovery(host, "attachSurface")
                     val latestMetrics = surfaceMetrics(pixelWidth(), pixelHeight())
                     if (boundHost === host && latestMetrics != metrics) {
                         handleImmediateAttempt(host, resizeNativeSurface(host, latestMetrics))
@@ -771,6 +796,7 @@ internal class ErikaAndroidVideoView(
                             startSurfaceRecovery(host, "detachSurface", detach)
                         }
                     }
+                    response.ok && boundHost === host -> refreshHdrObservation()
                 }
                 plugin.onPlayerRenderStateChanged()
             }
@@ -814,12 +840,20 @@ internal class ErikaAndroidVideoView(
         plugin.onPlayerRenderStateChanged()
     }
 
+    @Suppress("DEPRECATION")
     private fun displaySupportsHdr(display: Display): Boolean {
         // Display.isHdr is derived from getHdrCapabilities(), so it respects
         // user-disabled HDR output types. Display.Mode.supportedHdrTypes is
         // only the raw hardware list and can incorrectly keep FP16 output
         // eligible after the user disables every HDR type.
-        return runCatching { display.isHdr }
+        if (!useHdrSurface) return false
+        return runCatching {
+            androidDisplaySupportsSignal(
+                surfaceMode,
+                display.isHdr,
+                if (surfaceMode == OUTPUT_MODE_AUTO) display.hdrCapabilities?.supportedHdrTypes else null,
+            )
+        }
             .onFailure { error ->
                 Log.w(
                     TAG,
@@ -831,27 +865,40 @@ internal class ErikaAndroidVideoView(
             .getOrDefault(false)
     }
 
-    private fun refreshHdrHeadroomObservation() {
+    private fun refreshHdrObservation() {
         if (
             !useHdrSurface ||
-            Build.VERSION.SDK_INT < 34 ||
+            Build.VERSION.SDK_INT < 28 ||
             disposed ||
+            lifecycleSurfaceSuspended ||
+            outputSurface == null ||
             unbindRequested ||
             disposeRequested ||
             !plugin.isActivityActive ||
             !nativeView.isAttachedToWindow
         ) {
-            stopHdrHeadroomObservation(publishUnknown = true)
+            stopHdrObservation(publishUnknown = true)
             return
         }
         val host = boundHost ?: run {
-            stopHdrHeadroomObservation(publishUnknown = false)
+            stopHdrObservation(publishUnknown = false)
             return
         }
         val display = nativeView.display ?: run {
-            stopHdrHeadroomObservation(publishUnknown = true)
+            stopHdrObservation(publishUnknown = true)
             return
         }
+        // Display capability changes (e.g. user disables HDR10) need a new
+        // surface negotiation even on API 28–33, which have no ratio listener.
+        if (displayManager == null) {
+            val manager = nativeView.context.getSystemService(DisplayManager::class.java)
+            if (manager != null) {
+                runCatching { manager.registerDisplayListener(displayListener, mainHandler) }
+                    .onSuccess { displayManager = manager }
+                    .onFailure { Log.w(TAG, "registerDisplayListener failed viewId=$viewId", it) }
+            }
+        }
+        if (nativeAttachPending || nativeDetachPending || !host.surfaceAttached) return
         val displayHdrSupported = displaySupportsHdr(display)
         val displayCapabilityChanged = host.surfaceAttached &&
             (attachedDisplayId != display.displayId ||
@@ -864,7 +911,7 @@ internal class ErikaAndroidVideoView(
                     "oldHdr=$attachedDisplayHdrSupported newHdr=$displayHdrSupported " +
                     "action=detach_and_reattach",
             )
-            stopHdrHeadroomObservation(publishUnknown = false)
+            stopHdrObservation(publishUnknown = false)
             val detachResponse = detachNativeSurface(host)
             reportImmediateSurfaceAttempt(
                 host,
@@ -881,8 +928,10 @@ internal class ErikaAndroidVideoView(
             }
         }
 
+        if (!usesLinearHeadroom || Build.VERSION.SDK_INT < 34) return
+
         if (observedHdrDisplay !== display) {
-            stopHdrHeadroomObservation(publishUnknown = false)
+            stopHdrRatioObservation()
             observedHdrDisplay = display
         }
         val ratioAvailable = runCatching { display.isHdrSdrRatioAvailable }
@@ -912,7 +961,7 @@ internal class ErikaAndroidVideoView(
                 )
             }
         } else if (!ratioAvailable && hdrRatioListenerRegistered) {
-            stopHdrHeadroomObservation(publishUnknown = false)
+            stopHdrRatioObservation()
             observedHdrDisplay = display
         }
         publishHdrHeadroom(host, display, ratioAvailable)
@@ -972,7 +1021,7 @@ internal class ErikaAndroidVideoView(
         }
     }
 
-    private fun stopHdrHeadroomObservation(publishUnknown: Boolean) {
+    private fun stopHdrRatioObservation() {
         val display = observedHdrDisplay
         if (Build.VERSION.SDK_INT >= 34 && hdrRatioListenerRegistered && display != null) {
             runCatching { display.unregisterHdrSdrRatioChangedListener(hdrRatioListener) }
@@ -987,7 +1036,16 @@ internal class ErikaAndroidVideoView(
         }
         hdrRatioListenerRegistered = false
         observedHdrDisplay = null
-        if (publishUnknown && useHdrSurface) {
+    }
+
+    private fun stopHdrObservation(publishUnknown: Boolean) {
+        displayManager?.let { manager ->
+            runCatching { manager.unregisterDisplayListener(displayListener) }
+                .onFailure { Log.w(TAG, "unregisterDisplayListener failed viewId=$viewId", it) }
+            displayManager = null
+        }
+        stopHdrRatioObservation()
+        if (publishUnknown && usesLinearHeadroom) {
             boundHost?.let { host ->
                 val unknown = AndroidHdrHeadroomState(1f, false)
                 if (lastPublishedHdrHeadroom == unknown) {
@@ -1402,7 +1460,7 @@ internal class ErikaAndroidVideoView(
                 unbindRequested = unbindRequested,
             )
         ) {
-            refreshHdrHeadroomObservation()
+            refreshHdrObservation()
         }
     }
 
@@ -1411,7 +1469,7 @@ internal class ErikaAndroidVideoView(
             return
         }
         val deferredBind = takePendingBind()
-        stopHdrHeadroomObservation(publishUnknown = false)
+        stopHdrObservation(publishUnknown = false)
         cancelSurfaceRecovery()
         nativeDetachRetryPending = false
         if (host.attachedView === this) {

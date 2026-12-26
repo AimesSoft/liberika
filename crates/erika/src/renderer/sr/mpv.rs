@@ -927,7 +927,7 @@ vec4 hook() {
             return;
         };
         let directory = std::path::PathBuf::from(directory);
-        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/anime4k");
+        let assets = crate::test_manifest_dir().join("assets/anime4k");
         std::fs::create_dir_all(&assets).unwrap();
         for (file, asset) in super::super::catalog::ANIME4K_SOURCES {
             let source = std::fs::read_to_string(directory.join(file)).unwrap();

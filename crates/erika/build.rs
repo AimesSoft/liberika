@@ -42,10 +42,23 @@ fn main() {
         println!("cargo:rustc-cfg=erika_shared_ffmpeg");
     }
     println!("cargo:rerun-if-changed=src/ffmpeg_log_bridge.c");
+    println!("cargo:rerun-if-changed=src/ffmpeg/transport.c");
+    println!("cargo:rerun-if-changed=src/ffmpeg/transport.h");
+    let ffmpeg_includes = if use_system_libraries("ERIKA_FFMPEG_DIR") {
+        pkg_config::Config::new()
+            .cargo_metadata(false)
+            .probe("libavformat")
+            .expect("Erika requires FFmpeg development headers")
+            .include_paths
+    } else {
+        vec![ffmpeg_dist_dir().join("include")]
+    };
     cc::Build::new()
+        .includes(&ffmpeg_includes)
         .file("src/ffmpeg_log_bridge.c")
+        .file("src/ffmpeg/transport.c")
         .warnings(true)
-        .compile("erika_ffmpeg_log_bridge");
+        .compile("erika_ffmpeg_bridge");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").ok();
     if target_os.as_deref() == Some("linux")
@@ -61,15 +74,7 @@ fn main() {
             .warnings(true)
             .compile("erika_linux_pulse");
         if env::var_os("CARGO_FEATURE_WGPU").is_some() {
-            let avutil_includes = if use_system_libraries("ERIKA_FFMPEG_DIR") {
-                pkg_config::Config::new()
-                    .cargo_metadata(false)
-                    .probe("libavutil")
-                    .expect("Linux GPU interop requires FFmpeg 8 development headers")
-                    .include_paths
-            } else {
-                vec![ffmpeg_dist_dir().join("include")]
-            };
+            let avutil_includes = ffmpeg_includes;
             let vulkan = pkg_config::Config::new()
                 .cargo_metadata(false)
                 .probe("vulkan")

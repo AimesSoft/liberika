@@ -53,7 +53,8 @@ use crate::renderer::d3d11_sr::{D3d11Fsr1, UpscaledLuma};
 use crate::renderer::d3d11_sr_select::{D3d11Upscaler, SrAccelerator};
 use crate::renderer::d3d11_vsr::{D3d11VideoSuperResolution, VsrColorSpace, VsrMatrix, VsrOutput};
 use crate::renderer::gamut::{
-    GamutLut, GamutLutJob, GamutLutParams, LUT_SIZE_C, LUT_SIZE_H, LUT_SIZE_I, pack_rgba16f,
+    GamutLutParams, LUT_SIZE_C, LUT_SIZE_H, LUT_SIZE_I,
+    texture::{Packing, TextureCache},
 };
 use crate::renderer::metal::{MetalRendererConfig, VideoAlphaMode};
 use crate::renderer::output::{
@@ -740,6 +741,19 @@ float4 ps_main(VsOut input) : SV_Target {
     float2 alpha_coord = float2(0.5 + input.texcoord.x * 0.5, input.texcoord.y);
     float2 luma_coord = color_coord * texture_scales.xy;
     float2 chroma_coord = color_coord * texture_scales.zw;
+    alpha_coord *= texture_scales.xy;
+    if (packed_alpha) {
+        // Only the visible part of a padded decode texture is split in half.
+        uint y_width, y_height, uv_width, uv_height;
+        lumaTex.GetDimensions(y_width, y_height);
+        chromaTex.GetDimensions(uv_width, uv_height);
+        float y_half_texel = 0.5 / float(y_width);
+        float uv_half_texel = 0.5 / float(uv_width);
+        luma_coord.x = min(luma_coord.x, texture_scales.x * 0.5 - y_half_texel);
+        chroma_coord.x = min(chroma_coord.x, texture_scales.z * 0.5 - uv_half_texel);
+        alpha_coord.x = clamp(alpha_coord.x, texture_scales.x * 0.5 + y_half_texel,
+                              texture_scales.x - y_half_texel);
+    }
     float y_sample = base_input_mode == 2u
         ? sample_packed_luma(luma_coord)
         : lumaTex.Sample(videoSampler, luma_coord).r;
@@ -781,7 +795,7 @@ float4 ps_main(VsOut input) : SV_Target {
     if (packed_alpha) {
         float alpha_sample = lumaTex.Sample(
             videoSampler,
-            alpha_coord * texture_scales.xy
+            alpha_coord
         ).r;
         float unused_y;
         float2 unused_cbcr;
@@ -1400,6 +1414,17 @@ enum D3d11SoftwareScratch {
     },
 }
 
+impl D3d11SoftwareScratch {
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Packed(frame) => frame.luma.capacity() as u64 + frame.chroma.capacity() as u64,
+            Self::Yuv420pChroma { bytes, .. } | Self::P010Chroma { bytes, .. } => {
+                bytes.capacity() as u64
+            }
+        }
+    }
+}
+
 enum D3d11SoftwareLuma<'a> {
     Packed(&'a [u8]),
     Borrowed(D3d11BorrowedLuma<'a>),
@@ -1518,13 +1543,16 @@ pub struct D3d11Renderer {
     surface: Option<AttachedSurface>,
     current_video: Option<ImportedVideoFrame>,
     software_scratch: Option<D3d11SoftwareScratch>,
+    software_scaler: crate::ffmpeg::SoftwareScaler,
     /// Signalled once the GPU finished the last draw that read
     /// `current_video` into a compositor-owned surface; `None` until a draw.
     current_video_fence: Option<ID3D11Query>,
     /// `MetalRendererConfig::compositor_handoff_timeout`.
     handoff_timeout: Duration,
     presented_scene: Option<PresentedScene>,
+    subtitle_bitmap_cache: crate::renderer::bitmap_cache::BitmapCache<D3d11OverlayTexture>,
     subtitle_alpha_cache: Option<D3d11SubtitleAlphaCache>,
+    subtitle_layout: crate::core::SubtitleLayout,
     danmaku_atlas_cache: Option<D3d11DanmakuAtlasCache>,
     danmaku_picture_cache: Option<(u64, D3d11OverlayTexture)>,
     requested_output_mode: crate::renderer::output::OutputMode,
@@ -1544,12 +1572,7 @@ pub struct D3d11Renderer {
     scene_upscaler_status: LumaUpscalerBackendStatus,
     next_frame_token: u64,
     hdr10_output_unavailable: bool,
-    /// Cached perceptual gamut LUT (3D RGBA16F SRV), keyed the same way as
-    /// the wgpu/Metal caches: (source, target, target black PQ, target peak PQ).
-    gamut_lut: Option<(u32, u32, u32, u32, ID3D11ShaderResourceView)>,
-    /// Background generation for a cache miss; the fast `gamut_compress`
-    /// path renders until the LUT lands.
-    gamut_lut_job: Option<GamutLutJob>,
+    gamut_lut: TextureCache<ID3D11ShaderResourceView>,
     composition_blended: bool,
     stats: D3d11RendererStats,
 }
@@ -1599,10 +1622,13 @@ impl D3d11Renderer {
             surface: None,
             current_video: None,
             software_scratch: None,
+            software_scaler: Default::default(),
             current_video_fence: None,
             handoff_timeout: config.compositor_handoff_timeout,
             presented_scene: None,
+            subtitle_bitmap_cache: Default::default(),
             subtitle_alpha_cache: None,
+            subtitle_layout: Default::default(),
             danmaku_atlas_cache: None,
             danmaku_picture_cache: None,
             requested_output_mode: config.output_mode,
@@ -1619,8 +1645,7 @@ impl D3d11Renderer {
             scene_upscaler_status: LumaUpscalerBackendStatus::Off,
             next_frame_token: 0,
             hdr10_output_unavailable: false,
-            gamut_lut: None,
-            gamut_lut_job: None,
+            gamut_lut: TextureCache::default(),
             composition_blended: false,
             stats: D3d11RendererStats::default(),
         })
@@ -1764,6 +1789,7 @@ impl D3d11Renderer {
         let context = unsafe { frame_device.GetImmediateContext() }
             .map_err(|error| d3d_error("ID3D11Device::GetImmediateContext", error))?;
         self.retire_current_video()?;
+        self.subtitle_bitmap_cache.clear();
         self.subtitle_alpha_cache = None;
         self.danmaku_atlas_cache = None;
         self.danmaku_picture_cache = None;
@@ -1794,6 +1820,7 @@ impl D3d11Renderer {
         self.tone_map_cache = Default::default();
         self.current_video = None;
         self.current_video_fence = None;
+        self.subtitle_bitmap_cache.clear();
         self.subtitle_alpha_cache = None;
         self.danmaku_atlas_cache = None;
         self.danmaku_picture_cache = None;
@@ -1989,11 +2016,9 @@ impl D3d11Renderer {
                 surface.output_texture = None;
             }
         }
-        // The cached LUT SRV belongs to the previous device, and D3D11 cannot
-        // bind a resource across devices. Drop it even when the key is
-        // unchanged: the CPU-side `gamut_lut_job` only holds parameters, so a
-        // later frame regenerates the texture on the new device and reuses it.
-        self.gamut_lut = None;
+        // Re-upload the shared CPU bytes. An SRV is device-specific.
+        self.gamut_lut = TextureCache::default();
+        self.subtitle_bitmap_cache.clear();
         self.subtitle_alpha_cache = None;
         self.state = Some(state);
         self.recreate_surface_targets()?;
@@ -2361,6 +2386,7 @@ impl D3d11Renderer {
             Some((upload, luma))
         });
         if let Some((upload, luma)) = borrowed {
+            self.software_scaler.clear();
             if let Some(state) = self.state.as_mut() {
                 state.p010_chroma_staging = None;
             }
@@ -2408,6 +2434,7 @@ impl D3d11Renderer {
             return result;
         }
         if self.try_upload_software_p010(frame)? {
+            self.software_scaler.clear();
             return Ok(());
         }
         let (mut planar, previous_chroma) = match self.software_scratch.take() {
@@ -2426,6 +2453,7 @@ impl D3d11Renderer {
         let converted = frame
             .frame
             .decoded_frame()
+            .and_then(|decoded| self.software_scaler.prepare(decoded))
             .and_then(|decoded| decoded.write_planar_frame(&mut planar));
         if converted.is_none() {
             self.software_scratch = previous_chroma.or(Some(D3d11SoftwareScratch::Packed(planar)));
@@ -2577,14 +2605,6 @@ impl D3d11Renderer {
             .target_color()
     }
 
-    #[cfg(test)]
-    fn prepare_overlay_draws(
-        &mut self,
-        frame: Option<&OverlayFrame>,
-    ) -> Result<Vec<D3d11OverlayDraw>> {
-        self.prepare_overlay_draws_shared(frame, None)
-    }
-
     fn prepare_overlay_draws_shared(
         &mut self,
         frame: Option<&OverlayFrame>,
@@ -2600,10 +2620,12 @@ impl D3d11Renderer {
         target: TargetColorState,
     ) -> Result<Vec<D3d11OverlayDraw>> {
         let Some(frame) = frame else {
+            self.subtitle_bitmap_cache.clear();
             self.subtitle_alpha_cache = None;
             return Ok(Vec::new());
         };
         if frame.is_empty() {
+            self.subtitle_bitmap_cache.clear();
             self.subtitle_alpha_cache = None;
             return Ok(Vec::new());
         }
@@ -2618,30 +2640,23 @@ impl D3d11Renderer {
         let viewport_h = frame.viewport.height;
         let mut draws = Vec::new();
 
-        for plane in &frame.subtitle_planes {
-            if plane.width == 0 || plane.height == 0 {
-                continue;
-            }
-            let expected = plane.width as usize * plane.height as usize * 4;
-            if plane.rgba.len() != expected {
-                return Err(PlayerError::Renderer(format!(
-                    "d3d11: overlay subtitle plane has {} bytes, expected {expected} for {}x{} RGBA",
-                    plane.rgba.len(),
-                    plane.width,
-                    plane.height
-                )));
-            }
-            let texture = {
-                let state = self.state.as_ref().expect("device ensured");
-                create_cpu_texture(
+        let state = self.state.as_ref().ok_or_else(|| {
+            PlayerError::Renderer("D3D11 device unavailable for bitmap subtitles".into())
+        })?;
+        let textures = self
+            .subtitle_bitmap_cache
+            .prepare(&frame.subtitle_planes, |plane| {
+                let texture = create_cpu_texture(
                     state,
                     plane.width,
                     plane.height,
                     DXGI_FORMAT_R8G8B8A8_UNORM,
                     &plane.rgba,
                     plane.width * 4,
-                )?
-            };
+                )?;
+                Ok((texture, plane.rgba.len() as u64))
+            })?;
+        for (plane, texture) in textures {
             let (x, y, width, height) = plane.scaled_rect(viewport_w, viewport_h);
             draws.push(D3d11OverlayDraw {
                 texture,
@@ -2856,19 +2871,6 @@ impl D3d11Renderer {
         self.append_alpha_pages_shared(frame, owner, viewport_w, viewport_h, target, draws, limit)
     }
 
-    #[cfg(test)]
-    fn append_alpha_pages(
-        &mut self,
-        frame: &OverlayFrame,
-        viewport_w: u32,
-        viewport_h: u32,
-        target: TargetColorState,
-        draws: &mut Vec<D3d11OverlayDraw>,
-        limit: u32,
-    ) -> Result<()> {
-        self.append_alpha_pages_shared(frame, None, viewport_w, viewport_h, target, draws, limit)
-    }
-
     fn append_alpha_pages_shared(
         &mut self,
         frame: &OverlayFrame,
@@ -3006,46 +3008,21 @@ impl D3d11Renderer {
         &mut self,
         uniforms: &VideoUniforms,
     ) -> Result<Option<ID3D11ShaderResourceView>> {
-        if uniforms.gamut_lut_enabled == 0 {
-            return Ok(None);
-        }
-        let packed = uniforms._gamut_primaries;
-        let source = packed >> 8;
-        let target = packed & 0xff;
-        // The LUT's I axis spans [target black, target peak] in PQ codes;
-        // either endpoint changing invalidates the cached LUT.
-        let black_pq = d3d_quantize_luma_pq(uniforms.tone_map_extra[2]);
-        let peak_pq = d3d_quantize_luma_pq(uniforms.nits[1]);
-        if let Some((s, t, b, p, srv)) = &self.gamut_lut {
-            if *s == source && *t == target && *b == black_pq && *p == peak_pq {
-                return Ok(Some(srv.clone()));
-            }
-        }
-        let params = GamutLutParams {
-            source: d3d_code_to_primaries(source),
-            target: d3d_code_to_primaries(target),
-            // Same target black the shader derives from tone_map_extra.z.
-            min_luma: d3d_pq_code_for_lut(uniforms.tone_map_extra[2]),
-            max_luma: d3d_pq_code_for_lut(uniforms.nits[1]),
-        };
-        let job_params = self
-            .gamut_lut_job
-            .as_ref()
-            .map(GamutLutJob::params)
-            .filter(|job_params| *job_params == params);
-        if job_params.is_none() {
-            // First request (or the key changed): spawn generation and keep
-            // the fast path for this frame.
-            self.gamut_lut_job = Some(GamutLutJob::spawn(params));
-            return Ok(None);
-        }
-        let Some(lut) = self.gamut_lut_job.as_ref().and_then(GamutLutJob::poll) else {
-            return Ok(None);
-        };
-        self.gamut_lut_job = None;
-        let state = self.state.as_ref().expect("device ensured for gamut lut");
-        // Pack (I, P+0.5, T+0.5) into RGBA16F bytes laid out I x C x H.
-        let texels = pack_rgba16f(&lut.texels, 1.0);
+        let params =
+            (uniforms.gamut_lut_enabled != 0).then(|| GamutLutParams::for_uniforms(uniforms));
+        self.gamut_lut
+            .get_or_upload(params, Packing::Float16, |bytes| {
+                let state = self.state.as_ref().ok_or_else(|| {
+                    PlayerError::Renderer("gamut LUT requires a D3D11 device".into())
+                })?;
+                Self::upload_gamut_lut(state, bytes)
+            })
+    }
+
+    fn upload_gamut_lut(
+        state: &D3d11DeviceState,
+        texels: &[u8],
+    ) -> Result<ID3D11ShaderResourceView> {
         let initial = [D3D11_SUBRESOURCE_DATA {
             pSysMem: texels.as_ptr() as *const c_void,
             SysMemPitch: (LUT_SIZE_I * 4 * 2) as u32,
@@ -3070,7 +3047,7 @@ impl D3d11Renderer {
                 .map_err(|error| d3d_error("ID3D11Device::CreateTexture3D(gamut lut)", error))?;
         }
         let resource = texture
-            .expect("gamut lut texture created")
+            .ok_or_else(|| PlayerError::Renderer("D3D11 returned no gamut LUT texture".into()))?
             .cast::<ID3D11Resource>()
             .map_err(|error| d3d_error("cast to ID3D11Resource", error))?;
         let mut srv = None;
@@ -3082,9 +3059,7 @@ impl D3d11Renderer {
                     d3d_error("ID3D11Device::CreateShaderResourceView(gamut lut)", error)
                 })?;
         }
-        let srv = srv.expect("gamut lut srv created");
-        self.gamut_lut = Some((source, target, black_pq, peak_pq, srv.clone()));
-        Ok(Some(srv))
+        srv.ok_or_else(|| PlayerError::Renderer("D3D11 returned no gamut LUT view".into()))
     }
 
     fn render_video(&mut self, context: RenderFrameContext<'_>) -> Result<bool> {
@@ -3124,7 +3099,7 @@ impl D3d11Renderer {
         // Pending LUT work must still be polled on a paused frame.
         let post_generation = self.post_process.generation();
         // Post-process shaders may read the clock or frame number.
-        if self.gamut_lut_job.is_none()
+        if !self.gamut_lut.is_pending()
             && !self.post_process.is_enabled()
             && self.presented_scene.as_ref().is_some_and(|scene| {
                 scene.matches(frame_token, self.upscaler_mode, post_generation, context)
@@ -3304,8 +3279,8 @@ impl D3d11Renderer {
             }
             let draw_overlays = |target| -> Result<()> {
                 if !overlay_draws.is_empty() {
-                    // Subtitle coordinates follow the aspect-fit video viewport.
-                    state.draw_overlays(&overlay_draws, target, target_rect)?;
+                    let subtitle_rect = self.subtitle_layout.select(target_rect, full_surface_rect);
+                    state.draw_overlays(&overlay_draws, target, subtitle_rect)?;
                 }
                 if !danmaku_draws.is_empty() {
                     state.draw_danmaku(&danmaku_draws, target, full_surface_rect)?;
@@ -3482,6 +3457,14 @@ impl D3d11Renderer {
 }
 
 impl RendererBackend for D3d11Renderer {
+    fn set_subtitle_layout(&mut self, layout: crate::core::SubtitleLayout) -> Result<()> {
+        if self.subtitle_layout != layout {
+            self.subtitle_layout = layout;
+            self.presented_scene = None;
+        }
+        Ok(())
+    }
+
     fn attach_surface(&mut self, surface: PlatformSurface) -> Result<()> {
         let (hwnd, composition, flutter_texture, metrics) = match surface {
             PlatformSurface::Wgpu(handle) => {
@@ -3547,6 +3530,8 @@ impl RendererBackend for D3d11Renderer {
     }
 
     fn detach_surface(&mut self) -> Result<()> {
+        self.software_scaler.clear();
+        self.software_scratch = None;
         // Keep `current_video` alive across surface switches (matching Metal
         // and Wgpu) so a paused video immediately redraws when re-attached to
         // another view (for example full player <-> mini player). Wait on the
@@ -3562,6 +3547,7 @@ impl RendererBackend for D3d11Renderer {
         self.presented_scene = None;
         self.tone_map_cache = Default::default();
         self.surface = None;
+        self.subtitle_bitmap_cache.clear();
         self.subtitle_alpha_cache = None;
         self.danmaku_atlas_cache = None;
         self.danmaku_picture_cache = None;
@@ -3601,6 +3587,8 @@ impl RendererBackend for D3d11Renderer {
     fn upload_player_frame(&mut self, frame: &PlayerVideoFrame) -> Result<()> {
         self.drop_device_if_removed();
         if frame.frame.d3d11va_texture().is_some() {
+            self.software_scaler.clear();
+            self.software_scratch = None;
             let result = self.import_d3d11va_frame(frame);
             if result.is_err() {
                 self.stats.import_failures += 1;
@@ -3618,10 +3606,14 @@ impl RendererBackend for D3d11Renderer {
 
     fn clear_current_frame(&mut self) -> Result<()> {
         self.retire_current_video()?;
+        self.software_scaler.clear();
+        self.software_scratch = None;
+        self.gamut_lut.cancel_pending();
         self.tone_map_cache = Default::default();
         if let Some(state) = self.state.as_mut() {
             state.p010_chroma_staging = None;
         }
+        self.subtitle_bitmap_cache.clear();
         self.subtitle_alpha_cache = None;
         self.danmaku_atlas_cache = None;
         self.danmaku_picture_cache = None;
@@ -3685,7 +3677,16 @@ impl RendererBackend for D3d11Renderer {
         RendererResourceStats {
             video_frame_bytes,
             upscaler_bytes,
-            renderer_tracked_bytes: upscaler_bytes.saturating_add(video_frame_bytes),
+            overlay_atlas_bytes: self.subtitle_bitmap_cache.texture_bytes(),
+            renderer_tracked_bytes: upscaler_bytes
+                .saturating_add(video_frame_bytes)
+                .saturating_add(self.software_scaler.buffer_bytes())
+                .saturating_add(
+                    self.software_scratch
+                        .as_ref()
+                        .map_or(0, D3d11SoftwareScratch::bytes),
+                )
+                .saturating_add(self.subtitle_bitmap_cache.tracked_bytes()),
             ..RendererResourceStats::default()
         }
     }
@@ -4281,31 +4282,6 @@ fn aspect_fit_rect(
         y: rect.y,
         width: rect.width,
         height: rect.height,
-    }
-}
-
-fn d3d_pq_code_for_lut(nits: f32) -> f32 {
-    let m1 = 0.1593017578125_f32;
-    let m2 = 78.84375_f32;
-    let c1 = 0.8359375_f32;
-    let c2 = 18.8515625_f32;
-    let c3 = 18.6875_f32;
-    let p = (nits / 10000.0).clamp(0.0, 1.0).powf(m1);
-    ((c1 + c2 * p) / (1.0 + c3 * p).max(0.000_001)).powf(m2)
-}
-
-/// Quantize a luminance (nits) to its PQ code for the LUT cache key, matching
-/// the wgpu/Metal quantizers. 16-bit PQ resolution keeps the sub-1-nit target
-/// blacks of SDR targets distinct.
-fn d3d_quantize_luma_pq(nits: f32) -> u32 {
-    (d3d_pq_code_for_lut(nits) * 65535.0) as u32
-}
-
-fn d3d_code_to_primaries(code: u32) -> ColorPrimaries {
-    match code {
-        1 => ColorPrimaries::Bt2020,
-        2 => ColorPrimaries::DisplayP3,
-        _ => ColorPrimaries::Bt709,
     }
 }
 
@@ -5517,12 +5493,38 @@ mod tests {
     }
 
     #[test]
+    fn hevc_422_uses_native_p010_textures() {
+        let mut renderer = software_test_renderer();
+        for frame in Frame::test_hevc_422() {
+            renderer
+                .upload_player_frame(&PlayerVideoFrame {
+                    frame: crate::renderer::VideoFramePayload::from_decoded(frame).unwrap(),
+                    decode_backend: crate::ffmpeg::DecoderBackend::Software,
+                    pts: None,
+                    media_time: Duration::ZERO,
+                    late_by: None,
+                    generation: 1,
+                    scene_avg_nits: None,
+                })
+                .unwrap();
+            let video = renderer.current_video.as_ref().unwrap();
+            assert_eq!(video.constants.is_p010, 1);
+            assert_eq!((video.width, video.height), (64, 48));
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { video._texture.GetDesc(&mut desc) };
+            assert_eq!(desc.Format, DXGI_FORMAT_R16_UNORM);
+            assert!(renderer.software_scaler.buffer_bytes() >= 64 * 48 * 3);
+        }
+        renderer.clear_current_frame().unwrap();
+        assert_eq!(renderer.software_scaler.buffer_bytes(), 0);
+    }
+
+    #[test]
     fn software_wmv_uploads_to_native_d3d11() {
         use crate::ffmpeg::{DecoderBackend, DecoderOutputFrame, Demuxer, StreamSelection};
         use crate::renderer::VideoFramePayload;
         let mut renderer = software_test_renderer();
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("testdata/software/wmv2-wmav2.asf");
+        let path = crate::test_manifest_dir().join("testdata/software/wmv2-wmav2.asf");
         let mut demuxer = Demuxer::open_path(path).unwrap();
         demuxer
             .set_stream_selection(StreamSelection::only([0]))
@@ -6133,8 +6135,7 @@ mod tests {
         use crate::ffmpeg::{DecoderBackend, DecoderOutputFrame, Demuxer};
         use crate::renderer::VideoFramePayload;
 
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("testdata/software/av1-subnit.ivf");
+        let path = crate::test_manifest_dir().join("testdata/software/av1-subnit.ivf");
         let mut demuxer = Demuxer::open_path(path).unwrap();
         let mut decoder = demuxer.open_decoder(0).unwrap();
         let packet = demuxer.read_packet().unwrap().unwrap();

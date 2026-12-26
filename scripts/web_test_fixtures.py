@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate small, redistributable browser playback fixtures with system FFmpeg."""
 from pathlib import Path
+import shutil
 import subprocess
 ROOT=Path(__file__).resolve().parents[1]
 OUT=ROOT/'target/web/fixtures'
@@ -13,4 +14,34 @@ ffmpeg('-f','lavfi','-i','testsrc2=size=320x180:rate=24:duration=5','-f','lavfi'
 # Cues that began long before a seek's read-back window: 1-85 s at the top and
 # 4-18 s at the bottom of a black picture, one keyframe every 2 s.
 ffmpeg('-f','lavfi','-i','color=c=black:size=320x180:rate=8:duration=90','-i',ROOT/'crates/erika/testdata/web/long-cues.ass','-map','0:v','-map','1:s','-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-g','16','-c:s','ass',OUT/'long-cues.mkv')
+# The two text tracks never overlap. Switching tracks while paused must
+# immediately clear a previous cue. Reuse the silent black video.
+text = ROOT / 'crates/erika/testdata/web'
+shutil.copyfile(text.parent/'subtitle-seek/bitmap.mkv', OUT/'bitmap-tracks.mkv')
+ffmpeg('-i', OUT/'long-cues.mkv', '-i', text/'embedded.srt', '-i', text/'embedded.vtt',
+       '-map', '0:v', '-map', '1:s', '-map', '2:s', '-c', 'copy',
+       '-metadata:s:s:0', 'language=eng', '-metadata:s:s:1', 'language=jpn', OUT/'text-tracks.mkv')
+ffmpeg('-i', OUT/'long-cues.mkv', '-i', text/'embedded.srt',
+       '-map', '0:v', '-map', '1:s', '-c:v', 'copy', '-c:s', 'mov_text', OUT/'text-tracks.mp4')
+# MPEG-TS carries Annex B parameter sets in-band and AAC in ADTS frames.
+ffmpeg('-i', OUT/'test.mkv', '-map', '0:v', '-map', '0:a', '-c', 'copy',
+       '-f', 'mpegts', OUT/'avc-adts.ts')
+# The fade exposes stale frames in a capture immediately after seek. Its
+# only IDR is at t=0, well before a five-second read-back from t=13.
+ffmpeg('-f', 'lavfi', '-i', 'color=c=0x456799:size=640x360:duration=16:rate=30,fade=in:d=16',
+       '-c:v', 'libx264', '-preset', 'veryfast', '-g', '480', '-bf', '2',
+       '-x264-params', 'scenecut=0', '-an',
+       '-f', 'mpegts', OUT/'long-gop.ts')
+# H.264 recovery points can carry AV_PKT_FLAG_KEY without an IDR slice.
+ffmpeg('-i', OUT/'long-cues.mkv', '-map', '0:v', '-t', '16',
+       '-c:v', 'libx264', '-preset', 'veryfast', '-g', '16', '-an',
+       '-x264-params', 'scenecut=0:open-gop=1:b-adapt=0', '-f', 'mpegts', OUT/'open-gop.ts')
+encoders = subprocess.check_output(['ffmpeg', '-hide_banner', '-encoders'], text=True)
+if 'libx265' in encoders:
+    ffmpeg('-i', OUT/'long-cues.mkv', '-map', '0:v', '-t', '12',
+           '-c:v', 'libx265', '-preset', 'ultrafast', '-an',
+           '-x265-params', 'pools=2:frame-threads=1:log-level=error:repeat-headers=1:keyint=16',
+           '-f', 'mpegts', OUT/'hevc.ts')
+else:
+    (OUT/'hevc.ts').unlink(missing_ok=True)
 print(OUT)

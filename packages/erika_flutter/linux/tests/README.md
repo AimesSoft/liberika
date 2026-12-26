@@ -7,10 +7,15 @@ c++ -std=c++17 -pthread -Wall -Wextra -Werror \
   packages/erika_flutter/linux/tests/presenter_worker_test.cpp \
   -o /tmp/presenter_worker_test
 /tmp/presenter_worker_test
+c++ -std=c++17 -pthread -Wall -Wextra -Werror \
+  packages/erika_flutter/linux/tests/texture_pixels_test.cpp \
+  -o /tmp/texture_pixels_test
+/tmp/texture_pixels_test
 python3 packages/erika_flutter/linux/tests/check_worker_copies.py
 ```
 
-The worker also has a standalone CMake/CTest target in this directory. The
+Both tests also run via CMake/CTest in this directory. The pixel test covers
+cross-thread retirement, resizing, reuse, detach and worker teardown. The
 canonical implementation is the portable Windows header, with an optional
 monotonic clock. OHPM distributes exact copies because its packages build
 independently of Flutter's other platform directories.

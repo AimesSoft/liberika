@@ -1,4 +1,5 @@
 #include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
 #ifdef __ANDROID__
 #include <libavcodec/jni.h>
 #include <libavcodec/mediacodec.h>
@@ -9,6 +10,7 @@
 #include <libavutil/dict.h>
 #include <libavutil/dovi_meta.h>
 #include <libavutil/error.h>
+#include <libavutil/imgutils.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/mem.h>
 #include <libavutil/pixdesc.h>

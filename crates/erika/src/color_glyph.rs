@@ -5,7 +5,6 @@
 //! layers (`COLR`); a browser page has the browser draw them, and Apple's system
 //! draws the images only it can read.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -24,7 +23,7 @@ pub(crate) struct ColorBitmap {
 /// Pictures are kept about this tall, and drawn at any size from there.
 const PICTURE_HEIGHT: u32 = 96;
 
-/// The private plane that stands for emoji sequences; see [`fold`].
+/// The private plane that stands for emoji sequences; see [`layout_chars`].
 const SEQUENCE_BASE: u32 = 0xF_0000;
 const SEQUENCE_LIMIT: u32 = 0xF_FFFD;
 
@@ -76,63 +75,68 @@ fn is_regional(ch: char) -> bool {
     matches!(ch as u32, 0x1F1E6..=0x1F1FF)
 }
 
-/// Where the emoji sequence that begins at `start` ends.
-fn sequence_end(chars: &[char], start: usize) -> usize {
-    let first = chars[start];
-    let next = chars.get(start + 1).copied();
+/// Bytes following `first` that belong to the same emoji. Stop before
+/// a dangling joiner so it cannot swallow the next text character.
+fn sequence_tail(first: char, tail: &str) -> usize {
     if is_regional(first) {
-        return if next.is_some_and(is_regional) {
-            start + 2
-        } else {
-            start + 1
-        };
+        return tail
+            .chars()
+            .next()
+            .filter(|c| is_regional(*c))
+            .map_or(0, char::len_utf8);
     }
     if matches!(first, '0'..='9' | '#' | '*') {
-        return match (next, chars.get(start + 2)) {
-            (Some('\u{FE0F}'), Some('\u{20E3}')) => start + 3,
-            (Some('\u{20E3}'), _) => start + 2,
-            _ => start + 1,
+        return if tail.starts_with("\u{FE0F}\u{20E3}") {
+            "\u{FE0F}\u{20E3}".len()
+        } else if tail.starts_with('\u{20E3}') {
+            '\u{20E3}'.len_utf8()
+        } else {
+            0
         };
     }
     if !is_emoji(first) {
-        return start + 1;
+        return 0;
     }
-    let mut end = start + 1;
-    while let Some(ch) = chars.get(end).copied() {
-        if ch == '\u{200D}' && chars.get(end + 1).copied().is_some_and(is_emoji) {
-            end += 2;
-        } else if ch != '\u{200D}' && is_emoji_modifier(ch) {
-            end += 1;
-        } else {
+    let mut rest = tail.chars();
+    let mut bytes = 0;
+    while let Some(ch) = rest.next() {
+        if ch == '\u{200D}' {
+            if !rest.next().is_some_and(is_emoji) {
+                break;
+            }
+        } else if !is_emoji_modifier(ch) {
             break;
         }
+        bytes = tail.len() - rest.as_str().len();
     }
-    end
+    bytes
 }
 
-/// `text` with each emoji sequence as one character, which layout can treat as
-/// any other. Without a way to shape sequences they stay apart.
-pub(crate) fn fold(text: &str) -> Cow<'_, str> {
-    if !CAN_SHAPE
-        || !text
-            .chars()
-            .any(|ch| is_regional(ch) || is_emoji_modifier(ch))
-    {
-        return Cow::Borrowed(text);
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let mut folded = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < chars.len() {
-        let end = sequence_end(&chars, index);
-        let sequence: String = chars[index..end].iter().collect();
-        match (end - index > 1).then(|| intern(&sequence)).flatten() {
-            Some(ch) => folded.push(ch),
-            None => folded.push_str(&sequence),
+/// Yield layout characters directly from the UTF-8 string. Sequence keys
+/// borrow their original bytes, so only a newly interned emoji allocates.
+pub(crate) fn layout_chars(text: &str) -> impl Iterator<Item = char> + '_ {
+    chars_for_shaper(text, CAN_SHAPE)
+}
+
+fn chars_for_shaper(mut text: &str, can_shape: bool) -> impl Iterator<Item = char> + '_ {
+    std::iter::from_fn(move || {
+        let mut chars = text.chars();
+        let first = chars.next()?;
+        let tail = chars.as_str();
+        // Every continuation (regional indicator, selector, keycap,
+        // modifier or joiner) starts with a non-ASCII byte.
+        if can_shape && tail.as_bytes().first().is_some_and(|b| !b.is_ascii()) {
+            let bytes = sequence_tail(first, tail);
+            if bytes != 0
+                && let Some(id) = intern(&text[..first.len_utf8() + bytes])
+            {
+                text = &tail[bytes..];
+                return Some(id);
+            }
         }
-        index = end;
-    }
-    Cow::Owned(folded)
+        text = tail;
+        Some(first)
+    })
 }
 
 /// HarfBuzz comes with libass; a browser shapes for itself.
@@ -1368,7 +1372,7 @@ mod tests {
     }
 
     fn folded_length(text: &str) -> usize {
-        fold(text).chars().count()
+        chars_for_shaper(text, true).count()
     }
 
     #[test]
@@ -1384,15 +1388,52 @@ mod tests {
 
     #[test]
     fn text_without_sequences_stays_as_it_is() {
-        assert!(matches!(fold("纯文字 😂 ABC"), Cow::Borrowed(_)));
+        let text = "纯文字 😂 ABC";
+        assert!(layout_chars(text).eq(text.chars()));
     }
 
     #[test]
     fn a_sequence_keeps_its_character() {
-        let first = fold("🇨🇳").chars().next().unwrap();
-        assert_eq!(fold("🇨🇳").chars().next(), Some(first));
+        let first = chars_for_shaper("🇨🇳", true).next().unwrap();
+        assert_eq!(chars_for_shaper("🇨🇳", true).next(), Some(first));
         assert!(is_emoji(first) && is_sequence(first));
         assert_eq!(first_char(first), '🇨');
+    }
+
+    #[test]
+    fn layout_only_combines_sequences_when_a_shaper_is_available() {
+        let text = "A🇨🇳1\u{FE0F}\u{20E3}👍🏻字";
+        assert!(chars_for_shaper(text, false).eq(text.chars()));
+        let active = layout_chars(text).collect::<String>();
+        if cfg!(any(feature = "libass", target_arch = "wasm32")) {
+            assert_eq!(active.chars().count(), 5);
+            assert_eq!(active.chars().filter(|&ch| is_sequence(ch)).count(), 3);
+        } else {
+            assert_eq!(active, text);
+        }
+    }
+
+    #[test]
+    fn mixed_utf8_sequences_round_trip_even_with_stray_joiners() {
+        for text in [
+            "",
+            "🇨🇳🇯🇵🇰",
+            "👨\u{200D}👩\u{200D}👧\u{200D}👧!",
+            "拼接👍🏽中#\u{20E3}1\u{FE0F}\u{20E3}*ABC",
+            "A\u{200D}❤\u{200D}字🇨\u{200D}",
+            "⛳\u{FE0F}\u{200D}",
+        ] {
+            let mut restored = String::new();
+            for ch in chars_for_shaper(text, true) {
+                if let Some(value) = sequence_of(ch) {
+                    restored.push_str(&value);
+                } else {
+                    restored.push(ch);
+                }
+            }
+            assert_eq!(restored, text);
+        }
+        assert_eq!(folded_length("❤\u{200D}字"), 3);
     }
 
     #[test]
@@ -1499,8 +1540,7 @@ mod tests {
         for text in [
             "😀", "😂", "🎉", "🔥", "👍", "✨", "❤", "❤️", "😭", "💀", "🥰", "⭐",
         ] {
-            let folded = fold(text);
-            let ch = folded.chars().next().unwrap();
+            let ch = layout_chars(text).next().unwrap();
             let bitmap = render(&font, glyph_id(&font, ch))
                 .unwrap_or_else(|| panic!("{text}: missing COLR emoji bitmap"));
             assert!(

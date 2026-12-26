@@ -1,5 +1,4 @@
 use std::ffi::c_void;
-use std::fmt;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 
@@ -28,87 +27,27 @@ impl AndroidNativeWindow {
         self.raw
     }
 
-    /// Verifies the dataspace installed by Android Vulkan WSI for an FP16
-    /// extended-linear swapchain. API 28 symbols are resolved dynamically so
-    /// liberika still loads on its API 26 minimum; callers must fall back to SDR
-    /// when this verification is unavailable or fails.
-    pub(crate) fn ensure_scrgb_linear_data_space(
-        &self,
-    ) -> Result<AndroidDataSpaceVerification, AndroidDataSpaceError> {
-        let api = native_window_data_space_api().map_err(AndroidDataSpaceError::api_unavailable)?;
-        let before = unsafe { (api.get)(self.raw.as_ptr()) };
-        if before == ADATASPACE_SCRGB_LINEAR {
-            return Ok(AndroidDataSpaceVerification {
-                before,
-                after: before,
-                corrected: false,
-            });
-        }
-
-        let result = unsafe { (api.set)(self.raw.as_ptr(), ADATASPACE_SCRGB_LINEAR) };
-        if result != 0 {
-            return Err(AndroidDataSpaceError::verification_failed(format!(
-                "ANativeWindow_setBuffersDataSpace(SCRGB_LINEAR) failed with {result}; observed_before=0x{before:08x}"
-            )));
-        }
-        let after = unsafe { (api.get)(self.raw.as_ptr()) };
-        if after != ADATASPACE_SCRGB_LINEAR {
-            return Err(AndroidDataSpaceError::verification_failed(format!(
-                "ANativeWindow SCRGB_LINEAR readback mismatch: expected=0x{ADATASPACE_SCRGB_LINEAR:08x} observed_before=0x{before:08x} observed_after=0x{after:08x}"
-            )));
-        }
-        Ok(AndroidDataSpaceVerification {
-            before,
-            after,
-            corrected: true,
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AndroidDataSpaceErrorKind {
-    ApiUnavailable,
-    VerificationFailed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AndroidDataSpaceError {
-    pub(crate) kind: AndroidDataSpaceErrorKind,
-    message: String,
-}
-
-impl AndroidDataSpaceError {
-    fn api_unavailable(message: String) -> Self {
-        Self {
-            kind: AndroidDataSpaceErrorKind::ApiUnavailable,
-            message,
-        }
+    // Resolve the API 28 symbols dynamically. API 26/27 devices can still
+    // load the library and render the SDR fallback.
+    pub(crate) fn data_space(&self) -> Result<i32, String> {
+        let api = native_window_data_space_api()?;
+        // SAFETY: the window reference is held for the lifetime of self.
+        Ok(unsafe { (api.get)(self.raw.as_ptr()) })
     }
 
-    fn verification_failed(message: String) -> Self {
-        Self {
-            kind: AndroidDataSpaceErrorKind::VerificationFailed,
-            message,
+    pub(crate) fn set_data_space(&self, value: i32) -> Result<(), String> {
+        let api = native_window_data_space_api()?;
+        // SAFETY: the window reference is held for the lifetime of self.
+        let result = unsafe { (api.set)(self.raw.as_ptr(), value) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "ANativeWindow_setBuffersDataSpace(0x{value:08x}) failed with {result}"
+            ))
         }
     }
 }
-
-impl fmt::Display for AndroidDataSpaceError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for AndroidDataSpaceError {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AndroidDataSpaceVerification {
-    pub(crate) before: i32,
-    pub(crate) after: i32,
-    pub(crate) corrected: bool,
-}
-
-pub(crate) const ADATASPACE_SCRGB_LINEAR: i32 = 0x1841_0000;
 
 type SetBuffersDataSpace = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type GetBuffersDataSpace = unsafe extern "C" fn(*mut c_void) -> i32;
@@ -179,23 +118,18 @@ unsafe extern "C" {
 }
 
 pub mod aaudio {
-    use std::collections::VecDeque;
     use std::ffi::{CStr, c_char, c_void};
     use std::ptr::{self, NonNull};
-    use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, MutexGuard};
-    use std::time::{Duration, Instant};
+    use std::sync::Arc;
 
     use thiserror::Error;
 
-    use crate::audio::spsc::{PcmSpscPushResult, PcmSpscRing};
+    use crate::audio::callback::{CallbackOutput, CallbackState, DeviceStream};
     use crate::audio::{
         AudioClockSnapshot, AudioOutputBackend, AudioOutputRuntimeStats, AudioOutputState,
-        AudioPushResult, AudioRecoveryState, AudioRingBuffer, AudioRingBufferConfig,
-        AudioRingBufferStats, audio_output_queue_has_capacity, normalize_volume,
+        AudioPushResult, AudioRingBufferConfig, AudioRingBufferStats, device_buffer,
     };
-    use crate::ffmpeg::{PcmAudioFrame, PcmFormat, PcmSampleFormat};
-    use crate::trace;
+    use crate::ffmpeg::{PcmAudioFrame, PcmFormat};
 
     type AAudioResult = i32;
     type AAudioFormat = i32;
@@ -209,16 +143,6 @@ pub mod aaudio {
     const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
     const AAUDIO_CALLBACK_RESULT_CONTINUE: AAudioDataCallbackResult = 0;
     const AAUDIO_CALLBACK_RESULT_STOP: AAudioDataCallbackResult = 1;
-
-    const STATE_STOPPED: u8 = 0;
-    const STATE_PLAYING: u8 = 1;
-    const STATE_PAUSED: u8 = 2;
-
-    const RECOVERY_STABLE: u8 = 0;
-    const RECOVERY_DISCONNECTED: u8 = 1;
-    const RECOVERY_RECOVERING: u8 = 2;
-    const RECOVERY_FAILED: u8 = 3;
-    const RECOVERY_RETRY_DELAY: Duration = Duration::from_millis(250);
 
     #[repr(C)]
     struct AAudioStreamBuilder {
@@ -277,6 +201,8 @@ pub mod aaudio {
         fn AAudioStream_getFormat(stream: *mut AAudioStream) -> AAudioFormat;
         fn AAudioStream_getSampleRate(stream: *mut AAudioStream) -> i32;
         fn AAudioStream_getChannelCount(stream: *mut AAudioStream) -> i32;
+        fn AAudioStream_getFramesWritten(stream: *mut AAudioStream) -> i64;
+        fn AAudioStream_getFramesRead(stream: *mut AAudioStream) -> i64;
         fn AAudio_convertResultToText(result: AAudioResult) -> *const c_char;
     }
 
@@ -314,129 +240,9 @@ pub mod aaudio {
 
     pub type Result<T> = std::result::Result<T, AAudioOutputError>;
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub struct AAudioOutputConfig {
         pub ring_buffer: AudioRingBufferConfig,
-    }
-
-    impl Default for AAudioOutputConfig {
-        fn default() -> Self {
-            Self {
-                ring_buffer: AudioRingBufferConfig {
-                    capacity_frames: 192_000,
-                    drop_oldest_on_overflow: true,
-                },
-            }
-        }
-    }
-
-    struct OutputSignals {
-        volume: AtomicU32,
-        recovery_state: AtomicU8,
-        last_error_code: AtomicI32,
-        recovery_attempts: AtomicU64,
-        recovery_count: AtomicU64,
-        recovery_failures: AtomicU64,
-        transition_sequence: AtomicU64,
-    }
-
-    impl OutputSignals {
-        fn new() -> Self {
-            Self {
-                volume: AtomicU32::new(1.0f32.to_bits()),
-                recovery_state: AtomicU8::new(RECOVERY_STABLE),
-                last_error_code: AtomicI32::new(AAUDIO_OK),
-                recovery_attempts: AtomicU64::new(0),
-                recovery_count: AtomicU64::new(0),
-                recovery_failures: AtomicU64::new(0),
-                transition_sequence: AtomicU64::new(0),
-            }
-        }
-
-        fn volume(&self) -> f32 {
-            f32::from_bits(self.volume.load(Ordering::Relaxed))
-        }
-
-        fn set_disconnected_from_callback(&self, error: AAudioResult) {
-            self.last_error_code.store(error, Ordering::Relaxed);
-            self.recovery_state
-                .store(RECOVERY_DISCONNECTED, Ordering::Release);
-            self.transition_sequence.fetch_add(1, Ordering::Release);
-        }
-
-        fn begin_recovery(&self) -> AudioOutputRuntimeStats {
-            self.recovery_attempts.fetch_add(1, Ordering::Relaxed);
-            self.recovery_state
-                .store(RECOVERY_RECOVERING, Ordering::Release);
-            self.transition_sequence.fetch_add(1, Ordering::Release);
-            self.snapshot()
-        }
-
-        fn recovery_succeeded(&self) -> Option<AudioOutputRuntimeStats> {
-            if self
-                .recovery_state
-                .compare_exchange(
-                    RECOVERY_RECOVERING,
-                    RECOVERY_STABLE,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
-            {
-                return None;
-            }
-            self.recovery_count.fetch_add(1, Ordering::Relaxed);
-            self.transition_sequence.fetch_add(1, Ordering::Release);
-            Some(self.snapshot())
-        }
-
-        fn recovery_failed(&self, error_code: AAudioResult) -> AudioOutputRuntimeStats {
-            self.last_error_code.store(error_code, Ordering::Relaxed);
-            self.recovery_failures.fetch_add(1, Ordering::Relaxed);
-            self.recovery_state
-                .store(RECOVERY_FAILED, Ordering::Release);
-            self.transition_sequence.fetch_add(1, Ordering::Release);
-            self.snapshot()
-        }
-
-        fn mark_disconnected(&self, error_code: AAudioResult) -> AudioOutputRuntimeStats {
-            self.last_error_code.store(error_code, Ordering::Relaxed);
-            self.recovery_state
-                .store(RECOVERY_DISCONNECTED, Ordering::Release);
-            self.transition_sequence.fetch_add(1, Ordering::Release);
-            self.snapshot()
-        }
-
-        fn reset_current_error(&self) {
-            self.last_error_code.store(AAUDIO_OK, Ordering::Relaxed);
-            self.recovery_state
-                .store(RECOVERY_STABLE, Ordering::Release);
-            self.transition_sequence.fetch_add(1, Ordering::Release);
-        }
-
-        fn snapshot(&self) -> AudioOutputRuntimeStats {
-            loop {
-                let sequence_before = self.transition_sequence.load(Ordering::Acquire);
-                let snapshot = AudioOutputRuntimeStats {
-                    recovery_state: decode_recovery_state(
-                        self.recovery_state.load(Ordering::Acquire),
-                    ),
-                    last_error_code: self.last_error_code.load(Ordering::Relaxed),
-                    recovery_attempts: self.recovery_attempts.load(Ordering::Relaxed),
-                    recovery_count: self.recovery_count.load(Ordering::Relaxed),
-                    recovery_failures: self.recovery_failures.load(Ordering::Relaxed),
-                    transition_sequence: sequence_before,
-                };
-                if sequence_before == self.transition_sequence.load(Ordering::Acquire) {
-                    return snapshot;
-                }
-            }
-        }
-    }
-
-    struct CallbackState {
-        ring: Arc<PcmSpscRing>,
-        signals: Arc<OutputSignals>,
     }
 
     struct StreamBuilder(NonNull<AAudioStreamBuilder>);
@@ -458,7 +264,48 @@ pub mod aaudio {
     // realtime callback. The pointer remains owned until `AAudioStream_close`.
     unsafe impl Send for StreamHandle {}
 
-    impl StreamHandle {
+    impl DeviceStream for StreamHandle {
+        type Error = AAudioOutputError;
+
+        const NOT_CONFIGURED: Self::Error = Self::Error::NotConfigured;
+        const LOCK_POISONED: Self::Error = Self::Error::LockPoisoned;
+        const RECOVERY_EVENT: &'static str = "aaudio_recovery";
+
+        fn invalid_format(format: PcmFormat) -> Self::Error {
+            Self::Error::InvalidFormat {
+                sample_rate: format.sample_rate,
+                channels: format.channels,
+            }
+        }
+
+        fn invalid_capacity(capacity_frames: usize, channels: usize) -> Self::Error {
+            Self::Error::InvalidRingCapacity {
+                capacity_frames,
+                channels,
+            }
+        }
+
+        fn result_text(result: i32) -> String {
+            result_text(result)
+        }
+
+        fn error_code(error: &AAudioOutputError) -> Option<AAudioResult> {
+            match error {
+                AAudioOutputError::AAudio { result, .. } => Some(*result),
+                _ => None,
+            }
+        }
+
+        fn is_disconnected(error: &AAudioOutputError) -> bool {
+            matches!(
+                error,
+                AAudioOutputError::AAudio {
+                    result: AAUDIO_ERROR_DISCONNECTED,
+                    ..
+                }
+            )
+        }
+
         fn request_start(&self) -> Result<()> {
             check_result(
                 unsafe { AAudioStream_requestStart(self.raw.as_ptr()) },
@@ -473,483 +320,20 @@ pub mod aaudio {
             )
         }
 
+        fn output_position(&self) -> Option<(i64, i64)> {
+            // The control lock keeps the stream alive throughout both queries.
+            let read = unsafe { AAudioStream_getFramesRead(self.raw.as_ptr()) };
+            let written = unsafe { AAudioStream_getFramesWritten(self.raw.as_ptr()) };
+            Some((written, read))
+        }
+
         fn request_stop(&self) -> Result<()> {
             check_result(
                 unsafe { AAudioStream_requestStop(self.raw.as_ptr()) },
                 "requestStop",
             )
         }
-    }
-
-    impl Drop for StreamHandle {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = AAudioStream_close(self.raw.as_ptr());
-            }
-        }
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    struct OutputTimelineSegment {
-        start_position: u64,
-        end_position: u64,
-        media_time: Option<Duration>,
-        media_frames_per_output_frame: f64,
-    }
-
-    struct OutputControl {
-        stream: Option<StreamHandle>,
-        callback: Option<Arc<CallbackState>>,
-        format: Option<PcmFormat>,
-        processor: AudioRingBuffer,
-        timeline: VecDeque<OutputTimelineSegment>,
-        last_media_time: Option<Duration>,
-        playback_rate: f64,
-        next_recovery_at: Option<Instant>,
-    }
-
-    impl OutputControl {
-        fn new(config: AudioRingBufferConfig) -> Self {
-            Self {
-                stream: None,
-                callback: None,
-                format: None,
-                processor: AudioRingBuffer::new(config),
-                timeline: VecDeque::new(),
-                last_media_time: None,
-                playback_rate: 1.0,
-                next_recovery_at: None,
-            }
-        }
-
-        fn clear_queue(&mut self) {
-            if let Some(callback) = &self.callback {
-                callback.ring.clear();
-            }
-            self.processor.clear();
-            self.timeline.clear();
-            self.last_media_time = None;
-        }
-
-        fn append_timeline(&mut self, pushed: PcmSpscPushResult, segment_start: Option<Duration>) {
-            self.prune_timeline();
-            if pushed.accepted_frames == 0 {
-                return;
-            }
-            let format = self.format.expect("configured AAudio format");
-            let adjusted_start = segment_start.and_then(|start| {
-                offset_pts_scaled(
-                    start,
-                    pushed.input_offset_frames,
-                    format.sample_rate,
-                    self.playback_rate,
-                )
-            });
-            self.timeline.push_back(OutputTimelineSegment {
-                start_position: pushed.start_position,
-                end_position: pushed
-                    .start_position
-                    .saturating_add(pushed.accepted_frames as u64),
-                media_time: adjusted_start,
-                media_frames_per_output_frame: self.playback_rate,
-            });
-        }
-
-        fn prune_timeline(&mut self) {
-            let Some(callback) = &self.callback else {
-                self.timeline.clear();
-                return;
-            };
-            let read_position = callback.ring.read_position();
-            while self
-                .timeline
-                .front()
-                .is_some_and(|segment| segment.end_position <= read_position)
-            {
-                let segment = self.timeline.pop_front().expect("timeline front exists");
-                self.last_media_time = segment.media_time.and_then(|start| {
-                    offset_pts_scaled(
-                        start,
-                        segment.end_position.saturating_sub(segment.start_position) as usize,
-                        self.format.map_or(0, |format| format.sample_rate),
-                        segment.media_frames_per_output_frame,
-                    )
-                });
-            }
-        }
-
-        fn clock_snapshot(&mut self) -> AudioClockSnapshot {
-            self.prune_timeline();
-            let stats = self
-                .callback
-                .as_ref()
-                .map_or_else(AudioRingBufferStats::default, |callback| {
-                    callback.ring.stats()
-                });
-            let read_position = self
-                .callback
-                .as_ref()
-                .map_or(0, |callback| callback.ring.read_position());
-            let media_time = self
-                .timeline
-                .front()
-                .and_then(|segment| {
-                    if read_position < segment.start_position
-                        || read_position >= segment.end_position
-                    {
-                        return segment.media_time;
-                    }
-                    segment.media_time.and_then(|start| {
-                        offset_pts_scaled(
-                            start,
-                            read_position.saturating_sub(segment.start_position) as usize,
-                            self.format.map_or(0, |format| format.sample_rate),
-                            segment.media_frames_per_output_frame,
-                        )
-                    })
-                })
-                .or(self.last_media_time);
-            let queued_duration = self.format.and_then(|format| {
-                (format.sample_rate > 0).then(|| {
-                    Duration::from_secs_f64(stats.queued_frames as f64 / format.sample_rate as f64)
-                })
-            });
-            AudioClockSnapshot {
-                media_time,
-                queued_duration,
-                queued_frames: stats.queued_frames,
-                read_frames: stats.read_frames,
-                written_frames: stats.written_frames,
-                underflow_frames: stats.underflow_frames,
-            }
-        }
-    }
-
-    pub struct AAudioOutput {
-        config: AAudioOutputConfig,
-        control: Mutex<OutputControl>,
-        signals: Arc<OutputSignals>,
-        state: AtomicU8,
-    }
-
-    impl AAudioOutput {
-        pub fn new(config: AAudioOutputConfig) -> Self {
-            Self {
-                config,
-                control: Mutex::new(OutputControl::new(config.ring_buffer)),
-                signals: Arc::new(OutputSignals::new()),
-                state: AtomicU8::new(STATE_STOPPED),
-            }
-        }
-
-        pub fn configure(&self, format: PcmFormat) -> Result<()> {
-            validate_format(format)?;
-            let ring = Arc::new(
-                PcmSpscRing::new(
-                    self.config.ring_buffer.capacity_frames,
-                    format.channels as usize,
-                )
-                .ok_or(AAudioOutputError::InvalidRingCapacity {
-                    capacity_frames: self.config.ring_buffer.capacity_frames,
-                    channels: format.channels as usize,
-                })?,
-            );
-            // Seed both ramp endpoints: the stream has not started, so there
-            // is no previous gain to ramp from.
-            ring.snap_volume(self.signals.volume());
-            let callback = Arc::new(CallbackState {
-                ring,
-                signals: Arc::clone(&self.signals),
-            });
-
-            self.state.store(STATE_STOPPED, Ordering::Release);
-            let mut control = lock(&self.control)?;
-            self.close_stream_locked(&mut control, false)?;
-            control.processor.configure(format)?;
-            control.timeline.clear();
-            control.last_media_time = None;
-            control.next_recovery_at = None;
-            control.format = Some(format);
-            control.callback = Some(Arc::clone(&callback));
-            self.signals.reset_current_error();
-            match self.open_stream(format, callback) {
-                Ok(stream) => {
-                    control.stream = Some(stream);
-                    Ok(())
-                }
-                Err(error) => {
-                    let stats = self
-                        .signals
-                        .recovery_failed(error_result_code(&error).unwrap_or(AAUDIO_OK));
-                    trace_recovery("configure_failed", stats, Some(&error.to_string()));
-                    Err(error)
-                }
-            }
-        }
-
-        pub fn start(&self) -> Result<()> {
-            let previous_state = self.state.swap(STATE_PLAYING, Ordering::AcqRel);
-            let mut control = lock(&self.control)?;
-            let result = self.start_or_recover_stream_locked(&mut control);
-            if result.is_err() {
-                self.state.store(previous_state, Ordering::Release);
-            }
-            result
-        }
-
-        pub fn pause(&self) -> Result<()> {
-            let previous_state = self.state.swap(STATE_PAUSED, Ordering::AcqRel);
-            if previous_state != STATE_PLAYING {
-                return Ok(());
-            }
-            let control = lock(&self.control)?;
-            if let Some(stream) = control.stream.as_ref()
-                && let Err(error) = stream.request_pause()
-            {
-                if let Some(error_code) = error_result_code(&error) {
-                    let stats = self.signals.mark_disconnected(error_code);
-                    trace_recovery("pause_disconnected", stats, Some(&error.to_string()));
-                }
-                if is_disconnected_error(&error) {
-                    return Ok(());
-                }
-                return Err(error);
-            }
-            Ok(())
-        }
-
-        pub fn stop(&self) -> Result<()> {
-            let previous_state = self.state.swap(STATE_STOPPED, Ordering::AcqRel);
-            let mut control = lock(&self.control)?;
-            let close_result = self.close_stream_locked(
-                &mut control,
-                // Closing a paused AAudio stream already performs the required
-                // teardown. Some implementations reject requestStop while the
-                // stream is paused, which would otherwise turn a successful
-                // reset into a spurious presenter audio failure.
-                previous_state == STATE_PLAYING,
-            );
-            control.clear_queue();
-            control.callback = None;
-            control.format = None;
-            control.next_recovery_at = None;
-            self.signals.reset_current_error();
-            close_result
-        }
-
-        pub fn set_volume(&self, volume: f32) {
-            let volume = normalize_volume(volume);
-            self.signals
-                .volume
-                .store(volume.to_bits(), Ordering::Relaxed);
-            // The ring only records the new target; the realtime callback ramps
-            // toward it so queued samples are never rewritten under the reader.
-            if let Ok(control) = self.control.lock()
-                && let Some(callback) = &control.callback
-            {
-                callback.ring.set_volume(volume);
-            }
-        }
-
-        pub fn volume(&self) -> f32 {
-            self.signals.volume()
-        }
-
-        pub fn set_playback_rate(&self, rate: f64) {
-            if let Ok(mut control) = self.control.lock() {
-                let playback_rate = normalize_playback_rate(rate);
-                if (control.playback_rate - playback_rate).abs() <= 0.001 {
-                    return;
-                }
-                control.playback_rate = playback_rate;
-                // The SPSC output ring already holds the bounded old-rate bridge
-                // (capped by can_accept_audio_frame). Clear any leftover staging
-                // samples so they cannot be tagged with the new playback_rate on
-                // the next push, while still arming the boundary fade-in.
-                control.processor.clear();
-                control.processor.set_playback_rate(playback_rate);
-            }
-        }
-
-        pub fn can_accept_audio_frame(&self) -> bool {
-            let Ok(control) = self.control.lock() else {
-                return true;
-            };
-            let (Some(callback), Some(format)) = (&control.callback, control.format) else {
-                return true;
-            };
-            audio_output_queue_has_capacity(callback.ring.stats().queued_frames, format.sample_rate)
-        }
-
-        pub fn push(&self, frame: PcmAudioFrame) -> Result<AudioPushResult> {
-            let mut control = lock(&self.control)?;
-            self.recover_disconnected_stream_locked(&mut control)?;
-            let callback = Arc::clone(
-                control
-                    .callback
-                    .as_ref()
-                    .ok_or(AAudioOutputError::NotConfigured)?,
-            );
-            control.processor.push_frame(frame)?;
-            let prepared = control.processor.clock_snapshot();
-            let frames = prepared.queued_frames;
-            if frames == 0 {
-                return Ok(AudioPushResult {
-                    accepted_frames: 0,
-                    dropped_frames: 0,
-                });
-            }
-            let sample_count = frames.checked_mul(callback.ring.channels()).ok_or(
-                AAudioOutputError::InvalidRingCapacity {
-                    capacity_frames: frames,
-                    channels: callback.ring.channels(),
-                },
-            )?;
-            let mut samples = vec![0.0f32; sample_count];
-            control.processor.read_interleaved(&mut samples)?;
-            let pushed = callback
-                .ring
-                .push_interleaved(&samples, self.config.ring_buffer.drop_oldest_on_overflow);
-            control.append_timeline(pushed, prepared.media_time);
-            Ok(pushed.into())
-        }
-
-        pub fn state(&self) -> AudioOutputState {
-            decode_state(self.state.load(Ordering::Acquire))
-        }
-
-        pub fn stats(&self) -> Result<AudioRingBufferStats> {
-            let mut control = lock(&self.control)?;
-            self.recover_disconnected_stream_locked(&mut control)?;
-            Ok(control
-                .callback
-                .as_ref()
-                .map_or_else(AudioRingBufferStats::default, |callback| {
-                    callback.ring.stats()
-                }))
-        }
-
-        pub fn runtime_stats(&self) -> AudioOutputRuntimeStats {
-            self.signals.snapshot()
-        }
-
-        pub fn clock_snapshot(&self) -> Result<AudioClockSnapshot> {
-            let mut control = lock(&self.control)?;
-            self.recover_disconnected_stream_locked(&mut control)?;
-            Ok(control.clock_snapshot())
-        }
-
-        fn start_or_recover_stream_locked(&self, control: &mut OutputControl) -> Result<()> {
-            if self.recover_disconnected_stream_locked(control)? {
-                return Ok(());
-            }
-            let stream = control
-                .stream
-                .as_ref()
-                .ok_or(AAudioOutputError::NotConfigured)?;
-            if let Err(error) = stream.request_start() {
-                if let Some(error_code) = error_result_code(&error) {
-                    let stats = self.signals.mark_disconnected(error_code);
-                    trace_recovery("start_disconnected", stats, Some(&error.to_string()));
-                }
-                return Err(error);
-            }
-            Ok(())
-        }
-
-        fn recover_disconnected_stream_locked(&self, control: &mut OutputControl) -> Result<bool> {
-            let runtime_stats = self.signals.snapshot();
-            if self.state.load(Ordering::Acquire) != STATE_PLAYING
-                || runtime_stats.recovery_state == AudioRecoveryState::Stable
-            {
-                return Ok(false);
-            }
-            if runtime_stats.recovery_state == AudioRecoveryState::Failed
-                && control
-                    .next_recovery_at
-                    .is_some_and(|deadline| Instant::now() < deadline)
-            {
-                return Ok(true);
-            }
-            let format = control.format.ok_or(AAudioOutputError::NotConfigured)?;
-            let callback = Arc::clone(
-                control
-                    .callback
-                    .as_ref()
-                    .ok_or(AAudioOutputError::NotConfigured)?,
-            );
-            let old_stream = control.stream.take();
-            drop(old_stream);
-            // Closing the old stream may itself deliver its final error callback.
-            // Publish Recovering only after close returns so a stale callback
-            // cannot overwrite the new attempt's state.
-            let stats = self.signals.begin_recovery();
-            let error_text = result_text(stats.last_error_code);
-            trace_recovery("recovery_started", stats, Some(&error_text));
-            let new_stream = match self.open_stream(format, callback) {
-                Ok(stream) => stream,
-                Err(error) => {
-                    let error_code = error_result_code(&error)
-                        .unwrap_or_else(|| self.signals.snapshot().last_error_code);
-                    let stats = self.signals.recovery_failed(error_code);
-                    control.next_recovery_at = Some(Instant::now() + RECOVERY_RETRY_DELAY);
-                    trace_recovery("recovery_open_failed", stats, Some(&error.to_string()));
-                    return Err(error);
-                }
-            };
-            if let Err(error) = new_stream.request_start() {
-                let error_code = error_result_code(&error)
-                    .unwrap_or_else(|| self.signals.snapshot().last_error_code);
-                let stats = self.signals.recovery_failed(error_code);
-                control.next_recovery_at = Some(Instant::now() + RECOVERY_RETRY_DELAY);
-                trace_recovery("recovery_start_failed", stats, Some(&error.to_string()));
-                drop(new_stream);
-                return Err(error);
-            }
-            control.stream = Some(new_stream);
-            let stats = self
-                .signals
-                .recovery_succeeded()
-                .unwrap_or_else(|| self.signals.snapshot());
-            control.next_recovery_at = None;
-            let stage = if stats.recovery_state == AudioRecoveryState::Stable {
-                "recovered"
-            } else {
-                // The newly started stream disconnected asynchronously before
-                // recovery could commit. Keep it visible and retry next tick.
-                "recovery_redisconnected"
-            };
-            trace_recovery(stage, stats, None);
-            Ok(true)
-        }
-
-        fn close_stream_locked(
-            &self,
-            control: &mut OutputControl,
-            request_stop: bool,
-        ) -> Result<()> {
-            let stream = control.stream.take();
-            if let Some(stream) = stream {
-                let result = if request_stop {
-                    stream.request_stop()
-                } else {
-                    Ok(())
-                };
-                drop(stream);
-                if let Err(error) = result
-                    && !is_disconnected_error(&error)
-                {
-                    return Err(error);
-                }
-            }
-            Ok(())
-        }
-
-        fn open_stream(
-            &self,
-            format: PcmFormat,
-            callback: Arc<CallbackState>,
-        ) -> Result<StreamHandle> {
+        fn open(format: PcmFormat, callback: Arc<CallbackState>) -> Result<StreamHandle> {
             let mut raw_builder = ptr::null_mut();
             check_result(
                 unsafe { AAudio_createStreamBuilder(&mut raw_builder) },
@@ -1007,21 +391,81 @@ pub mod aaudio {
         }
     }
 
-    impl Default for AAudioOutput {
-        fn default() -> Self {
-            Self::new(AAudioOutputConfig::default())
+    impl Drop for StreamHandle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = AAudioStream_close(self.raw.as_ptr());
+            }
         }
     }
 
-    impl Drop for AAudioOutput {
-        fn drop(&mut self) {
-            self.state.store(STATE_STOPPED, Ordering::Release);
-            if let Ok(control) = self.control.get_mut()
-                && let Some(stream) = control.stream.take()
-            {
-                let _ = stream.request_stop();
-                drop(stream);
+    pub struct AAudioOutput {
+        output: CallbackOutput<StreamHandle>,
+    }
+
+    impl AAudioOutput {
+        pub fn new(config: AAudioOutputConfig) -> Self {
+            Self {
+                output: CallbackOutput::new(config.ring_buffer),
             }
+        }
+
+        pub fn configure(&self, format: PcmFormat) -> Result<()> {
+            self.output.configure(format)
+        }
+
+        pub fn start(&self) -> Result<()> {
+            self.output.start()
+        }
+
+        pub fn pause(&self) -> Result<()> {
+            self.output.pause()
+        }
+
+        pub fn stop(&self) -> Result<()> {
+            self.output.stop()
+        }
+
+        pub fn set_volume(&self, volume: f32) {
+            self.output.set_volume(volume)
+        }
+
+        pub fn volume(&self) -> f32 {
+            self.output.volume()
+        }
+
+        pub fn set_playback_rate(&self, rate: f64) {
+            self.output.set_playback_rate(rate)
+        }
+
+        pub fn can_accept_audio_frame(&self) -> bool {
+            self.output.can_accept_audio_frame()
+        }
+
+        pub fn push(&self, frame: PcmAudioFrame) -> Result<AudioPushResult> {
+            self.output.push(frame)
+        }
+
+        pub fn state(&self) -> AudioOutputState {
+            self.output.state()
+        }
+
+        pub fn stats(&self) -> Result<AudioRingBufferStats> {
+            self.output.stats()
+        }
+
+        pub fn runtime_stats(&self) -> AudioOutputRuntimeStats {
+            self.output.runtime_stats()
+        }
+
+        pub fn clock_snapshot(&self) -> Result<AudioClockSnapshot> {
+            self.output.clock_snapshot()
+        }
+    }
+
+    impl Default for AAudioOutput {
+        fn default() -> Self {
+            Self::new(AAudioOutputConfig::default())
         }
     }
 
@@ -1062,6 +506,16 @@ pub mod aaudio {
             AAudioOutput::can_accept_audio_frame(self)
         }
 
+        fn queued_output_duration(&self) -> std::time::Duration {
+            self.output.queued_output_duration()
+        }
+
+        fn finish_input(&mut self) -> crate::audio::Result<()> {
+            self.output
+                .finish_input()
+                .map_err(|e| crate::audio::AudioError::Backend(e.to_string()))
+        }
+
         fn push(&mut self, frame: PcmAudioFrame) -> crate::audio::Result<AudioPushResult> {
             AAudioOutput::push(self, frame)
                 .map_err(|error| crate::audio::AudioError::Backend(error.to_string()))
@@ -1097,8 +551,12 @@ pub mod aaudio {
         let Some(sample_count) = (num_frames as usize).checked_mul(state.ring.channels()) else {
             return AAUDIO_CALLBACK_RESULT_STOP;
         };
-        let output =
-            unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<f32>(), sample_count) };
+        if sample_count > isize::MAX as usize / std::mem::size_of::<f32>() {
+            return AAUDIO_CALLBACK_RESULT_STOP;
+        }
+        // SAFETY: the stream exclusively lends the requested F32 output
+        // block to this callback until it returns.
+        let output = unsafe { device_buffer(audio_data.cast::<f32>(), sample_count) };
         state.ring.read_interleaved(output);
         AAUDIO_CALLBACK_RESULT_CONTINUE
     }
@@ -1114,24 +572,7 @@ pub mod aaudio {
         let state = unsafe { &*user_data.cast::<CallbackState>() };
         // AAudio requires close/rebuild outside the callback. This path remains
         // realtime-safe: it only publishes the error and recovery transition.
-        state.signals.set_disconnected_from_callback(error);
-    }
-
-    fn validate_format(format: PcmFormat) -> Result<()> {
-        match format.sample_format {
-            PcmSampleFormat::F32Interleaved => {}
-        }
-        if format.sample_rate == 0
-            || format.sample_rate > i32::MAX as u32
-            || format.channels == 0
-            || format.channels > i32::MAX as u32
-        {
-            return Err(AAudioOutputError::InvalidFormat {
-                sample_rate: format.sample_rate,
-                channels: format.channels,
-            });
-        }
-        Ok(())
+        state.disconnected(error);
     }
 
     fn check_result(result: AAudioResult, operation: &'static str) -> Result<()> {
@@ -1155,79 +596,64 @@ pub mod aaudio {
             .into_owned()
     }
 
-    fn error_result_code(error: &AAudioOutputError) -> Option<AAudioResult> {
-        match error {
-            AAudioOutputError::AAudio { result, .. } => Some(*result),
-            _ => None,
-        }
-    }
+    #[test]
+    #[ignore = "requires an Android device or emulator with an AAudio output route"]
+    fn silent_callback_consumes_frames_across_pause_and_reconfigure() {
+        use std::time::{Duration, Instant};
 
-    fn is_disconnected_error(error: &AAudioOutputError) -> bool {
-        matches!(
-            error,
-            AAudioOutputError::AAudio {
-                result: AAUDIO_ERROR_DISCONNECTED,
-                ..
+        let output = AAudioOutput::default();
+        let format = PcmFormat::f32_interleaved(48_000, 2);
+        let enqueue = |millis: u64| {
+            let pushed = output
+                .push(PcmAudioFrame {
+                    format,
+                    pts: Some(Duration::from_millis(millis)),
+                    frames: 4800,
+                    samples: vec![0.0; 9600],
+                })
+                .unwrap();
+            assert_eq!(pushed.accepted_frames, 4800);
+            assert_eq!(pushed.dropped_frames, 0);
+        };
+        let drain = |millis: u64| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let clock = output.clock_snapshot().unwrap();
+                if clock.queued_frames == 0 {
+                    assert_eq!(clock.media_time, Some(Duration::from_millis(millis)));
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "AAudio failed to drain: {clock:?}, {:?}",
+                    output.runtime_stats()
+                );
+                std::thread::sleep(Duration::from_millis(5));
             }
-        )
-    }
-
-    fn trace_recovery(stage: &'static str, stats: AudioOutputRuntimeStats, reason: Option<&str>) {
-        trace::diagnostic(
-            serde_json::json!({
-                "event": "aaudio_recovery",
-                "stage": stage,
-                "state": stats.recovery_state.as_str(),
-                "lastErrorCode": stats.last_error_code,
-                "recoveryAttempts": stats.recovery_attempts,
-                "recoveryCount": stats.recovery_count,
-                "recoveryFailures": stats.recovery_failures,
-                "transitionSequence": stats.transition_sequence,
-                "reason": reason,
-            })
-            .to_string(),
-        );
-    }
-
-    fn offset_pts_scaled(
-        pts: Duration,
-        frames: usize,
-        sample_rate: u32,
-        media_frames_per_output_frame: f64,
-    ) -> Option<Duration> {
-        if sample_rate == 0 {
-            return Some(pts);
-        }
-        let media_frames = frames as f64 * media_frames_per_output_frame.max(0.0);
-        Some(pts + Duration::from_secs_f64(media_frames / sample_rate as f64))
-    }
-
-    fn normalize_playback_rate(rate: f64) -> f64 {
-        if rate.is_finite() && rate > 0.0 {
-            rate.clamp(0.25, 16.0)
-        } else {
-            1.0
-        }
-    }
-
-    fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
-        mutex.lock().map_err(|_| AAudioOutputError::LockPoisoned)
-    }
-
-    fn decode_state(state: u8) -> AudioOutputState {
-        match state {
-            STATE_PLAYING => AudioOutputState::Playing,
-            STATE_PAUSED => AudioOutputState::Paused,
-            _ => AudioOutputState::Stopped,
-        }
-    }
-
-    fn decode_recovery_state(state: u8) -> AudioRecoveryState {
-        match state {
-            RECOVERY_DISCONNECTED => AudioRecoveryState::Disconnected,
-            RECOVERY_RECOVERING => AudioRecoveryState::Recovering,
-            RECOVERY_FAILED => AudioRecoveryState::Failed,
-            _ => AudioRecoveryState::Stable,
-        }
+        };
+        output.configure(format).unwrap();
+        enqueue(1000);
+        assert_eq!(output.stats().unwrap().queued_frames, 4800);
+        output.start().unwrap();
+        drain(1100);
+        output.pause().unwrap();
+        assert_eq!(output.state(), AudioOutputState::Paused);
+        // The platform transition to Paused is asynchronous. Allow pending
+        // callbacks to finish before placing the next silent block.
+        std::thread::sleep(Duration::from_millis(100));
+        enqueue(2400);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(output.stats().unwrap().queued_frames, 4800);
+        output.start().unwrap();
+        drain(2500);
+        assert_eq!(output.stats().unwrap().read_frames, 9600);
+        output.pause().unwrap();
+        output.stop().unwrap();
+        output.configure(format).unwrap();
+        enqueue(5000);
+        output.start().unwrap();
+        drain(5100);
+        output.stop().unwrap();
+        assert_eq!(output.state(), AudioOutputState::Stopped);
     }
 }

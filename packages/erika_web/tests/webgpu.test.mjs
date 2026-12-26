@@ -1,4 +1,5 @@
 import test from "node:test";
+import { mockSubtitleImage } from "./subtitle-image.mjs";
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { WebGpuRenderer } from "../renderer_webgpu.js";
@@ -838,4 +839,191 @@ test("scripts/web_npm_package.py RUNTIME includes every local JS module imported
       );
     }
   }
+});
+
+test("WebGPU switches subtitle viewport and shader resolution together", async () => {
+  const { gpu, canvas, log } = createMockWebGpu();
+  const renderer = await WebGpuRenderer.create(canvas, { gpu });
+  renderer.size(640, 640, 1920, 1080);
+  renderer.upload({ displayWidth: 1920, displayHeight: 1080 });
+  renderer.subtitleImages = [{ bindGroup: { entries: [] } }];
+  for (const layout of ["picture", "output", "picture"]) {
+    renderer.begin(layout);
+    renderer.subtitles();
+    renderer.end();
+    const picture = [0, 140, 640, 360, 0, 1];
+    const target = layout === "output" ? [0, 0, 640, 640, 0, 1] : picture;
+    assert.deepEqual(log.renderDrawDetails.at(-2).viewport, picture);
+    assert.deepEqual(log.renderDrawDetails.at(-1).viewport, target);
+    const write = log.bufferWrites.findLast((w) => w.buffer === renderer.frameUniformBuffer);
+    const uniforms = new Uint32Array(write.bytes.buffer, write.bytes.byteOffset, 12);
+    assert.equal(uniforms[3], Number(layout === "output"));
+  }
+});
+
+test("WebGPU retains subtitle textures and uniforms until dimensions or count change", async () => {
+  const { gpu, canvas, device, log } = createMockWebGpu();
+  const renderer = await WebGpuRenderer.create(canvas, { gpu });
+  const module = mockSubtitleImage();
+  const masks = [];
+  device.queue.writeTexture = ({ texture }, data, layout, size) => {
+    assert.equal(data.buffer, module.HEAPU8.buffer);
+    assert.equal(layout.bytesPerRow, 5);
+    assert.equal(data.byteLength, size.width + 5);
+    masks.push(texture);
+  };
+  renderer.updateSubtitles(module, 1, 1);
+  const [a] = renderer.subtitleImages;
+  const writes = log.writeBuffers;
+  renderer.updateSubtitles(module, 1, 1, 1);
+  assert.equal(log.writeBuffers, writes);
+  module._erika_image_color = () => 0xff0000ff;
+  renderer.updateSubtitles(module, 1, 1, 1);
+  assert.equal(log.writeBuffers, writes + 1);
+  assert.equal(masks.length, 1);
+  assert.equal(a.color[3], 0);
+  renderer.updateSubtitles(module, 1, 1, 2);
+  assert.equal(log.writeBuffers, writes + 1);
+  assert.equal(masks[0], masks[1]);
+  module._erika_image_width = () => 2;
+  module._erika_image_next = (p) => p === 1 ? 2 : 0;
+  renderer.updateSubtitles(module, 1, 1, 2);
+  const [b, c] = renderer.subtitleImages;
+  assert.equal(masks.length, 4);
+  assert.notEqual(a.texture, b.texture);
+  assert.ok(log.destroyedObjects.has(a.texture));
+  assert.ok(log.destroyedObjects.has(a.uniformBuffer));
+  renderer.updateSubtitles(module, 2, 1, 2);
+  assert.ok(log.destroyedObjects.has(c.texture));
+  assert.ok(log.destroyedObjects.has(c.uniformBuffer));
+  assert.ok(!log.destroyedObjects.has(b.texture));
+  renderer.destroy();
+  assert.ok(log.destroyedObjects.has(b.texture));
+  assert.ok(log.destroyedObjects.has(b.uniformBuffer));
+});
+
+test("WebGPU reuses only live mask keys and releases all evicted and hidden resources", async () => {
+  const { gpu, canvas, log } = createMockWebGpu();
+  const renderer = await WebGpuRenderer.create(canvas, { gpu });
+  const module = mockSubtitleImage();
+  const frame = (key) => {
+    module._erika_subtitle_mask_key = () => key;
+    renderer.updateSubtitles(module, 1, 1, 2);
+    return renderer.subtitleImages[0];
+  };
+  const original = log.writeTextures;
+  const first = frame(1);
+  const second = frame(2);
+  assert.notEqual(first, second);
+  assert.equal(frame(1), first);
+  assert.equal(log.writeTextures, original + 2);
+  const live = [];
+  for (let i = 3; i <= 10; ++i) live.push(frame(i));
+  for (const item of [first, second]) {
+    assert.ok(log.destroyedObjects.has(item.texture));
+    assert.ok(log.destroyedObjects.has(item.uniformBuffer));
+  }
+  for (const item of live) assert.ok(!log.destroyedObjects.has(item.texture));
+  renderer.clearSubtitles();
+  for (const item of live) {
+    assert.ok(log.destroyedObjects.has(item.texture));
+    assert.ok(log.destroyedObjects.has(item.uniformBuffer));
+  }
+  assert.notEqual(frame(10), live.at(-1));
+  renderer.destroy();
+});
+
+test("WebGPU adapts a VideoFrame once when only canvas copies are accepted", async (t) => {
+  const { gpu, canvas, device } = createMockWebGpu();
+  const renderer = await WebGpuRenderer.create(canvas, { gpu });
+  const prior = Object.getOwnPropertyDescriptor(globalThis, "OffscreenCanvas");
+  t.after(() => {
+    renderer.destroy();
+    if (prior) Object.defineProperty(globalThis, "OffscreenCanvas", prior);
+    else delete globalThis.OffscreenCanvas;
+  });
+  let attempts = 0;
+  const copies = [], frames = [];
+  globalThis.OffscreenCanvas = class {
+    constructor(w, h) { this.width = w; this.height = h; }
+    getContext(type) {
+      assert.equal(type, "2d");
+      return {
+        canvas: this,
+        drawImage(frame, x, y, w, h) {
+          assert.equal(this.globalCompositeOperation, "copy");
+          assert.deepEqual([x, y, w, h], [0, 0, this.canvas.width, this.canvas.height]);
+          frames.push(frame);
+        },
+      };
+    }
+  };
+  device.queue.copyExternalImageToTexture = ({ source }, dest, size) => {
+    if (!(source instanceof OffscreenCanvas)) {
+      attempts++;
+      throw new TypeError("Unsupported image source");
+    }
+    assert.equal(dest.texture, renderer.videoTexture);
+    assert.deepEqual(size, { width: source.width, height: source.height });
+    copies.push(source);
+  };
+  const a = { displayWidth: 640, displayHeight: 360 };
+  const b = { codedWidth: 1280, codedHeight: 720 };
+  renderer.upload(a);
+  renderer.upload(a);
+  renderer.upload(b);
+  assert.equal(attempts, 1);
+  assert.deepEqual(frames, [a, a, b]);
+  assert.equal(copies.length, 3);
+  assert.ok(copies.every((item) => item === copies[0]));
+  assert.equal(renderer.videoFrameSerial, 3);
+  renderer.clearVideo();
+  assert.equal(copies[0].width, 0);
+  renderer.upload(b);
+  assert.notEqual(copies[3], copies[0]);
+  assert.equal(attempts, 1);
+});
+
+test("WebGPU propagates errors from invalid frames without claiming a display", async () => {
+  const { gpu, canvas, device } = createMockWebGpu();
+  const renderer = await WebGpuRenderer.create(canvas, { gpu });
+  const failed = new DOMException("Frame was closed", "InvalidStateError");
+  device.queue.copyExternalImageToTexture = () => { throw failed; };
+  assert.throws(() => renderer.upload({ displayWidth: 640, displayHeight: 360 }), failed);
+  assert.equal(renderer.hasVideo, false);
+  assert.equal(renderer.videoFrameSerial, 0);
+  renderer.destroy();
+});
+
+test("clearing WebGPU video frees frame-sized resources while retaining the SR model", async () => {
+  const { gpu, canvas, log } = createMockWebGpu();
+  const planner = createFakePlanner();
+  const renderer = await WebGpuRenderer.create(canvas, {
+    gpu, srPlannerFactory: () => planner, availableModes: ["off", "anime4k_s"],
+  });
+  await renderer.setUpscaler("anime4k_s");
+  const frame = { displayWidth: 640, displayHeight: 360 };
+  renderer.size(1280, 720, 640, 360);
+  renderer.upload(frame);
+  renderer.begin();
+  renderer.end();
+  const model = renderer.srActive;
+  const owned = [renderer.videoTexture, renderer.srOutputTexture,
+    renderer.srParamsBuffer, renderer.srArenaBuffer];
+  assert.ok(owned.every(Boolean));
+  renderer.clearVideo();
+  renderer.clearVideo();
+  assert.ok(owned.every((r) => log.destroyedObjects.has(r)));
+  assert.equal(renderer.hasVideo, false);
+  assert.equal(renderer.srActive, model);
+  assert.ok(!log.destroyedObjects.has(renderer.dummyRgbaTexture));
+  renderer.begin();
+  renderer.end();
+  assert.equal(log.computePasses, 1);
+  renderer.upload(frame);
+  renderer.begin();
+  renderer.end();
+  assert.equal(log.computePasses, 2);
+  assert.equal(log.boundDestroyedResource, false);
+  renderer.destroy();
 });

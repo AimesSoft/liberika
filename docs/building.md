@@ -396,27 +396,36 @@ cargo test --workspace               # unit + integration tests
 - Android: per-ABI `liberika_capi.so` plus the matching NDK
   `libc++_shared.so`; `liberika_capi.a` is also available for native embedders.
 
-Android FFmpeg keeps the H.264, HEVC, MPEG-2, MPEG-4, VP8, VP9, and AV1
-MediaCodec decoders enabled. The intended hardware path asks MediaCodec for
-software-readable YUV frames and reuses the shared wgpu upload/composition
-pipeline, preserving subtitles, danmaku, and screenshots. This is hardware
-decode with a CPU upload, not a zero-copy Surface path; metrics must report it
-accordingly. If AV1 MediaCodec cannot open or fails while decoding, the software
-path explicitly selects FFmpeg's `libdav1d` decoder. `xtask` builds dav1d 1.5.1
-from source for every target, including Windows and OpenHarmony, with both 8-bit and
-high-bit-depth support; the 32-bit Android x86 slice disables assembly to
-preserve PIC safety.
+Android FFmpeg enables H.264, HEVC, MPEG-2, MPEG-4, VP8, VP9 and AV1 MediaCodec decoders.
+With compatible hardware, Vulkan imports Surface output through AHardwareBuffer.
+ByteBuffer output uses CPU upload and has separate counters. The H.264
+MediaCodec path uses four-byte start codes for length-prefixed streams.
+The standard bitstream filter keeps its original defaults. AV1 software
+fallback uses dav1d 1.5.1 with 8-bit and high-bit-depth support. The 32-bit
+Android x86 build disables assembly for PIC compatibility. Bundled FFmpeg
+and dav1d require usable SVE before selecting SVE2 on ARM64.
+
+### Run Android kernel tests
+
+On Linux or macOS, install the matching Rust target, set `ANDROID_NDK_HOME`
+and put `adb` on PATH. With multiple devices, set `ANDROID_SERIAL`.
+The runner builds dependencies, stages the Rust test binary and fixtures
+under a temporary directory on the selected device, and removes the directory
+on exit. It accepts Rust test filters.
+
+```sh
+python3 scripts/check_android.py renderer::wgpu::
+python3 scripts/check_android.py
+```
 
 ### Verify Android output negotiation
 
-Android's optional high-headroom mode is `ExtendedLinear`, implemented as FP16
-extended-linear scRGB. It is not HDR10/PQ and does not emit HDR10 metadata. SDR
-uses the normal `TextureView`; an extended-linear request uses a `SurfaceView`
-hosted with Flutter Hybrid Composition. Activation additionally requires an
-HDR-capable display, Vulkan, `Rgba16Float` in the wgpu surface capabilities,
-and successful post-configure readback of `ADATASPACE_SCRGB_LINEAR`
-(`406913024`, `0x18410000`). API 26 remains supported, but API 26/27 cannot use
-the native-window dataspace API and therefore fall back to SDR with reason `5`.
+For automatic HDR10 selection and SDR fallback, see the
+[rendering guide](rendering.md). SDR uses `TextureView`. For opaque video,
+`Auto` and `ExtendedLinear` use `SurfaceView` with Flutter Hybrid Composition.
+`ExtendedLinear` requires an HDR-capable display, a Vulkan `Rgba16Float` surface
+and successful `ADATASPACE_SCRGB_LINEAR` readback (`406913024`, `0x18410000`).
+API 26/27 lack the native window dataspace API and use SDR with reason `5`.
 
 Use `getOutputStatus()` in Flutter or
 `erika_presenter_get_output_status()` in a native harness; never infer active

@@ -1130,6 +1130,31 @@ void main() {
     await player.dispose();
   });
 
+  test('subtitle layout uses the shared table and supports older runtimes', () async {
+    var supported = true;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(playerChannel, (MethodCall call) async {
+      playerCalls.add(call);
+      if (call.method == 'create') return 7;
+      if (call.method != 'invokeJson') return null;
+      return supported
+          ? '{"ok":true,"status":0,"value":null}'
+          : '{"ok":false,"status":3,"code":"unknown_method"}';
+    });
+    final player = ErikaPlayer();
+    for (final layout in ErikaSubtitleLayout.values) {
+      expect(await player.setSubtitleLayout(layout), isTrue);
+      expect(playerCalls.last.arguments, <String, Object?>{
+        'playerId': 7,
+        'method': 'setSubtitleLayout',
+        'arguments': <String, Object?>{'layout': layout.index},
+      });
+    }
+    supported = false;
+    expect(await player.setSubtitleLayout(ErikaSubtitleLayout.output), isFalse);
+    await player.dispose();
+  });
+
   test('mute and the volume go through the JSON method table', () async {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(playerChannel, (MethodCall call) async {
@@ -1464,7 +1489,8 @@ void main() {
     },
   );
 
-  testWidgets('changing extended-linear headroom recreates the Android view', (
+  testWidgets('Android recreates views for headroom, output and alpha changes',
+      (
     WidgetTester tester,
   ) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
@@ -1484,13 +1510,28 @@ void main() {
       MethodCall call,
     ) async {
       platformViewCalls.add(call);
-      return null;
+      final arguments = call.arguments as Map<Object?, Object?>?;
+      return switch (call.method) {
+        'create' when arguments?['hybrid'] != true => 1,
+        'resize' => <String, Object?>{
+            'width': arguments!['width'],
+            'height': arguments['height'],
+          },
+        _ => null,
+      };
     });
     final automatic = ErikaPlayer(outputMode: ErikaOutputMode.extendedLinear);
     final explicit = ErikaPlayer(
       outputMode: ErikaOutputMode.extendedLinear,
       edrHeadroom: 2.5,
     );
+    final autoHdr10 = ErikaPlayer(outputMode: ErikaOutputMode.auto);
+    final alpha = ErikaPlayer(
+      outputMode: ErikaOutputMode.auto,
+      videoAlphaMode: ErikaVideoAlphaMode.packedAlphaRight,
+    );
+    final sdr = ErikaPlayer();
+    final players = [automatic, explicit, autoHdr10, alpha, sdr];
     try {
       Widget view(ErikaPlayer player) => Directionality(
             textDirection: TextDirection.ltr,
@@ -1501,15 +1542,15 @@ void main() {
             ),
           );
 
-      await tester.pumpWidget(view(automatic));
-      await tester.pumpAndSettle();
-      await tester.pumpWidget(view(explicit));
-      await tester.pumpAndSettle();
+      for (final player in players) {
+        await tester.pumpWidget(view(player));
+        await tester.pumpAndSettle();
+      }
 
       final createCalls = platformViewCalls
           .where((MethodCall call) => call.method == 'create')
           .toList(growable: false);
-      expect(createCalls, hasLength(2));
+      expect(createCalls, hasLength(players.length));
       final creationParams = createCalls.map((MethodCall call) {
         final arguments = call.arguments as Map<Object?, Object?>;
         return const StandardMessageCodec().decodeMessage(
@@ -1518,9 +1559,25 @@ void main() {
       }).toList(growable: false);
       expect(creationParams[0]['requestedHdrHeadroom'], 0.0);
       expect(creationParams[1]['requestedHdrHeadroom'], 2.5);
+      expect(creationParams[2], <String, Object?>{
+        'outputMode': ErikaOutputMode.auto.nativeValue,
+        'composition': 'hybrid',
+      });
+      expect(creationParams[3], <String, Object?>{
+        'outputMode': ErikaOutputMode.sdr.nativeValue,
+        'videoAlphaMode': ErikaVideoAlphaMode.packedAlphaRight.nativeValue,
+      });
+      expect(creationParams[4], <String, Object?>{'outputMode': 0});
+      expect(
+        createCalls.map((call) => (call.arguments as Map)['viewType']),
+        [
+          ...List.filled(3, 'erika_flutter/hdr_video_view'),
+          ...List.filled(2, 'erika_flutter/video_view'),
+        ],
+      );
       expect(
         playerCalls.where((MethodCall call) => call.method == 'attachView'),
-        hasLength(2),
+        hasLength(players.length),
       );
       expect(
         playerCalls.where((MethodCall call) => call.method == 'detachView'),
@@ -1529,8 +1586,9 @@ void main() {
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpAndSettle();
-      await automatic.dispose();
-      await explicit.dispose();
+      for (final player in players) {
+        await player.dispose();
+      }
       debugDefaultTargetPlatformOverride = null;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(SystemChannels.platform_views, null);
@@ -1790,6 +1848,24 @@ void main() {
     expect(call.arguments, <String, Object?>{'playerId': 7});
 
     await player.dispose();
+  });
+
+  test('Android Auto decodes the native HDR10 signal and fallback reasons', () {
+    final status = ErikaOutputStatus.fromMap(<String, Object?>{
+      'requestedMode': 3,
+      'activeEncoding': 3,
+      'surfaceFormat': 1,
+      'nativeDataSpace': 0x09c60000,
+    });
+    expect(status.requestedMode, ErikaOutputMode.auto);
+    expect(status.activeEncoding, ErikaActiveOutputEncoding.hdr10Pq);
+    expect(status.surfaceFormat, ErikaOutputSurfaceFormat.tenBitUnorm);
+    expect(status.nativeDataSpace, 0x09c60000);
+    expect(status.extendedLinearActive, isFalse);
+    for (final reason in ErikaOutputFallbackReason.values) {
+      expect(ErikaOutputFallbackReason.fromNativeValue(reason.nativeValue),
+          reason);
+    }
   });
 
   test(

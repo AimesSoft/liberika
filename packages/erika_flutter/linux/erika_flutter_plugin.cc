@@ -3,6 +3,7 @@
 #include "erika_pending_opens.h"
 #include "native_video_surface.h"
 #include "presenter_worker.h"
+#include "texture_pixels.h"
 
 #pragma weak erika_presenter_capture_frame_rgba_with_danmaku
 #include <atomic>
@@ -20,9 +21,9 @@
 #include <string>
 #include <vector>
 
-// Main-thread producers never modify published pixels. Flutter's raster
-// thread keeps the returned buffer alive until its next copy_pixels call.
-struct Pixels { uint32_t width = 1, height = 1; std::vector<uint8_t> rgba{0,0,0,255}; };
+// The raster thread keeps the published buffer alive until its next
+// copy_pixels call. Only fully retired storage can return to the worker.
+using Pixels = erika::TexturePixels;
 struct PixelState { std::mutex mutex; std::shared_ptr<Pixels> pending, published = std::make_shared<Pixels>(); };
 typedef struct { FlPixelBufferTexture parent; PixelState* pixels; } ErikaTexture;
 typedef struct { FlPixelBufferTextureClass parent_class; } ErikaTextureClass;
@@ -77,6 +78,7 @@ struct Player {
   // Only the owner accesses handle and frame target state.
   ErikaPresenterHandle* handle = nullptr;
   uint32_t frame_width = 1, frame_height = 1;
+  erika::TexturePixelPool frame_pixels;
   int64_t frame_texture = 0, frame_epoch = 0;
   bool traced = false;
   std::string surface_error;
@@ -91,6 +93,7 @@ struct Player {
   void DetachFence() {
     worker.Call([this] {
       frame_texture = 0;
+      frame_pixels.Clear();
       if (handle) erika_presenter_detach_surface(handle);
     });
   }
@@ -220,8 +223,7 @@ static void tick(Plugin* plugin, Player* player, int64_t id) {
     ErikaPresenterStats stats{};
     check(erika_presenter_render_tick(player->handle, start / 1000000.0, &stats));
     if (deliver && texture) {
-      pixels = std::make_shared<Pixels>();
-      pixels->rgba.resize(static_cast<size_t>(player->frame_width) * player->frame_height * 4);
+      pixels = player->frame_pixels.Acquire(player->frame_width, player->frame_height);
       const auto status = erika_presenter_copy_flutter_frame_rgba(player->handle,
         pixels->rgba.data(), pixels->rgba.size(), &pixels->width, &pixels->height);
       if (status != ErikaStatus_Ok) { pixels.reset(); if (status != ErikaStatus_NoEvent) check(status); }
@@ -281,7 +283,11 @@ static void tick(Plugin* plugin, Player* player, int64_t id) {
 static void target_changed(Player& player) {
   ++player.epoch;
   const auto texture = player.texture, epoch = player.epoch;
-  player.worker.Post([&player, texture, epoch] { player.frame_texture = texture; player.frame_epoch = epoch; });
+  player.worker.Post([&player, texture, epoch] {
+    player.frame_pixels.Clear();
+    player.frame_texture = texture;
+    player.frame_epoch = epoch;
+  });
 }
 static void detach_texture(Plugin* plugin, int64_t id) {
   for (auto& item : plugin->players) if (item.second->texture == id) {
