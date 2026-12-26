@@ -3395,10 +3395,28 @@ fn ensure_gas_preprocessor_executable(path: &Path) -> Result<()> {
         return Ok(());
     }
     let shell = posix_shell().context("required POSIX shell was not found")?;
-    run(Command::new(shell).arg("-lc").arg(format!(
-        "chmod +x {}",
-        shell_quote(&path_to_forward_slashes(path))
-    )))
+    let mut command = gas_preprocessor_chmod_command(&shell, path);
+    run(&mut command)
+}
+
+fn gas_preprocessor_chmod_command(shell: &Path, path: &Path) -> Command {
+    let target = path_to_forward_slashes(path);
+    if let Some(chmod) = shell
+        .parent()
+        .map(|dir| dir.join("chmod.exe"))
+        .filter(|candidate| candidate.is_file())
+    {
+        let mut command = Command::new(chmod);
+        command.arg("+x").arg(target);
+        return command;
+    }
+    let mut command = Command::new(shell);
+    command
+        .arg("-c")
+        .arg(format!("chmod +x {}", shell_quote(&target)))
+        .env("MSYS2_PATH_TYPE", "inherit")
+        .env("MSYS2_ARG_CONV_EXCL", "*");
+    command
 }
 
 fn apply_ffmpeg_assembler_path(command: &mut Command, target: NativeTarget, dir: Option<&Path>) {
@@ -4881,7 +4899,7 @@ fn android_sdk_cmake_tool(tool: &str) -> Option<PathBuf> {
 }
 
 fn posix_shell() -> Option<PathBuf> {
-    msys2_usr_bin()
+    preferred_windows_posix_bin()
         .map(|dir| dir.join("sh.exe"))
         .filter(|path| path.is_file())
         .or_else(|| which("sh"))
@@ -4902,7 +4920,7 @@ fn posix_shell() -> Option<PathBuf> {
 }
 
 fn gnu_make() -> Option<PathBuf> {
-    msys2_usr_bin()
+    preferred_windows_posix_bin()
         .map(|dir| dir.join("make.exe"))
         .filter(|path| path.is_file())
         .or_else(|| which("make"))
@@ -4917,12 +4935,54 @@ fn gnu_make() -> Option<PathBuf> {
         .or_else(android_ndk_make)
 }
 
-fn msys2_usr_bin() -> Option<PathBuf> {
-    env::var_os("MSYS2_ROOT")
+fn preferred_windows_posix_bin() -> Option<PathBuf> {
+    let explicit_msys2_root = env::var_os("MSYS2_ROOT").map(PathBuf::from);
+    let program_files_dirs = ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(env::var_os)
         .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    select_windows_posix_bin(
+        explicit_msys2_root.as_deref(),
+        &program_files_dirs,
+        Path::new("C:/msys64/usr/bin"),
+        cfg!(all(windows, target_arch = "aarch64")),
+    )
+}
+
+fn select_windows_posix_bin(
+    explicit_msys2_root: Option<&Path>,
+    program_files_dirs: &[PathBuf],
+    default_msys2_bin: &Path,
+    prefer_native_git_on_arm64: bool,
+) -> Option<PathBuf> {
+    if let Some(msys2_bin) = explicit_msys2_root
         .map(|root| root.join("usr/bin"))
         .filter(|path| path.is_dir())
-        .or_else(|| existing_path("C:/msys64/usr/bin"))
+    {
+        return Some(msys2_bin);
+    }
+
+    let git_usr_bin = || {
+        program_files_dirs
+            .iter()
+            .map(|root| root.join("Git/usr/bin"))
+            .find(|dir| dir.join("sh.exe").is_file())
+    };
+    let msys2_default = || {
+        default_msys2_bin
+            .is_dir()
+            .then(|| default_msys2_bin.to_path_buf())
+    };
+
+    // On Windows ARM64, Git for Windows ships native ARM64 msys-2.0.dll/sh.exe,
+    // whereas C:\msys64\usr\bin runs under x64 emulation and can fail with
+    // STATUS_SINGLE_STEP (0x80000004) when spawning login/forked shells.
+    if prefer_native_git_on_arm64 {
+        git_usr_bin().or_else(msys2_default)
+    } else {
+        msys2_default().or_else(git_usr_bin)
+    }
 }
 
 fn windows_posix_bin_dirs() -> Vec<PathBuf> {
@@ -4988,7 +5048,7 @@ fn ffmpeg_make_command(
         .collect::<Vec<_>>()
         .join(" && ");
         command
-            .arg("-lc")
+            .arg("-c")
             .arg(make_line)
             .env("MSYS2_PATH_TYPE", "inherit")
             .env("MSYS2_ARG_CONV_EXCL", "*");
@@ -5030,8 +5090,8 @@ fn append_windows_posix_paths(command: &mut Command) {
     if !cfg!(windows) {
         return;
     }
-    if let Some(msys2_bin) = msys2_usr_bin() {
-        prepend_path_to_command(command, &msys2_bin);
+    if let Some(posix_bin) = preferred_windows_posix_bin() {
+        prepend_path_to_command(command, &posix_bin);
         return;
     }
     let dirs = windows_posix_bin_dirs();
@@ -6117,6 +6177,90 @@ mod tests {
         assert_eq!(paths[0], vs_bin);
         assert_eq!(paths[1], system_bin);
         assert!(paths.iter().any(|path| path == &msys_bin));
+    }
+
+    #[test]
+    fn windows_arm64_prefers_git_posix_bin_unless_msys2_root_is_explicit() {
+        let temp = env::temp_dir().join(format!(
+            "erika-xtask-posix-bin-select-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        let program_files = temp.join("Program Files");
+        let git_usr_bin = program_files.join("Git/usr/bin");
+        let default_msys2_bin = temp.join("msys64/usr/bin");
+        let explicit_msys2_root = temp.join("custom-msys2");
+        let explicit_msys2_bin = explicit_msys2_root.join("usr/bin");
+        fs::create_dir_all(&git_usr_bin).unwrap();
+        fs::create_dir_all(&default_msys2_bin).unwrap();
+        fs::create_dir_all(&explicit_msys2_bin).unwrap();
+        fs::write(git_usr_bin.join("sh.exe"), b"").unwrap();
+
+        assert_eq!(
+            select_windows_posix_bin(
+                None,
+                std::slice::from_ref(&program_files),
+                &default_msys2_bin,
+                true,
+            ),
+            Some(git_usr_bin.clone())
+        );
+        assert_eq!(
+            select_windows_posix_bin(
+                Some(&explicit_msys2_root),
+                std::slice::from_ref(&program_files),
+                &default_msys2_bin,
+                true,
+            ),
+            Some(explicit_msys2_bin)
+        );
+        assert_eq!(
+            select_windows_posix_bin(
+                None,
+                std::slice::from_ref(&program_files),
+                &default_msys2_bin,
+                false,
+            ),
+            Some(default_msys2_bin)
+        );
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn gas_preprocessor_chmod_avoids_login_shell() {
+        let temp = env::temp_dir().join(format!("erika-xtask-gas-chmod-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        let with_chmod = temp.join("with-chmod");
+        let without_chmod = temp.join("without-chmod");
+        fs::create_dir_all(&with_chmod).unwrap();
+        fs::create_dir_all(&without_chmod).unwrap();
+        let shell_with_chmod = with_chmod.join("sh.exe");
+        let chmod_exe = with_chmod.join("chmod.exe");
+        let shell_without_chmod = without_chmod.join("sh.exe");
+        fs::write(&shell_with_chmod, b"").unwrap();
+        fs::write(&chmod_exe, b"").unwrap();
+        fs::write(&shell_without_chmod, b"").unwrap();
+
+        let target = temp.join("tools/gas-preprocessor.pl");
+        let direct = gas_preprocessor_chmod_command(&shell_with_chmod, &target);
+        assert_eq!(direct.get_program(), chmod_exe.as_os_str());
+        assert_eq!(
+            direct.get_args().collect::<Vec<_>>(),
+            vec![
+                OsStr::new("+x"),
+                OsStr::new(&path_to_forward_slashes(&target))
+            ]
+        );
+
+        let fallback = gas_preprocessor_chmod_command(&shell_without_chmod, &target);
+        assert_eq!(fallback.get_program(), shell_without_chmod.as_os_str());
+        let args = fallback
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(args[0], "-c");
+        assert!(args[1].starts_with("chmod +x "));
+        let _ = fs::remove_dir_all(&temp);
     }
 
     #[cfg(windows)]
