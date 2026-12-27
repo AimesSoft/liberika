@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+use tokio_util::bytes::Bytes;
 
 mod http;
 mod local;
@@ -260,7 +261,7 @@ struct HttpRangeResponse {
 /// worker that will consume the rest of the body.
 struct StreamContinuation {
     response: reqwest::Response,
-    remainder: Vec<u8>,
+    remainder: Bytes,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1622,7 +1623,7 @@ fn stream_worker_main(
         let body = io.run(async move {
             let original = async move {
                 if let Some(chunk) = buffered {
-                    return Ok((response, Some(chunk.into())));
+                    return Ok((response, Some(chunk)));
                 }
                 let chunk = tokio::time::timeout(HTTP_STREAM_BODY_TIMEOUT, response.chunk())
                     .await
@@ -2799,7 +2800,7 @@ async fn fetch_http_range_with_history_async(
         let mut reached_eof = false;
         // Only transfer a body that spans the rest of the file. For a 200
         // the body loop discards the replayed prefix before the handoff.
-        let mut continue_body = stream_prefix
+        let continue_body = stream_prefix
             && open_ended
             && reported_total.is_some_and(|total| {
                 let remaining = total.saturating_sub(range.start);
@@ -2807,7 +2808,7 @@ async fn fetch_http_range_with_history_async(
                     && response.content_length()
                         == Some(if status == 206 { remaining } else { total })
             });
-        let mut remainder = Vec::new();
+        let mut remainder = Bytes::new();
         let body_result: std::result::Result<(), HttpRequestError> = async {
             let read_timeout = || {
                 timeouts
@@ -2832,11 +2833,11 @@ async fn fetch_http_range_with_history_async(
                 response_bytes = response_bytes.saturating_add(chunk.len() as u64);
                 let skip = skip_remaining.min(chunk.len() as u64) as usize;
                 skip_remaining -= skip as u64;
-                let chunk = &chunk[skip..];
-                let take = range.length.map_or(chunk.len(), |length| {
+                let payload = &chunk[skip..];
+                let take = range.length.map_or(payload.len(), |length| {
                     length
                         .saturating_sub(bytes.len() as u64)
-                        .min(chunk.len() as u64) as usize
+                        .min(payload.len() as u64) as usize
                 });
                 if take != 0 {
                     // Keep the original replay proof's scope: a tag learned
@@ -2848,16 +2849,16 @@ async fn fetch_http_range_with_history_async(
                         strong_etag = response_strong_etag.clone();
                     }
                 }
-                bytes.extend_from_slice(&chunk[..take]);
-                // Keep at most one extra handoff. For an unusually large
-                // socket chunk, reopen at the prefix boundary instead.
+                bytes.extend_from_slice(&payload[..take]);
                 if range
                     .length
                     .is_some_and(|length| bytes.len() as u64 >= length)
                 {
-                    continue_body &= chunk.len() - take <= HTTP_SMALL_STRIPE_BYTES as usize;
                     if continue_body {
-                        remainder.extend_from_slice(&chunk[take..]);
+                        // A single socket read may span several stripes. Pass its
+                        // unread tail without copying or reopening the same GET.
+                        // The worker applies backpressure at each stripe boundary.
+                        remainder = chunk.slice(skip + take..);
                     }
                     return Ok(());
                 }
