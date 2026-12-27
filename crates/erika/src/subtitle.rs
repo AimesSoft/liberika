@@ -329,6 +329,18 @@ impl SubtitleBitmapPlane {
         self
     }
 
+    /// The plane's rectangle in a `viewport_width` × `viewport_height`
+    /// picture.
+    ///
+    /// The canvas a subtitle was authored on (a PGS / DVB / DVD "video
+    /// descriptor", or a supersampled text canvas) is fitted into the
+    /// picture at one scale, centred: the subtitle keeps its shape and its
+    /// place in the canvas. The canvas can be proportioned other than the
+    /// picture it is shown on — a 16:9 PGS canvas whose subtitle sits in
+    /// the bottom bar, on a 2.39:1 frame whose bars were cropped away. The
+    /// whole canvas shrinks into the picture then, keeping its layout and
+    /// margins, instead of being cropped or stretched: a cover mapping cut
+    /// that subtitle off the bottom, per-axis scaling squashed its glyphs.
     pub fn scaled_rect(&self, viewport_width: u32, viewport_height: u32) -> (i32, i32, u32, u32) {
         if self.canvas_width == 0
             || self.canvas_height == 0
@@ -340,7 +352,7 @@ impl SubtitleBitmapPlane {
         let viewport_height = viewport_height.max(1) as f64;
         let canvas_width = self.canvas_width.max(1) as f64;
         let canvas_height = self.canvas_height.max(1) as f64;
-        let scale = (viewport_width / canvas_width).max(viewport_height / canvas_height);
+        let scale = (viewport_width / canvas_width).min(viewport_height / canvas_height);
         let offset_x = (viewport_width - canvas_width * scale) * 0.5;
         let offset_y = (viewport_height - canvas_height * scale) * 0.5;
         (
@@ -2986,7 +2998,35 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     fn bitmap_plane_scales_from_subtitle_canvas_to_video_viewport() {
         let plane = SubtitleBitmapPlane::new(800, 905, 322, 60, Vec::new()).with_canvas(1920, 1080);
 
-        assert_eq!(plane.scaled_rect(3840, 1816), (1600, 1638, 644, 120));
+        // A wider viewport (3840x1816) fits the canvas by height and centres
+        // it: the same subtitle keeps its shape and its place in the canvas.
+        assert_eq!(plane.scaled_rect(3840, 1816), (1651, 1522, 541, 101));
+    }
+
+    #[test]
+    fn bitmap_plane_fits_a_169_canvas_subtitle_into_a_239_picture() {
+        // A 16:9 PGS canvas (3840x2160) on a cropped 2.39:1 frame
+        // (3840x1606): the subtitle sits in the canvas's bottom bar, which
+        // the cover mapping cropped away. The canvas shrinks into the
+        // picture instead, un-stretched and inside.
+        let plane =
+            SubtitleBitmapPlane::new(800, 1900, 2240, 120, Vec::new()).with_canvas(3840, 2160);
+
+        let (x, y, width, height) = plane.scaled_rect(3840, 1606);
+
+        assert_eq!((x, y, width, height), (1087, 1413, 1665, 89));
+        assert!(y + height as i32 <= 1606);
+    }
+
+    #[test]
+    fn bitmap_plane_fits_a_1080p_canvas_subtitle_into_a_239_picture() {
+        let plane =
+            SubtitleBitmapPlane::new(400, 950, 1120, 60, Vec::new()).with_canvas(1920, 1080);
+
+        let (x, y, width, height) = plane.scaled_rect(3840, 1606);
+
+        assert_eq!((x, y, width, height), (1087, 1413, 1665, 89));
+        assert!(y + height as i32 <= 1606);
     }
 
     #[test]
