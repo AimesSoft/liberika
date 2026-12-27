@@ -12,8 +12,8 @@
 use crate::core::{TrackInfo, TrackKind};
 use crate::subtitle_selection::{
     ParsedLanguage, RegionVariant, Script, ascii_hyphen_tokens, ascii_word_tokens, contains_any,
-    detect_other_title_languages, has_any_token, has_token, match_language_score,
-    parse_language_tag, region_applies_to_lang,
+    detect_other_title_languages, has_any_token, has_token, language_match, parse_language_tag,
+    region_applies_to_lang,
 };
 
 #[derive(Debug, Default)]
@@ -26,13 +26,15 @@ struct AudioTrackSignals {
 }
 
 /// Returns audio track IDs ranked from best to worst for `preferred_languages`.
+/// Among dialogue tracks, the first matching language takes precedence over
+/// script, region, and container defaults.
 pub fn ranked_audio_tracks(tracks: &[TrackInfo], preferred_languages: &[String]) -> Vec<i64> {
     let prefs: Vec<ParsedLanguage> = preferred_languages
         .iter()
         .filter_map(|tag| parse_language_tag(tag))
         .collect();
 
-    let mut scored: Vec<(i32, usize, i64)> = tracks
+    let mut scored: Vec<_> = tracks
         .iter()
         .enumerate()
         .filter(|(_, track)| track.kind == TrackKind::Audio)
@@ -55,32 +57,14 @@ pub fn select_preferred_audio_track(
         .next()
 }
 
-fn score_audio_track(track: &TrackInfo, prefs: &[ParsedLanguage]) -> i32 {
+fn score_audio_track(track: &TrackInfo, prefs: &[ParsedLanguage]) -> (bool, usize, i32) {
     let signals = analyze_audio_track(track);
-    let mut score = 0i32;
+    let (priority, mut score) =
+        language_match(prefs, &signals.primary_langs, &signals.secondary_langs);
 
-    if !prefs.is_empty() {
-        let mut best_lang_score = 0i32;
-        for (rank, pref) in prefs.iter().enumerate() {
-            let rank_decay = (rank.min(10) as i32) * 500;
-            for cand in &signals.primary_langs {
-                let s = match_language_score(pref, cand, false, rank_decay);
-                if s > best_lang_score {
-                    best_lang_score = s;
-                }
-            }
-            for cand in &signals.secondary_langs {
-                let s = match_language_score(pref, cand, true, rank_decay);
-                if s > best_lang_score {
-                    best_lang_score = s;
-                }
-            }
-        }
-        score += best_lang_score;
-    }
-
-    // Commentary and audio-description tracks must never beat normal dialogue
-    // tracks even when they happen to share the preferred language.
+    // Rank commentary and audio description separately from dialogue, even
+    // when only these tracks match the preferred language.
+    let dialogue = !signals.is_commentary && !signals.is_audio_description;
     if signals.is_commentary {
         score -= 15_000;
     }
@@ -92,11 +76,11 @@ fn score_audio_track(track: &TrackInfo, prefs: &[ParsedLanguage]) -> i32 {
     }
 
     // Container default flag breaks ties cleanly among normal dialogue tracks.
-    if track.is_default && !signals.is_commentary && !signals.is_audio_description {
+    if track.is_default && dialogue {
         score += 250;
     }
 
-    score
+    (dialogue, priority, score)
 }
 
 fn analyze_audio_track(track: &TrackInfo) -> AudioTrackSignals {
@@ -302,6 +286,17 @@ mod tests {
             select_preferred_audio_track(&tracks, &["en".into(), "ja".into()]),
             Some(1)
         );
+    }
+
+    #[test]
+    fn language_order_precedes_script_region_and_default_bonuses() {
+        let tracks = [
+            audio(1, Some("zh-Hans"), None, true, false, false, false),
+            audio(2, Some("jpn"), None, false, false, false, false),
+            audio(3, Some("pt-BR"), None, false, false, false, false),
+        ];
+        let prefs = ["ja".into(), "pt-BR".into(), "zh-Hans".into()];
+        assert_eq!(ranked_audio_tracks(&tracks, &prefs), [2, 3, 1]);
     }
 
     #[test]

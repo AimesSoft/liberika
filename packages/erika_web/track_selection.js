@@ -54,9 +54,24 @@ export function parseLanguageTag(raw) {
   return { primary, script, region };
 }
 
-function matchLanguageScore(pref, cand, isSecondary, rankDecay) {
+// Keep preference order separate from the quality of a match within a language.
+function languageMatch(prefs, sig) {
+  for (const [index, pref] of prefs.entries()) {
+    let best = 0;
+    for (const cand of sig.primaryLangs) {
+      best = Math.max(best, matchLanguageScore(pref, cand, false));
+    }
+    for (const cand of sig.secondaryLangs) {
+      best = Math.max(best, matchLanguageScore(pref, cand, true));
+    }
+    if (best > 0) return { priority: prefs.length - index, score: best };
+  }
+  return { priority: 0, score: 0 };
+}
+
+function matchLanguageScore(pref, cand, isSecondary) {
   if (pref.primary !== cand.primary) return 0;
-  let score = (isSecondary ? 8500 : 10000) - rankDecay;
+  let score = isSecondary ? 8500 : 10000;
   if (pref.script && cand.script) {
     if (pref.script === cand.script) score += 2000;
   } else if (pref.script && !cand.script) {
@@ -206,34 +221,24 @@ export function rankAudioTracks(tracks, preferredLanguages = []) {
     .filter(({ track }) => track && track.type === "audio")
     .map(({ track, order }) => {
       const sig = analyzeAudioTrack(track);
-      let score = 0;
-      if (prefs.length) {
-        let best = 0;
-        prefs.forEach((pref, rank) => {
-          const decay = Math.min(rank, 10) * 500;
-          for (const cand of sig.primaryLangs) {
-            best = Math.max(best, matchLanguageScore(pref, cand, false, decay));
-          }
-          for (const cand of sig.secondaryLangs) {
-            best = Math.max(best, matchLanguageScore(pref, cand, true, decay));
-          }
-        });
-        score += best;
-      }
+      let { priority, score } = languageMatch(prefs, sig);
+      const dialogue = !sig.isCommentary && !sig.isAudioDescription;
       if (sig.isCommentary) score -= 15000;
       if (sig.isAudioDescription) score -= 14000;
       if (sig.isDub) score -= 300;
-      if ((track.default || track.is_default) && !sig.isCommentary && !sig.isAudioDescription) {
+      if ((track.default || track.is_default) && dialogue) {
         score += 250;
       }
-      return { track, order, score };
+      return { track, order, dialogue, priority, score };
     });
-  scored.sort((a, b) => b.score - a.score || a.order - b.order);
+  scored.sort((a, b) =>
+    b.dialogue - a.dialogue || b.priority - a.priority || b.score - a.score || a.order - b.order
+  );
   return scored.map((entry) => entry.track);
 }
 
 function analyzeSubtitleTrack(track) {
-  const metaLang = parseLanguageTag(track.language);
+  let metaLang = parseLanguageTag(track.language);
   const rawTitle = String(track.name || track.title || "");
   let titleScope = rawTitle;
   if (track.external) {
@@ -242,8 +247,10 @@ function analyzeSubtitleTrack(track) {
     } else {
       const stem = stripSubtitleExt(rawTitle);
       const dot = stem.lastIndexOf(".");
-      if (dot > 0) titleScope = stem.slice(dot + 1);
-      else if (!rawTitle.includes("[") && !rawTitle.includes("(") && rawTitle.length <= 32) {
+      if (dot > 0) {
+        titleScope = stem.slice(dot + 1);
+        metaLang = parseLanguageTag(titleScope);
+      } else if (!rawTitle.includes("[") && !rawTitle.includes("(") && rawTitle.length <= 32) {
         titleScope = stem;
       } else {
         titleScope = "";
@@ -330,25 +337,11 @@ export function rankSubtitleTracks(tracks, preferredLanguages = []) {
     .filter(({ track }) => track && track.type === "subtitle")
     .map(({ track, order }) => {
       const sig = analyzeSubtitleTrack(track);
-      let score = 0;
-      if (prefs.length) {
-        let best = 0;
-        prefs.forEach((pref, rank) => {
-          const decay = Math.min(rank, 10) * 500;
-          for (const cand of sig.primaryLangs) {
-            best = Math.max(best, matchLanguageScore(pref, cand, false, decay));
-          }
-          for (const cand of sig.secondaryLangs) {
-            best = Math.max(best, matchLanguageScore(pref, cand, true, decay));
-          }
-        });
-        score += best;
-      }
-      if (track.preferred) {
-        score += 50000;
-      }
+      let { priority, score } = languageMatch(prefs, sig);
+      const dialogue = !sig.isForcedOrSigns && !sig.isCommentary;
       if (track.external) {
-        if (!sig.primaryLangs.length && !sig.isForcedOrSigns && !sig.isCommentary) {
+        if (!sig.primaryLangs.length && dialogue) {
+          priority = prefs.length;
           score += 12500;
         } else {
           score += 1500;
@@ -358,12 +351,19 @@ export function rankSubtitleTracks(tracks, preferredLanguages = []) {
       if (sig.isCommentary) score -= 4500;
       if (sig.isSdh) score -= 600;
       if (sig.isDubtitle) score -= 500;
-      if ((track.default || track.is_default) && !sig.isForcedOrSigns && !sig.isCommentary) {
+      if ((track.default || track.is_default) && dialogue) {
         score += 150;
       }
       score += subtitleCodecScore(track.codec);
-      return { track, order, score };
+      const dialogueMatch = priority > 0 && dialogue;
+      return { track, order, dialogueMatch, priority, score };
     });
-  scored.sort((a, b) => b.score - a.score || a.order - b.order);
+  scored.sort((a, b) =>
+    Boolean(b.track.preferred) - Boolean(a.track.preferred) ||
+    b.dialogueMatch - a.dialogueMatch ||
+    b.priority - a.priority ||
+    b.score - a.score ||
+    a.order - b.order
+  );
   return scored.map((entry) => entry.track);
 }
