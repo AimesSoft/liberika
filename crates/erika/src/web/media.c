@@ -1,5 +1,5 @@
 /* Browser demux and subtitle bridge. One instance per player worker. Pixel data is
- * never decoded here: compressed AV packets go to the browser's WebCodecs. */
+ * decoded separately by WebCodecs or the optional software decoder. */
 #include <emscripten.h>
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -159,6 +159,8 @@ const char *erika_info(void) {
         av_bprintf(&out, "%s{\"id\":%u,\"type\":", i ? ",":"", i);
         quote(&out, av_get_media_type_string(p->codec_type));
         av_bprintf(&out, ",\"codec\":"); quote(&out, avcodec_get_name(p->codec_id));
+        if (s->disposition & AV_DISPOSITION_ATTACHED_PIC) av_bprintf(&out, ",\"attachedPic\":true");
+        if (p->codec_tag) av_bprintf(&out, ",\"codecTag\":%u", p->codec_tag);
         if (p->codec_type == AVMEDIA_TYPE_SUBTITLE)
             av_bprintf(&out, ",\"subtitleSupported\":%s", web_subtitle_supported(p) ? "true" : "false");
         av_bprintf(&out, ",\"name\":"); quote(&out, metadata(s->metadata,"title"));
@@ -226,6 +228,13 @@ uint8_t *erika_packet_data(void) { return packet->data; }
 int erika_packet_size(void) { return packet->size; }
 int erika_packet_stream(void) { return packet->stream_index; }
 double erika_packet_time(void) { return ((packet->pts==AV_NOPTS_VALUE ? (packet->dts==AV_NOPTS_VALUE?0:packet->dts) : packet->pts)*av_q2d(format->streams[packet->stream_index]->time_base)-origin)*1000000; }
+// An AVI with B-frames may only supply DTS. Preserve that distinction for
+// libavcodec while keeping the scheduling timestamp used by WebCodecs.
+double erika_packet_pts(void) { return packet->pts == AV_NOPTS_VALUE ? NAN : erika_packet_time(); }
+double erika_packet_dts(void) {
+    if (packet->dts == AV_NOPTS_VALUE) return NAN;
+    return (packet->dts * av_q2d(format->streams[packet->stream_index]->time_base) - origin) * 1000000;
+}
 double erika_packet_duration(void) { return packet->duration*av_q2d(format->streams[packet->stream_index]->time_base)*1000000; }
 int erika_packet_key(void) { return !!(packet->flags & AV_PKT_FLAG_KEY); }
 int erika_seek(double seconds, int video) {

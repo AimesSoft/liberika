@@ -38,6 +38,49 @@ def meson(name, source, options):
     run(['meson', 'install', '-C', directory])
 
 
+def build_ffmpeg(name, prefix, options):
+    directory = BUILD / name
+    directory.mkdir(exist_ok=True, parents=True)
+    args = [
+        SRC / 'FFmpeg-n8.1.2/configure', f'--prefix={prefix}', '--target-os=none', '--arch=wasm32',
+        '--enable-cross-compile', '--cc=emcc', '--cxx=em++', '--ar=emar', '--ranlib=emranlib', '--nm=emnm',
+        '--disable-everything', '--disable-autodetect', '--disable-asm', '--disable-inline-asm',
+        '--disable-x86asm', '--disable-pthreads', '--disable-network', '--disable-programs', '--disable-doc',
+        '--disable-avdevice', '--disable-avfilter', '--enable-small', '--extra-cflags=-O3', *options,
+    ]
+    stamp = directory / 'erika-config.args'
+    config = json.dumps(list(map(str, args)))
+    if not (directory / 'config.h').exists() or not stamp.exists() or stamp.read_text() != config:
+        run(args, directory)
+        stamp.write_text(config)
+    run(['make', '-j', JOBS], directory)
+    run(['make', 'install'], directory)
+
+
+# Keep the decoder registry, pixel conversion and audio conversion out of media.wasm.
+SOFTWARE = BUILD / 'software-prefix'
+
+
+def build_software_libraries():
+    build_ffmpeg('ffmpeg-software', SOFTWARE, [
+        '--disable-avformat',
+        '--enable-decoder=mpeg4,msmpeg4v1,msmpeg4v2,msmpeg4v3,mjpeg,mpeg1video,mpeg2video,'
+        'h264,hevc,vp8,vp9,aac,mp2,mp3,ac3,eac3,dca,flac,alac,opus,vorbis,'
+        'pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le',
+    ])
+
+
+def link_software_decoder():
+    OUT.mkdir(parents=True, exist_ok=True)
+    run(['emcc', ROOT / 'crates/erika/src/web/software.c', '-O3',
+         '-I' + str(SOFTWARE / 'include'), '-L' + str(SOFTWARE / 'lib'),
+         '-lavcodec', '-lswscale', '-lswresample', '-lavutil',
+         '-sMODULARIZE=1', '-sEXPORT_ES6=1', '-sENVIRONMENT=worker', '-sFILESYSTEM=0',
+         '-sALLOW_MEMORY_GROWTH=1', '-sMAXIMUM_MEMORY=536870912', '-sSTACK_SIZE=2097152',
+         '-sEXPORTED_FUNCTIONS=["_malloc","_free"]', '-sEXPORTED_RUNTIME_METHODS=["ccall","UTF8ToString","HEAPU8","HEAPF32"]',
+         '-o', OUT / 'software.js'])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--skip-native', action='store_true', help='reuse previously built Web C libraries')
@@ -71,28 +114,16 @@ def main():
         meson('fribidi', 'fribidi-1.0.16', ['-Ddocs=false', '-Dbin=false', '-Dtests=false'])
         meson('harfbuzz', 'harfbuzz-14.2.1', [f'-D{k}=disabled' for k in ['glib','gobject','cairo','chafa','png','zlib','icu','freetype','tests','introspection','docs','utilities','subset','raster','vector','gpu','gpu_demo']])
         meson('libass', 'libass-0.17.5', [f'-D{k}=disabled' for k in ['test','compare','profile','fuzz','checkasm','fontconfig','directwrite','coretext','asm','libunibreak']] + ['-Drequire-system-font-provider=false'])
-        ffbuild = BUILD / 'ffmpeg'
-        ffbuild.mkdir(exist_ok=True)
-        ffmpeg_args = [
-            SRC / 'FFmpeg-n8.1.2/configure', f'--prefix={PREFIX}', '--target-os=none', '--arch=wasm32', '--enable-cross-compile',
-            '--cc=emcc', '--cxx=em++', '--ar=emar', '--ranlib=emranlib', '--nm=emnm', '--disable-everything', '--disable-autodetect',
-            '--disable-asm', '--disable-inline-asm', '--disable-x86asm', '--disable-pthreads', '--disable-network', '--disable-programs', '--disable-doc',
-            '--disable-avdevice', '--disable-avfilter', '--disable-swscale', '--disable-swresample', '--enable-small',
+        build_ffmpeg('ffmpeg', PREFIX, [
+            '--disable-swscale', '--disable-swresample',
             '--enable-demuxer=mov,matroska,mpegts,avi,flv,ogg,mp3,aac,wav,flac,ass,srt,webvtt',
-            '--enable-parser=h264,hevc,av1,vp9,aac,mpegaudio,opus,vorbis,dvdsub,dvbsub',
-            # Stream probing needs in-band parameter sets and AAC frame timing
-            # for MPEG-TS. WebCodecs still handles audio and video playback.
+            '--enable-parser=h264,hevc,av1,vp9,mpeg4video,mpegvideo,mjpeg,aac,mpegaudio,ac3,dca,opus,vorbis,dvdsub,dvbsub',
+            # Stream probing needs in-band parameter sets and AAC frame timing.
             '--enable-bsf=extract_extradata',
-            '--enable-decoder=ass,ssa,subrip,webvtt,movtext,text,aac,pgssub,dvdsub,dvbsub', '--extra-cflags=-O3',
-        ]
-        # Reconfigure existing builds when the enabled demuxers or decoders change.
-        stamp = ffbuild / 'erika-config.args'
-        config = json.dumps(list(map(str, ffmpeg_args)))
-        if not (ffbuild / 'config.h').exists() or not stamp.exists() or stamp.read_text() != config:
-            run(ffmpeg_args, ffbuild)
-            stamp.write_text(config)
-        run(['make', '-j', JOBS], ffbuild)
-        run(['make', 'install'], ffbuild)
+            '--enable-decoder=ass,ssa,subrip,webvtt,movtext,text,aac,pgssub,dvdsub,dvbsub',
+        ])
+        build_software_libraries()
+    link_software_decoder()
     native = ROOT / 'crates/erika/src/web/media.c'
     # Pitch-preserving tempo for the worker audio path (vendored SoundTouch
     # 2.3.2, LGPL-2.1; the x86 MMX/SSE translation units are excluded).
@@ -105,7 +136,7 @@ def main():
             'cpu_detect_x86.cpp',
         ]
     ]
-    exports = ['malloc','free','erika_set_default_family','erika_open','erika_close','erika_info','erika_read','erika_packet_data','erika_packet_size','erika_packet_stream','erika_packet_time','erika_packet_duration','erika_packet_key','erika_seek','erika_scan','erika_error','erika_subtitle_select','erika_subtitle_load','erika_subtitle_render','erika_subtitle_changed','erika_subtitle_mask_key','erika_subtitle_bitmaps','erika_subtitle_next_change','erika_image_next','erika_image_data','erika_image_width','erika_image_height','erika_image_stride','erika_image_x','erika_image_y','erika_image_color','erika_add_font',
+    exports = ['malloc','free','erika_set_default_family','erika_open','erika_close','erika_info','erika_read','erika_packet_data','erika_packet_size','erika_packet_stream','erika_packet_time','erika_packet_pts','erika_packet_dts','erika_packet_duration','erika_packet_key','erika_seek','erika_scan','erika_error','erika_subtitle_select','erika_subtitle_load','erika_subtitle_render','erika_subtitle_changed','erika_subtitle_mask_key','erika_subtitle_bitmaps','erika_subtitle_next_change','erika_image_next','erika_image_data','erika_image_width','erika_image_height','erika_image_stride','erika_image_x','erika_image_y','erika_image_color','erika_add_font',
                'erika_tempo_create','erika_tempo_set_tempo','erika_tempo_put','erika_tempo_receive','erika_tempo_flush','erika_tempo_destroy']
     subtitles = [native.with_name(f'subtitle_{unit}.c') for unit in ('track', 'masks', 'packets', 'bitmap')]
     run(['emcc', native, *subtitles, native.parent.parent/'ffmpeg/transport.c', *tempo_sources, '-O3', '-I'+str(PREFIX/'include'), '-I'+str(soundtouch/'include'), '-I'+str(soundtouch/'source'), '-L'+str(PREFIX/'lib'), '-lavformat', '-lavcodec', '-lavutil', '-lass', '-lharfbuzz', '-lfribidi', '-lfreetype', '-lc++',

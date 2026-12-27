@@ -44,4 +44,23 @@ if 'libx265' in encoders:
            '-f', 'mpegts', OUT/'hevc.ts')
 else:
     (OUT/'hevc.ts').unlink(missing_ok=True)
+# Exercise each combination of browser and FFmpeg decoding, including delayed
+# video frames and AVI muxers that write a PCM block alignment for DTS.
+for name, video, audio in [
+    ('xvid', ['-c:v', 'mpeg4', '-vtag', 'XVID', '-bf', '2'], ['-c:a', 'libmp3lame']),
+    ('mjpeg', ['-c:v', 'mjpeg'], ['-c:a', 'pcm_s16le']),
+    ('mpeg2', ['-vf', 'setfield=tff', '-c:v', 'mpeg2video', '-bf', '2',
+               '-flags', '+ildct+ilme'], ['-c:a', 'ac3']),
+    ('mp2', ['-c:v', 'mpeg2video'], ['-c:a', 'mp2']),
+    ('dts', ['-c:v', 'mpeg4', '-bf', '2'], ['-c:a', 'dca', '-strict', '-2']),
+]:
+    ffmpeg('-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24:duration=3',
+           '-f', 'lavfi', '-i', 'sine=frequency=250:sample_rate=48000:duration=3',
+           *video, '-g', '12', '-ac', '2', *audio, OUT/f'{name}.avi')
+ffmpeg('-i', OUT/'test.mkv', '-t', '4', '-map', '0:v', '-map', '0:a', '-map', '0:a', '-map', '0:a',
+       '-c:v', 'copy', '-c:a:0', 'pcm_s16le', '-c:a:1', 'copy', '-c:a:2', 'wavpack', OUT/'mixed-audio.mkv')
+# An embedded JPEG must not turn an audio-only file into a playable video.
+ffmpeg('-i', OUT/'test.mkv', '-t', '1', '-map', '0:a', '-map', '0:v',
+       '-c:a', 'copy', '-c:v', 'mjpeg', '-frames:v', '1', '-disposition:v', 'attached_pic',
+       OUT/'cover.m4a')
 print(OUT)

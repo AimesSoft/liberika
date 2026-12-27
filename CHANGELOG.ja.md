@@ -40,6 +40,7 @@
 
 ### ブラウザー
 
+- WebCodecs が対応していないトラックには FFmpeg WASM を必要に応じて読み込みます。AVI の MPEG-4 Part 2、MJPEG、MPEG-2 映像、PCM、AC-3、DTS に対応しました。
 - WebGPU と WebGL2 で弾幕のマスクを一括描画し、転送バッファーを再利用します。アニメーションの更新時は後続の弾幕の描画データを保持します。
 - 埋め込み PGS、DVD、DVB 字幕に対応しました。ASS の移動時は GPU のマスクを再利用し、フェード時は色だけを更新できます。
 - 埋め込み SubRip、WebVTT、UTF-8 テキスト、MP4 時刻付きテキストに対応しました。`track.subtitleSupported` で利用可能な字幕を選べます。

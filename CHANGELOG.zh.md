@@ -40,6 +40,7 @@
 
 ### 浏览器
 
+- 音视频轨道优先使用 WebCodecs，不支持时按需加载 FFmpeg WASM 软解。支持 AVI 中的 MPEG-4 Part 2、MJPEG、MPEG-2 视频、PCM、AC-3 和 DTS。
 - WebGPU 与 WebGL2 批量绘制弹幕遮罩，复用上传缓冲区。更新当前动画时可以保留后续弹幕的绘制数据。
 - 支持内嵌 PGS、DVD 和 DVB 位图字幕。ASS 移动可复用已上传的遮罩，淡入淡出可仅更新颜色。
 - 新增内嵌 SubRip、WebVTT、UTF-8 纯文本和 MP4 定时文本字幕，可用 `track.subtitleSupported` 筛选可播放的轨道。

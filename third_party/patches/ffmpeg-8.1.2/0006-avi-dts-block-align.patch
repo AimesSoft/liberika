@@ -1,0 +1,11 @@
+diff --git a/libavformat/avidec.c b/libavformat/avidec.c
+--- a/libavformat/avidec.c
++++ b/libavformat/avidec.c
+@@ -940,6 +940,7 @@
+                     if ((st->codecpar->codec_id == AV_CODEC_ID_AAC  ||
++                         st->codecpar->codec_id == AV_CODEC_ID_DTS  ||
+                          st->codecpar->codec_id == AV_CODEC_ID_FTR  ||
+                          st->codecpar->codec_id == AV_CODEC_ID_FLAC ||
+                          st->codecpar->codec_id == AV_CODEC_ID_MP2 ) && ast->dshow_block_align <= 4 && ast->dshow_block_align) {
+                         av_log(s, AV_LOG_DEBUG, "overriding invalid dshow_block_align of %d\n", ast->dshow_block_align);
+                         ast->dshow_block_align = 0;

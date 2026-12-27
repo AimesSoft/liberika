@@ -19,6 +19,8 @@ export interface Track {
   id: number;
   type: "video" | "audio" | "subtitle" | "attachment" | string;
   codec: string;
+  codecTag?: number;
+  attachedPic?: boolean;
   /** Present on embedded subtitle tracks. True when this build can render the codec. */
   subtitleSupported?: boolean;
   name: string;
@@ -84,7 +86,9 @@ export interface MediaInfo {
   audioTrack: number | null;
   subtitleTrack: number | null;
   decoder: string;
-  backend: "webcodecs";
+  /** Decoder of the selected video track. */
+  backend: "webcodecs" | "ffmpeg-wasm";
+  audioBackend: "webcodecs" | "ffmpeg-wasm" | null;
   renderer: RendererBackend;
   /** A browser hint, not proof that hardware decoding was selected. */
   hardwarePreference: string;

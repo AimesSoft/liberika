@@ -197,3 +197,15 @@ test("a burst with several pictures per chunk keeps the nearest pictures and clo
   frames.reset();
   assert.ok(inputs.every((frame) => frame.closed));
 });
+
+test("software playback limits buffered 4K RGBA pictures", () => {
+  const frames = new VideoFrames();
+  for (const t of [0, 41000]) {
+    assert.equal(frames.full, false);
+    frames.push({ ...picture(t), format: "RGBA", codedWidth: 3840, codedHeight: 2160 });
+  }
+  assert.equal(frames.full, true);
+  frames.present(0);
+  assert.equal(frames.full, false);
+  frames.reset();
+});

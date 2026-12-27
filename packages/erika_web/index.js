@@ -359,6 +359,9 @@ export class Player extends EventTarget {
     if (playing) await this.play();
   }
   async selectAudio(id) {
+    if (!this.info) throw new Error("Open media before selecting audio");
+    if (id != null && id !== -1 && !this.info.tracks.some((t) => t.type === "audio" && t.id === id))
+      throw new Error("Unknown audio track");
     const playing = this.audio.wanted,
       seconds = this.currentTime;
     await this.pause();
@@ -369,7 +372,11 @@ export class Player extends EventTarget {
       seconds,
       epoch: this.generation,
     });
-    this.info.audioTrack = selected;
+    if (selected.selectionError) {
+      if (playing) await this.play();
+      throw new Error(selected.selectionError);
+    }
+    Object.assign(this.info, selected);
     if (playing) await this.play();
   }
   async selectSubtitle(id) {

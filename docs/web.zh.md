@@ -36,7 +36,7 @@ HTTP 服务访问；也可从源码构建。同一运行时以 `@aimessoft/liber
 | 环节 | 浏览器实现 |
 |---|---|
 | 读取与解封装 | Worker 分块读取 File/Blob 或 HTTP Range，FFmpeg WASM 提取数据包、轨道、章节和附件 |
-| 音视频解码 | 浏览器 WebCodecs 接收压缩数据包 |
+| 音视频解码 | 优先使用 WebCodecs，不支持的轨道按需使用 FFmpeg WASM 软解 |
 | 字幕绘制 | WASM 内的补丁版 libass、FreeType、HarfBuzz、FriBidi，使用 MKV 附带字体 |
 | 弹幕绘制 | 编译为 WASM 的原生 Rust DFM 引擎 |
 | 同步与呈现 | Web Audio 输出声音并提供时钟，WebGPU（不可用时自动回退 WebGL2）合成视频、计算着色器超分、字幕和弹幕 |
@@ -45,7 +45,11 @@ HTTP 服务访问；也可从源码构建。同一运行时以 `@aimessoft/liber
 默认向浏览器请求 `prefer-hardware`，再尝试 `no-preference`；
 `open(source, { hardwareDecode: false })` 请求 `prefer-software`。
 `info.hardwarePreference` 记录请求的偏好，不能作为实际硬解的证明。
-不支持的编码会明确返回错误；WASM 包不包含音视频软解或服务端转码回退。
+如果轨道缺少 WebCodecs 映射或浏览器能力检测未通过，Worker 会按需加载
+`software.wasm`（未压缩约 2.9 MiB），后续打开文件时复用。音视频独立选择解码器，
+例如视频仍用 WebCodecs，只有音频走软解。`info.backend` 和 `info.audioBackend`
+分别显示视频和音频的解码方式，取值为 `webcodecs` 或 `ffmpeg-wasm`，关闭音频时后者为 `null`。
+两种方式都无法解码所需轨道时会报错。播放中途的解码错误不会触发自动切换。
 
 ## 构建和运行
 
@@ -87,7 +91,7 @@ npm install @aimessoft/liberika-web
 import { Player } from '@aimessoft/liberika-web';
 ```
 
-Vite 不需要额外配置即可构建和开发：Worker 与两个 WASM 都通过
+Vite 不需要额外配置即可构建和开发：Worker 与三个 WASM 都通过
 `new URL(..., import.meta.url)` 引用，其他识别这种写法的打包器同样适用。
 `@aimessoft/liberika-web-nofont` 是不含回退字体的同一个包。
 
@@ -183,7 +187,7 @@ await player.configureSubtitles({ scale: 1, supersampling: true });
 服务器启用 gzip 后可按压缩体积传输；这里统计的是包体积，不是运行时内存。
 
 - 使用 HTTPS 或 localhost，正确提供 JavaScript 模块和 `application/wasm` MIME 类型。
-  保留 JS、两个 WASM、Worker 和 `licenses/`；生成的 `index.html` 是可选演示页。
+  保留 JS、三个 WASM、Worker 和 `licenses/`；生成的 `index.html` 是可选演示页。
 - Canvas 需要非零 CSS 宽高；`Player` 会观察尺寸并更新绘制表面。
 - 远程媒体需要允许浏览器请求。超过 8 MiB 的文件需要正确返回 HTTP `206` 和已知总长度，
   跨域时通过 `Access-Control-Expose-Headers` 暴露 `Content-Range`。
@@ -210,7 +214,7 @@ Rust 应用和 Bern 界面运行在浏览器，通过 Bern Web 扩展把媒体�
 本地文件在 Worker 内分块读取；远程大文件通过 2 MiB 的有界缓存按 Range 读取，
 不会整部复制进 WASM。跨域服务器需要允许请求并暴露 `Content-Range`。
 FFmpeg/libass WASM 模块的内存上限是 512 MiB。
-FFmpeg WASM 将压缩包交给 WebCodecs，渲染器把选中的 `VideoFrame` 上传至 WebGPU 或 WebGL2，
+使用 WebCodecs 时，FFmpeg WASM 将压缩包交给浏览器，渲染器把选中的 `VideoFrame` 上传至 WebGPU 或 WebGL2，
 不把视频像素读回 Rust/WASM；底层 GPU 复制方式由浏览器决定。
 如果 WebGPU 拒绝直接复制 `VideoFrame`，播放器会复用一张 2D `OffscreenCanvas` 中转。
 关闭媒体时释放视频纹理和超分中间缓冲区，保留已加载的模型。
@@ -237,14 +241,17 @@ Worker 跨帧复用几何缓冲区。
 
 ## 支持边界
 
-请通过 HTTPS 或 localhost 提供播放器。浏览器需要支持 WebCodecs 音视频解码、OffscreenCanvas、
+请通过 HTTPS 或 localhost 提供播放器。浏览器需要支持 `VideoFrame`、OffscreenCanvas、
 Web Audio 和 WebGPU 或 WebGL2。每个播放器使用一个 Worker，无需 SharedArrayBuffer 或跨源隔离。
 
 ### 容器与跳转
 
-支持 MP4/MOV、MKV/WebM、MPEG-TS、AVI、FLV 和 Ogg。音视频适配包括 H.264、HEVC、
-VP8、VP9、AV1、AAC、Opus、Vorbis、MP3、FLAC 和 ALAC，实际播放能力由浏览器运行时查询
-和码流配置决定。MPEG-TS 可通过 Annex B 传入 H.264 或 HEVC 的参数集，也可播放 ADTS 封装的
+支持 MP4/MOV、MKV/WebM、MPEG-TS、AVI、FLV 和 Ogg。WebCodecs 适配 H.264、HEVC、
+VP8、VP9、AV1、AAC、Opus、Vorbis、MP3、FLAC 和 ALAC。除 AV1 外，软解也支持上述编码，
+还可解码 MPEG-4 Part 2（Xvid/DivX）、Microsoft MPEG-4 v1–v3、MJPEG、MPEG-1/2 视频、
+MP2、常见 PCM 格式、AC-3、E-AC-3 和 DTS。软解使用 CPU 生成 RGBA 视频帧，多声道音频会混为立体声。
+
+使用 WebCodecs 时，MPEG-TS 可通过 Annex B 传入 H.264 或 HEVC 的参数集，也可播放 ADTS 封装的
 AAC。对 H.264，Worker 优先从参数集构建 `avcC` 并发送带长度前缀的单元。无法构建或浏览器
 报告不支持时，尝试直接发送 Annex B。HEVC 沿用 Annex B，MP4 使用容器提供的解码配置。
 
