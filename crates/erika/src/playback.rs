@@ -3927,12 +3927,9 @@ impl SubtitleBackfill {
         timeline_origin_micros: Option<i64>,
     ) -> Option<Self> {
         let source = source_from_uri_with_hint(uri, crate::core::MediaSourceHint::Auto).ok()?;
-        let mut demuxer = Demuxer::open_source_for_subtitle_stream(
-            source,
-            stream_index,
-            timeline_origin_micros,
-        )
-        .ok()?;
+        let mut demuxer =
+            Demuxer::open_source_for_subtitle_stream(source, stream_index, timeline_origin_micros)
+                .ok()?;
         let decoder = demuxer.open_subtitle_decoder(stream_index).ok()?;
         demuxer
             .set_stream_selection(StreamSelection::only([stream_index]))
@@ -4105,11 +4102,7 @@ const SUBTITLE_CUE_INDEX_BYTE_LIMIT: usize = 64 * 1024 * 1024;
 impl SubtitleCueIndex {
     /// Starts the scan of a local file's stream; `None` for any other
     /// source, which is not read a second time.
-    fn start(
-        uri: &str,
-        stream_index: i32,
-        timeline_origin_micros: Option<i64>,
-    ) -> Option<Self> {
+    fn start(uri: &str, stream_index: i32, timeline_origin_micros: Option<i64>) -> Option<Self> {
         if !subtitle_backfill_source_is_local(uri) {
             return None;
         }
@@ -4122,16 +4115,12 @@ impl SubtitleCueIndex {
         thread::Builder::new()
             .name("erika-subtitle-index".into())
             .spawn(move || {
-                let status = match scan_subtitle_cues(
-                    &uri,
-                    stream_index,
-                    timeline_origin_micros,
-                    &scan,
-                ) {
-                    Ok(true) => CueScanStatus::Complete,
-                    Ok(false) => return,
-                    Err(_) => CueScanStatus::Failed,
-                };
+                let status =
+                    match scan_subtitle_cues(&uri, stream_index, timeline_origin_micros, &scan) {
+                        Ok(true) => CueScanStatus::Complete,
+                        Ok(false) => return,
+                        Err(_) => CueScanStatus::Failed,
+                    };
                 let mut state = scan.state.lock().unwrap_or_else(|e| e.into_inner());
                 if status == CueScanStatus::Failed {
                     state.packets = Vec::new();
@@ -10359,7 +10348,10 @@ mod tests {
         engine.play_at(now);
 
         assert_eq!(DEFAULT_AUDIO_LEAD_TIME, Duration::from_millis(300));
-        assert_eq!(engine.effective_audio_lead_time(), Duration::from_millis(300));
+        assert_eq!(
+            engine.effective_audio_lead_time(),
+            Duration::from_millis(300)
+        );
 
         engine.set_playback_rate_at(0.5, now);
         assert_eq!(

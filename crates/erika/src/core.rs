@@ -271,7 +271,10 @@ impl std::fmt::Debug for MediaRequest {
             .field("http_back_buffer_bytes", &self.http_back_buffer_bytes)
             .field("http_proxy", &self.http_proxy.as_ref().map(|_| "REDACTED"))
             .field("preferred_audio_languages", &self.preferred_audio_languages)
-            .field("preferred_subtitle_languages", &self.preferred_subtitle_languages)
+            .field(
+                "preferred_subtitle_languages",
+                &self.preferred_subtitle_languages,
+            )
             .field("external_subtitles", &self.external_subtitles)
             .finish()
     }
