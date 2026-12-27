@@ -4332,6 +4332,13 @@ fn open_source_format_context(source: Box<dyn MediaSource>) -> Result<FormatCont
     install_ffmpeg_log_capture();
     let uri = CString::new(source.uri()).map_err(|_| FfmpegError::InteriorNul)?;
     let mut avio = CustomAvio::new(source)?;
+    let http = crate::source::is_http_uri(avio.source.uri());
+    let input_format = if http {
+        // SAFETY: the newly allocated AVIO and its boxed source are live.
+        unsafe { hls::input_format(avio.context())? }
+    } else {
+        ptr::null()
+    };
     let format_context = unsafe { sys::avformat_alloc_context() };
     if format_context.is_null() {
         return Err(FfmpegError::NullPointer("avformat_alloc_context"));
@@ -4342,18 +4349,21 @@ fn open_source_format_context(source: Box<dyn MediaSource>) -> Result<FormatCont
     }
 
     let mut options = ptr::null_mut();
-    if crate::source::is_http_uri(avio.source.uri()) {
+    if http {
         // FFmpeg's HLS keepalive path requires its own URLContext, which
         // custom AVIOs do not have. Reqwest pools connections instead.
-        let status = unsafe {
-            sys::av_dict_set(&mut options, c"http_persistent".as_ptr(), c"0".as_ptr(), 0)
-        };
-        if let Err(error) = check(status, "av_dict_set(http_persistent)") {
-            unsafe {
-                sys::av_dict_free(&mut options);
-                sys::avformat_free_context(format_context);
+        // Only a positively identified HLS playlist can use extensionless
+        // segments. The custom opener still requires same-origin HTTP(S).
+        let segment_option = (!input_format.is_null()).then_some(c"extension_picky");
+        for key in std::iter::once(c"http_persistent").chain(segment_option) {
+            let status = unsafe { sys::av_dict_set(&mut options, key.as_ptr(), c"0".as_ptr(), 0) };
+            if let Err(error) = check(status, "av_dict_set(HTTP input)") {
+                unsafe {
+                    sys::av_dict_free(&mut options);
+                    sys::avformat_free_context(format_context);
+                }
+                return Err(error);
             }
-            return Err(error);
         }
         unsafe { hls::install(format_context, &mut avio) };
     }
@@ -4362,7 +4372,7 @@ fn open_source_format_context(source: Box<dyn MediaSource>) -> Result<FormatCont
         sys::avformat_open_input(
             &mut opened_context,
             uri.as_ptr(),
-            ptr::null_mut(),
+            input_format,
             &mut options,
         )
     };

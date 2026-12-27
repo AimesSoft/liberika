@@ -4559,24 +4559,41 @@ mod tests {
 
     #[test]
     fn http_hls_opens_nested_playlists_and_bounded_segments_with_headers() {
+        check_http_hls("master.m3u8", "", "audio.aac");
+    }
+
+    #[test]
+    fn http_hls_without_extension_or_mime_uses_the_same_requests() {
+        check_http_hls("channel?id=42", "", "audio.aac");
+        check_http_hls("live", &"# playlist metadata\n".repeat(150), "segment?id=1");
+    }
+
+    fn check_http_hls(path: &str, metadata: &str, segment: &str) {
         // Minimal and custom FFmpeg builds can omit the HLS demuxer.
         if unsafe { erika_ffmpeg_sys::av_find_input_format(c"hls".as_ptr()) }.is_null() {
             return;
         }
-        let master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=64000\nsub/list.m3u8\n";
+        let master =
+            format!("#EXTM3U\n{metadata}#EXT-X-STREAM-INF:BANDWIDTH=64000\nsub/list.m3u8\n");
         // Eight silent AAC-LC frames per segment, stored in a single object.
         let audio = [0xff, 0xf1, 0x50, 0x40, 0x01, 0x7f, 0xfc, 1, 0x18, 0x20, 7].repeat(8);
-        let playlist = b"#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:1\n\
-            #EXTINF:0.186,\n#EXT-X-BYTERANGE:88@0\naudio.aac\n\
-            #EXTINF:0.186,\n#EXT-X-BYTERANGE:88@88\naudio.aac\n#EXT-X-ENDLIST\n";
+        let playlist = format!(
+            "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:1\n\
+            #EXTINF:0.186,\n#EXT-X-BYTERANGE:88@0\n{segment}\n\
+            #EXTINF:0.186,\n#EXT-X-BYTERANGE:88@88\n{segment}\n#EXT-X-ENDLIST\n"
+        );
         let (uri, requests) = spawn_mock_http_server(vec![
-            MockResponse::immediate(http_206_response(0, master.len() as u64, master)),
-            MockResponse::immediate(http_206_response(0, playlist.len() as u64, playlist)),
+            MockResponse::immediate(http_206_response(0, master.len() as u64, master.as_bytes())),
+            MockResponse::immediate(http_206_response(
+                0,
+                playlist.len() as u64,
+                playlist.as_bytes(),
+            )),
             MockResponse::immediate(http_206_response(0, 176, &audio)),
             MockResponse::immediate(http_206_response(88, 176, &audio)),
         ]);
         let source = HttpRangeSource::with_http_headers_and_read_ahead(
-            uri.replace("video.mkv", "master.m3u8"),
+            uri.replace("video.mkv", path),
             vec![("X-Playback".into(), "demo".into())],
             Some(HttpRangeSource::DEFAULT_READ_AHEAD_BYTES),
         );
@@ -4590,11 +4607,39 @@ mod tests {
             .map(|_| recv_request_head(&requests))
             .collect::<Vec<_>>();
         assert!(heads.iter().all(|r| r.contains("x-playback: demo\r\n")));
-        assert!(heads[0].starts_with("get /master.m3u8 "));
+        assert!(heads[0].starts_with(&format!("get /{path} ")));
         assert!(heads[1].starts_with("get /sub/list.m3u8 "));
-        assert!(heads[2].starts_with("get /sub/audio.aac "));
+        assert!(
+            heads[2..]
+                .iter()
+                .all(|r| r.starts_with(&format!("get /sub/{segment} ")))
+        );
         assert!(heads[2].contains("range: bytes=0-87\r\n"));
         assert!(heads[3].contains("range: bytes=88-175\r\n"));
+    }
+
+    #[test]
+    fn http_hls_extensionless_segments_still_require_same_origin() {
+        if unsafe { erika_ffmpeg_sys::av_find_input_format(c"hls".as_ptr()) }.is_null() {
+            return;
+        }
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let playlist = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nhttp://{}/segment?id=1\n#EXT-X-ENDLIST\n",
+            other.local_addr().unwrap()
+        );
+        let (uri, _) = spawn_mock_http_server(vec![MockResponse::immediate(http_206_response(
+            0,
+            playlist.len() as u64,
+            playlist.as_bytes(),
+        ))]);
+        let source = HttpRangeSource::new(uri.replace("video.mkv", "live"));
+        let error = crate::ffmpeg::Demuxer::open_source(Box::new(source))
+            .err()
+            .expect("cross-origin segment denied");
+        assert!(error.to_string().contains("HLS resource denied"), "{error}");
+        assert!(matches!(other.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
 
     #[test]
