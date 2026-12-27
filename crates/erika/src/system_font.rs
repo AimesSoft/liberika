@@ -46,8 +46,8 @@ fn candidates() -> &'static [SystemFont] {
     CANDIDATES.get_or_init(platform::candidates)
 }
 
-/// Every font on this device, read once. Reading parses each file's header, so
-/// nothing asks for this until a character is missing from the fallback face.
+/// Every font on this device, read once. Desktop fallback selection also
+/// uses this database, so defer it until text is actually needed.
 pub(crate) fn database() -> &'static fontdb::Database {
     static DATABASE: OnceLock<fontdb::Database> = OnceLock::new();
     DATABASE.get_or_init(|| {
