@@ -99,7 +99,12 @@ def platforms_for_path(path):
     ):
         if path.startswith(prefix):
             return {platform}
-    if path in {"scripts/build_web.py", "scripts/serve_web.py", "scripts/web_test_fixtures.py"}:
+    if path == "scripts/check_android.py":
+        return {"android"}
+    if path.startswith("crates/erika/testdata/web/") or path in {
+        "scripts/build_web.py", "scripts/serve_web.py", "scripts/web_test_fixtures.py",
+        "scripts/web_npm_package.py",
+    }:
         return {"web"}
 
     source = path.removeprefix("crates/erika/src/")
@@ -117,6 +122,8 @@ def platforms_for_path(path):
         return ALL
     if renderer in RENDERER_FILES:
         return {RENDERER_FILES[renderer]}
+    if renderer == "vulkan_video.rs" or renderer.startswith("vulkan_video/"):
+        return {"android", "ohos"}
     if renderer.startswith(("d3d11/", "d3d11_sr/", "d3d12_linalg/", "vk_coopmat/")):
         return {"windows"}
     if renderer.startswith("metal/apple/") or renderer in {

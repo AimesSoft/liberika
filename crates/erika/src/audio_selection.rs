@@ -113,9 +113,20 @@ fn analyze_audio_track(track: &TrackInfo) -> AudioTrackSignals {
     let tokens = ascii_word_tokens(&title_lower);
     let hyphen_tokens = ascii_hyphen_tokens(&title_lower);
 
-    let has_simp_cjk = contains_any(&title_lower, &["国语", "國語", "国配", "普通话", "普通話", "大陆", "简体"]);
-    let has_trad_cjk = contains_any(&title_lower, &["粤语", "粵語", "港配", "台配", "台灣", "台湾", "香港", "繁體"]);
-    let has_generic_zh_cjk = contains_any(&title_lower, &["中文", "汉语", "漢語", "华语", "華語", "中配"]);
+    let has_simp_cjk = contains_any(
+        &title_lower,
+        &["国语", "國語", "国配", "普通话", "普通話", "大陆", "简体"],
+    );
+    let has_trad_cjk = contains_any(
+        &title_lower,
+        &[
+            "粤语", "粵語", "港配", "台配", "台灣", "台湾", "香港", "繁體",
+        ],
+    );
+    let has_generic_zh_cjk = contains_any(
+        &title_lower,
+        &["中文", "汉语", "漢語", "华语", "華語", "中配"],
+    );
 
     let meta_is_zh_or_none = meta_lang.as_ref().is_none_or(|lang| lang.primary == "zh");
     let has_simp_ascii = has_any_token(&tokens, &["mandarin", "cmn", "chs", "hans"])
@@ -126,20 +137,24 @@ fn analyze_audio_track(track: &TrackInfo) -> AudioTrackSignals {
         || (meta_is_zh_or_none && has_any_token(&tokens, &["tw", "hk"]));
     let has_generic_zh_ascii = has_any_token(&tokens, &["chinese", "chi", "zho", "zh"]);
 
-    let title_zh_script = match (has_simp_cjk || has_simp_ascii, has_trad_cjk || has_trad_ascii) {
+    let title_zh_script = match (
+        has_simp_cjk || has_simp_ascii,
+        has_trad_cjk || has_trad_ascii,
+    ) {
         (true, false) => Some(Script::Hans),
         (false, true) => Some(Script::Hant),
         _ => None,
     };
-    let title_mentions_zh =
-        title_zh_script.is_some() || has_generic_zh_cjk || has_generic_zh_ascii;
+    let title_mentions_zh = title_zh_script.is_some() || has_generic_zh_cjk || has_generic_zh_ascii;
 
     let title_region = if (has_token(&tokens, "latin") && has_token(&tokens, "american"))
         || has_any_token(&tokens, &["latam", "latinamerican"])
         || contains_any(&title_lower, &["拉丁美洲", "拉美"])
     {
         Some(RegionVariant::LatAm)
-    } else if has_any_token(&tokens, &["brazilian", "brazil"]) || contains_any(&title_lower, &["巴西"]) {
+    } else if has_any_token(&tokens, &["brazilian", "brazil"])
+        || contains_any(&title_lower, &["巴西"])
+    {
         Some(RegionVariant::Brazil)
     } else if has_any_token(&tokens, &["european", "castilian", "spain", "portugal"])
         || contains_any(&title_lower, &["欧洲", "歐洲"])
@@ -188,7 +203,11 @@ fn analyze_audio_track(track: &TrackInfo) -> AudioTrackSignals {
     }
 
     for lang in detect_other_title_languages(&title_lower, &tokens, title_region) {
-        if signals.primary_langs.iter().any(|l| l.primary == lang.primary) {
+        if signals
+            .primary_langs
+            .iter()
+            .any(|l| l.primary == lang.primary)
+        {
             continue;
         }
         if signals.primary_langs.is_empty() {
@@ -201,7 +220,15 @@ fn analyze_audio_track(track: &TrackInfo) -> AudioTrackSignals {
     if has_any_token(&tokens, &["commentary", "comments", "comment"])
         || contains_any(
             &title_lower,
-            &["评论", "評論", "解说", "解說", "副音轨", "副音軌", "コメンタリー"],
+            &[
+                "评论",
+                "評論",
+                "解说",
+                "解說",
+                "副音轨",
+                "副音軌",
+                "コメンタリー",
+            ],
         )
     {
         signals.is_commentary = true;
@@ -210,13 +237,19 @@ fn analyze_audio_track(track: &TrackInfo) -> AudioTrackSignals {
     if (has_token(&tokens, "audio") && has_any_token(&tokens, &["description", "descriptive"]))
         || (has_token(&tokens, "visually") && has_token(&tokens, "impaired"))
         || has_any_token(&tokens, &["ad", "sdh", "descriptive"])
-        || contains_any(&title_lower, &["口述影像", "无障碍", "無障礙", "音声ガイド", "視覚障害"])
+        || contains_any(
+            &title_lower,
+            &["口述影像", "无障碍", "無障礙", "音声ガイド", "視覚障害"],
+        )
     {
         signals.is_audio_description = true;
     }
 
     if has_any_token(&tokens, &["dub", "dubbed"])
-        || contains_any(&title_lower, &["配音", "吹替", "国配", "台配", "港配", "英配"])
+        || contains_any(
+            &title_lower,
+            &["配音", "吹替", "国配", "台配", "港配", "英配"],
+        )
     {
         signals.is_dub = true;
     }
@@ -274,8 +307,24 @@ mod tests {
     #[test]
     fn commentary_and_audio_description_never_beat_main_dialogue() {
         let tracks = vec![
-            audio(1, Some("jpn"), Some("Japanese Commentary"), true, true, false, false),
-            audio(2, Some("jpn"), Some("Audio Description"), false, false, true, false),
+            audio(
+                1,
+                Some("jpn"),
+                Some("Japanese Commentary"),
+                true,
+                true,
+                false,
+                false,
+            ),
+            audio(
+                2,
+                Some("jpn"),
+                Some("Audio Description"),
+                false,
+                false,
+                true,
+                false,
+            ),
             audio(3, Some("eng"), Some("English"), false, false, false, false),
         ];
         assert_eq!(

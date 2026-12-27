@@ -31,6 +31,11 @@ export interface ErikaOpenOptions {
   startPositionMicros?: number;
 }
 
+export enum ErikaSubtitleLayout {
+  Picture = 0,
+  Output = 1,
+}
+
 export interface ErikaSubtitleStyleOptions {
   fontFamily?: string;
   fontFilePath?: string;
@@ -339,6 +344,10 @@ export class ErikaPlayer {
 
   removeSubtitleTrack(trackId: number): ESObject | null {
     return this.invokeOrThrow('removeSubtitleTrack', { trackId: trackId });
+  }
+
+  setSubtitleLayout(layout: ErikaSubtitleLayout): ESObject | null {
+    return this.invokeOrThrow('setSubtitleLayout', { layout: layout });
   }
 
   setSubtitleScale(scale: number): ESObject | null {

@@ -36,7 +36,7 @@ NipaPlay の弾幕システムは 4 層に分かれます。
 
 ## NipaPlay DFM+ の入出力契約
 
-NipaPlay DFM+ Rust API の中心は `/Users/sakiko/Desktop/NipaPlay-Reload/rust/src/api/dfm_plus.rs` にあります。これは prepare + frame-query の契約を公開しています。
+NipaPlay DFM+ Rust API の中心は `NipaPlay-Reload/rust/src/api/dfm_plus.rs` にあります。これは prepare + frame-query の契約を公開しています。
 
 Prepare には正規化済み item、viewport、user config が入ります。重要な field は `time_seconds`、`text`、`type_code`、`color_argb`、`is_me`、collision 用の `paint_width` / `paint_height` です。config には `width`、`height`、`font_size`、`display_area`、`scroll_duration_seconds`、`allow_stacking`、`merge_danmaku`、`max_quantity`、`max_lines_per_type`、`track_gap_ratio`、`outline_width`、`block_words` があります。
 
@@ -50,7 +50,9 @@ Frame query には prepared layout handle と `current_time_seconds` だけを�
 
 liberika には既に native 弾幕経路があります。
 
-- `crates/erika/src/danmaku.rs`: public data model、parser、timeline、DFM adapter、frame layout、render plan、text rasterizer、glyph atlas。
+- `crates/erika/src/danmaku.rs` はデータモデル、字形のラスタライズ、描画計画を定義します。
+- `danmaku/timeline.rs` はトラックとタイムラインを管理し、`danmaku/timeline/window.rs` は再生やキャプチャに必要な項目を選びます。
+- `presenter/danmaku_planner.rs` はバックグラウンドで対象区間を統合して配置を準備します。
 - `crates/erika/src/danmaku/dfm.rs`: liberika と NipaPlay DFM+ の prepare/frame-query contract をつなぐ adapter。
 - `crates/erika/src/danmaku/dfm_core/*`: NipaPlay DFM+ から移植された model、retainer、filters、measure、factory、timer、types。
 - `crates/erika/src/presenter.rs`: player の media time、generation、viewport と弾幕 engine を接続。
@@ -65,26 +67,37 @@ liberika には既に native 弾幕経路があります。
 flowchart LR
   A["JSON / JSONL / Bilibili XML"] --> B["DanmakuTimeline per track"]
   B --> C["DanmakuSession tracks + offsets + enable state"]
-  C --> D["Active DanmakuTimeline"]
-  D --> E["DfmLayoutEngine"]
+  C --> D["DanmakuLayoutSource"]
+  D --> W["layout_window"]
+  W --> E["DfmLayoutEngine"]
   E --> F["dfm.rs adapter"]
   F --> G["dfm_core retainer + filters"]
   G --> H["DfmPreparedLayout"]
-  H --> I["DanmakuFrameLayout(media_time, generation)"]
-  I --> J["DanmakuRenderPlan glyph atlas + instances"]
+  H --> I["DanmakuFrameLayout for host queries"]
+  H --> M["DanmakuPresentation for playback"]
+  M --> J["DanmakuRenderPlan glyph atlas + instances"]
   J --> K["RenderFrameContext"]
-  K --> L["Metal / WGPU video + subtitle + danmaku composition"]
+  K --> L["Metal / wgpu / D3D11 video + subtitle + danmaku composition"]
 ```
 
 `dfm_core` は NipaPlay DFM+ core を移植したもので、ゼロから書いた別アルゴリズムではありません。重要なのは、`DanmakuSession` が liberika の input session layer であり、`dfm.rs` が active timeline と `DanmakuLayoutConfig` を DFM+ の prepare request に変換し、さらに `DanmakuFrameLayout` に戻す adapter だという点です。
 
-### mode 7 高度弾幕
+### 読み込みと mode 7 の高度な弾幕
 
-B站の mode 7 弾幕は `<d>` に JSON 配列を格納します。`parse_bilibili_xml` は表示テキスト、`(x1,y1)` から `(x2,y2)` への線形パス、duration、alpha 変化を取り出し、14 要素の新形式と 7/5 要素の旧形式に対応します。プレーンテキストの mode 7 は上部固定弾幕にフォールバックし、コード弾幕(8) と BAS(9) は破棄します。JSON timeline でも `type: "7"` かつ `content` が JSON 配列なら有効です。
+`danmaku/timeline/json.rs` は JSON 配列と JSONL を 1 件ずつ読み込みます。ルートのキーが複数あるときは `comments`、`danmaku`、`items` の順に優先します。`timeline/xml.rs` は XML 断片、CDATA、数値文字参照、定義済み実体に対応します。プラグインから受け取ったコメントは直接変換します。C API は呼び出し中だけ UTF-8 入力を借用し、タイムラインがテキストを保持します。
 
-アニメーション情報は `DanmakuItem.special` から DFM+ アダプタへ渡されます。layout 時に座標を viewport へ変換します。全座標が `[0,1]` なら比率として扱い、絶対ピクセルの場合は `date` から歴史的なプレーヤー基準（2013-11-10 以前は 545×388、以降は 862×568）を選びます。mode 7 は衝突トラックに参加せず、`for_each_frame_item` が独自の `[start,end)` 寿命で位置を補間し、alpha 変化を `DanmakuPlacedItem.opacity` に乗算します。そのため GPU バックエンドの shader 変更は不要です。フレームの参照窓（`PreparedLayout.max_duration_seconds`）にはこの独自 duration が含まれます。`zRotate` は解析のみで未適用（instanced renderer は軸平行 quad を描画）、`/n` は単行グリフ配置のため空白に畳み込みます。
+Bilibili mode 7 の `<d>` 要素には配列が入ります。JSON では `type` を 7 とし、`content` に配列または配列を表す JSON 文字列を渡せます。5 要素なら位置を固定し、旧 7 要素形式では最後の 2 要素を終点にします。XML のプレーンテキストだけは上部固定弾幕として扱います。コード弾幕と BAS（8、9）は読み飛ばします。
 
-NaN や inf などの非有限値を含むペイロードは破棄し、duration は 0.1〜60 秒に制限します。フレーム参照窓は全弾幕で共有するため、1 件の不正な弾幕で無制限に広がらないようにします。外部が手組みした `DanmakuSpecial` に対しても layout 時に同じ検証を行います。
+```xml
+<d p="0,7,25,16777215,1291190667,0,x,7">[10,20,"1-0.5",4,"A/nB",90,0,20,30,3000,500,true,"",1,"M120,50L220,50L220,250"]</d>
+```
+
+元の 545×388 の画面では、2 行の文字が共通の左上を中心に時計回りに 90° 回転します。(120, 50) に 500 ms とどまり、3 秒かけて折れ線上を移動します。1.5 秒で (220, 50)、3.5 秒で (220, 250) に到達します。不透明度は 4 秒かけて 1 から 0.5 に変化し、ちょうど 4 秒で消えます。
+
+- アニメーションを保持するには `DanmakuTimeline::from_bilibili_xml` を使います。`parse_bilibili_xml` の戻り値には `DanmakuItem.special` の基本情報だけが残ります。`special_motion(i)` はタイムライン内の行番号で追加の情報を参照します。ID や時刻が重複しても、フィルターやトラック統合で対応が崩れません。
+- `mode7.rs` は表示時間を 0.1～60 秒に制限し、`[開始,終了)` で位置を求めます。添字は 0 から数え、9 と 10 が移動時間と遅延（ミリ秒）です。13 が 0 の直線移動には二次のイーズアウトを使います。14 には絶対座標の `M/L` 折れ線を指定できます。画面上の距離で時間を配分し、シーク時は二分探索で区間を求めます。不正な経路は両端を結ぶ直線に戻します。
+- 両端または経路の全座標が `[0,1]` 内なら比率として扱います。絶対座標の場合、投稿時期が 2013-11-10 より前なら 545×388、それ以降なら 862×568 を基準にします。高度な弾幕は衝突判定のレーンを使いません。
+- `rotation.rs` がアトラス作成時に字形の輪郭とカラー絵文字を 0.01° 単位で回転します。`/n` と改行文字に対応し、空行の間隔を保ちます。Y 軸の透視変換、弾幕別のフォントと縁取り指定は未対応です。
 
 ## 置き換え境界
 
@@ -92,7 +105,7 @@ NaN や inf などの非有限値を含むペイロードは破棄し、duration
 
 入力は NipaPlay DFM+ の抽象とそろえるべきです。つまり、正規化済み item、viewport、font metrics、user config です。liberika は独自の Rust 型を使っても構いませんが、field semantics は NipaPlay と一致していなければなりません。time、text、type_code、color、is_me、paint_width/paint_height、display_area、scroll_duration、allow_stacking、merge、max_quantity、max_lines、track_gap、outline、block_words などが DFM+ prepare に流れ込む必要があります。
 
-DFM+ の前段にある `DanmakuSession` は layout algorithm には参加しません。複数 track を同時に有効化でき、track ごとの offset と global offset は active timeline 構築時に適用されます。merge 後は host の business id を layout identity に pack せず、session がその content revision 専用の一意な layout item id を割り当てます。連続する planner window は確定済みの track assignment と reject decision の両方を引き継ぎ、timeline/session content、viewport、layout config が変わったときだけ planning history を作り直します。generation は renderer の current-frame gate にだけ使います。
+`DanmakuSession` はトラックの表示状態とオフセットを保持します。変更時に再生側は有効なトラックの読み取り専用ビューをワーカーに渡します。ワーカーは元のタイムラインを二分探索し、対象区間に必要な項目だけを統合します。全体の遅延は読み込んだトラックに適用し、視聴者が送信した弾幕は動画の時刻を保ちます。`active_timeline()` を明示的に呼ぶと全体の統合結果を取得できます。
 
 出力側も NipaPlay DFM+ の抽象に近いままであるべきです。prepared layout は安定した結果を保持し、frame query は current media time に対する visible items と位置だけを返します。その後で liberika が `item_index` に対応する text、color、font size、outline などを `DanmakuFrameLayout` と `DanmakuRenderPlan` に変換します。
 
@@ -149,6 +162,28 @@ renderer は不一致の danmaku plan を gate で落とします。Metal / WGPU
 
 つまり、弾幕位置は「pause 中に止まる」だけではありません。常に video media timeline によって決まります。再生中は media time に合わせて scrolling 弾幕が流れ、pause 中は media time が変わらないので位置も変わらず、seek 後は新しい media time を直接 query し、古い plan は generation 不一致で破棄されます。
 
+### 再生区間と描画データの再利用
+
+`DanmakuTimeline` の複製と連続区間はソート済みの弾幕を共有します。区間を編集すると、その区間の項目だけをコピーします。ネイティブ再生、キャプチャ、ブラウザーは `layout_window` を使い、スクロール弾幕と固定弾幕の両方の表示時間をさかのぼります。区間の開始時点でまだ再生中の mode 7 アニメーションは専用の索引から追加します。フィルターと重複の統合を終えてから文字を測るため、件数の表示も中央揃え、衝突判定、移動速度に反映されます。
+
+配置用の ID は全体を統合したときのトラック順とトラック内の位置から求めます。負のオフセットで時刻ゼロより前に移動した項目は数えません。同じ時刻の項目は元の順序を保ちます。Web は読み込み時に ID を割り当て、追記時も既存の ID を保持します。入力 ID が重複していても巨大な値でも、別の弾幕の描画グループは分かれます。
+
+ネイティブのワーカーは未処理の要求と完成した区間を一つずつ保持します。読み込み済みのフォントと設定をまとめて渡すため、メモリ内のフォントだけを切り替えてもアトラスが更新されます。表示側は世代、ビューポート、時刻を確認し、最新の色と不透明度を適用します。
+
+`DfmPreparedLayout` は完成したマスクとカラー絵文字の両アトラスを保持します。`danmaku/presentation.rs` の `DanmakuPresentation` は区間内のインデックスで描画順を追跡します。区間、時刻、世代、文字の倍率、ビューポートが同じなら前回の描画計画を再利用します。再生中はメディアの絶対時刻からスクロール弾幕の X 座標を計算し、固定弾幕の位置は保ちます。高度な弾幕は既存の描画領域で字形と不透明度を更新します。項目の増減や完全な透明状態への移行、そこからの復帰があった位置から後ろだけを再構築します。描画設定、フォント、区間が変われば古い計画を無効にします。
+
+ネイティブレンダラーは `renderer/danmaku_batch.rs` で弾幕を重ならない帯に分けます。最初と最後の字形の位置から X 軸か Y 軸を選んで走査するため、縦書きでも近くの字形だけを調べられます。その軸で始端と終端がそれぞれ整列しているときは両者を直接マージし、それ以外は汎用の走査処理を使います。wgpu と D3D11 は 1 字形に RGBA32Float の 6 テクセルを使い、最終行だけに余白が生じるよう行を均等に分けます。
+
+WebGPU と WebGL2 は `danmaku_batch.js` を共有します。各インスタンスは 80 バイトで、重ならない画素列または画素行を担当します。通常の横書きでは 4 字形ごとに境界を置きます。回転、折り返し、順序の入れ替わりを含む長いテキストは表示範囲に沿って分割し、各帯に関係する最初と最後の字形のインデックスと影を含む範囲を記録します。テキストマスクは 1 回で描き、カラー絵文字は別に描きます。
+
+Worker は `WebDanmaku.frameForRenderer()` が返す幾何データの配列を同期的に読み取ってアップロードします。JavaScript が保持する配列は WASM のメモリ拡張後も有効ですが、次の呼び出しで上書きされることがあります。個別のスナップショットを残す場合は `frame()` を使います。どちらもアトラスのバージョンに応じて差分を返します。
+
+`bench_danmaku_track_edits` は合計 5 万件の弾幕を含む 2 トラックを使い、遅延変更や送信から要求の登録までと結果の受信までを測定します。他のテストは区間準備、フレーム更新、CPU バッチ処理、4K オフスクリーン描画を測定します。GPU 計測には転送と完了待ちを含み、動画のデコードと画面表示は含みません。
+
+```sh
+cargo test --locked --release -p erika --features wgpu --lib bench_danmaku_ -- --ignored --nocapture --test-threads=1
+```
+
 ## フォント、測定、glyph atlas
 
 DFM+ の collision 結果は text width と height に依存します。measurement と実描画で違う font metrics を使うと、lane allocation が最終画像とずれてしまいます。そのため liberika は `DanmakuTextRasterizer` を layout engine の内部に置き、prepare 時に同じ font set で測定し、render plan 生成でも同じ glyph rasterization / atlas data を使います。
@@ -159,7 +194,7 @@ liberika の render plan は弾幕全体を 1 枚の bitmap にしません。gl
 
 atlas は fill alpha と outline alpha を別々に保持し、outline には膨張した字形の内部も含まれます。version / size / stride によって GPU texture の再利用を判断し、毎フレームの全面再送を避けます。
 
-Metal、D3D11、WGPU は `renderer/danmaku_batch.rs` を共有し、各コメントを重ならない縦ストリップに分割します。fragment shader は隣接字形を fill、outline、shadow の各プリマルチプライド層に集約し、合成した後でコメント全体の不透明度を一度だけ適用します。同一コメントの字形はこの合成を共有し、別コメントは元の順番で重なります。半透明の白文字から自身の黒い縁取りが透ける問題を防ぎ、コメントごとの描画先や追加パスも不要です。既存の SDR と HDR/EDR の色変換は維持します。共有 GPU ピクセル検証は SDR/浮動小数点出力、1×/2× 字形、不透明度、縁取り、影、アンチエイリアス、透明な描画先、移動中の重なり境界を対象にします。D3D11/WGPU はインスタンス頂点と RGBA32Float 字形データテクスチャを使い、fragment storage buffer、浮動小数点の線形フィルタリング、Shader Model 5 を要求しません。カラー emoji は従来の独立した picture パスを維持します。
+Metal、D3D11、WGPU は `renderer/danmaku_batch.rs` を共有し、各コメントを重ならないストリップに分割します。fragment shader は隣接字形を fill、outline、shadow の各プリマルチプライド層に集約し、合成した後でコメント全体の不透明度を一度だけ適用します。同一コメントの字形はこの合成を共有し、別コメントは元の順番で重なります。半透明の白文字から自身の黒い縁取りが透ける問題を防ぎ、コメントごとの描画先や追加パスも不要です。既存の SDR と HDR/EDR の色変換は維持します。共有 GPU ピクセル検証は SDR/浮動小数点出力、1×/2× 字形、不透明度、縁取り、影、アンチエイリアス、透明な描画先、移動中の重なり境界を対象にします。D3D11/WGPU はインスタンス頂点と RGBA32Float 字形データテクスチャを使い、fragment storage buffer、浮動小数点の線形フィルタリング、Shader Model 5 を要求しません。カラー emoji は従来の独立した picture パスを維持します。
 
 ## Renderer 合成位置
 

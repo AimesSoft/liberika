@@ -36,7 +36,7 @@ NipaPlay 的弹幕系统本质上分成四层。
 
 ## NipaPlay DFM+ 内核的输入输出
 
-NipaPlay DFM+ Rust API 的关键文件是 `/Users/sakiko/Desktop/NipaPlay-Reload/rust/src/api/dfm_plus.rs`。它暴露的抽象是 prepare + frame query。
+NipaPlay DFM+ Rust API 的关键文件是 `NipaPlay-Reload/rust/src/api/dfm_plus.rs`。它暴露的抽象是 prepare + frame query。
 
 prepare 输入是一批已规范化的弹幕 item，加上 viewport 和用户配置。item 的核心字段是：`time_seconds`、`text`、`type_code`、`color_argb`、`is_me`，以及用于碰撞一致性的 `paint_width` / `paint_height`。配置的核心字段是：`width`、`height`、`font_size`、`display_area`、`scroll_duration_seconds`、`allow_stacking`、`merge_danmaku`、`max_quantity`、`max_lines_per_type`、`track_gap_ratio`、`outline_width`、`block_words`。
 
@@ -50,7 +50,9 @@ frame query 输入只有 prepared layout handle 和 `current_time_seconds`。输
 
 liberika 当前已经有一条原生弹幕链路，主要在这些文件里：
 
-- `crates/erika/src/danmaku.rs`：公开数据模型、parser、timeline、DFM adapter、frame layout、render plan、text rasterizer、glyph atlas。
+- `crates/erika/src/danmaku.rs` 定义数据模型、字形栅格化和渲染计划。
+- `danmaku/timeline.rs` 管理轨道和时间轴，`danmaku/timeline/window.rs` 选出播放或截图所需的条目。
+- `presenter/danmaku_planner.rs` 在后台合并窗口并准备布局。
 - `crates/erika/src/danmaku/dfm.rs`：liberika 对 NipaPlay DFM+ prepare/frame-query 合约的 adapter。
 - `crates/erika/src/danmaku/dfm_core/*`：从 NipaPlay DFM+ 迁入的 model、retainer、filters、measure、factory、timer、types。
 - `crates/erika/src/presenter.rs`：把播放器 media time、generation、viewport 和弹幕 engine 接起来。
@@ -65,26 +67,37 @@ liberika 当前已经有一条原生弹幕链路，主要在这些文件里：
 flowchart LR
   A["JSON / JSONL / Bilibili XML"] --> B["DanmakuTimeline per track"]
   B --> C["DanmakuSession tracks + offsets + enable state"]
-  C --> D["Active DanmakuTimeline"]
-  D --> E["DfmLayoutEngine"]
+  C --> D["DanmakuLayoutSource"]
+  D --> W["layout_window"]
+  W --> E["DfmLayoutEngine"]
   E --> F["dfm.rs adapter"]
   F --> G["dfm_core retainer + filters"]
   G --> H["DfmPreparedLayout"]
-  H --> I["DanmakuFrameLayout(media_time, generation)"]
-  I --> J["DanmakuRenderPlan glyph atlas + instances"]
+  H --> I["DanmakuFrameLayout for host queries"]
+  H --> M["DanmakuPresentation for playback"]
+  M --> J["DanmakuRenderPlan glyph atlas + instances"]
   J --> K["RenderFrameContext"]
-  K --> L["Metal / WGPU video + subtitle + danmaku composition"]
+  K --> L["Metal / wgpu / D3D11 video + subtitle + danmaku composition"]
 ```
 
 这里 `dfm_core` 已经不是从零写的 liberika 算法，而是带 MIT attribution 的 NipaPlay DFM+ core 迁入版本。当前仍需要注意的是：`DanmakuSession` 是 liberika 的输入会话层，它负责多弹幕轨、按轨启用、按轨偏移、全局偏移和旧单轨 API 的兼容；`dfm.rs` 是 liberika adapter，它把 active timeline 和 `DanmakuLayoutConfig` 映射成 DFM+ prepare request，再把 DFM+ prepared/frame output 映射回 liberika 的 `DanmakuFrameLayout`。
 
-### mode 7 高级弹幕
+### 导入与 mode 7 高级弹幕
 
-B站 mode 7 弹幕的 `<d>` 内容是 JSON 数组而非纯文本。`parse_bilibili_xml` 从中提取显示文本、从 `(x1,y1)` 到 `(x2,y2)` 的线性路径、时长和渐变 alpha，支持 14 元素新格式与 7/5 元素旧格式。纯文本 mode 7 退化为顶部弹幕，代码弹幕(8) 与 BAS(9) 丢弃；JSON 时间线里 `type: "7"` 且 `content` 为 JSON 数组时同样生效。
+`danmaku/timeline/json.rs` 按条读取 JSON 数组或 JSONL。根对象里有多个数组时，优先级依次为 `comments`、`danmaku`、`items`。`timeline/xml.rs` 按事件读取 XML，支持片段、CDATA、数字字符引用和预定义实体。插件可直接转换已解析的评论。C 接口只在调用期间借用 UTF-8 输入，返回后的时间轴持有自己的文本。
 
-动画数据通过 `DanmakuItem.special` 进入 DFM+ 适配层。布局阶段把坐标还原到当前视口：全部坐标落在 `[0,1]` 时按视口比例映射；绝对像素坐标按 `date` 选择历史播放器基准（2013-11-10 之前 545×388，之后 862×568）。mode 7 不参与碰撞轨道，`for_each_frame_item` 按自身的 `[start,end)` 生命周期插值位置，并把渐变 alpha 乘入 `DanmakuPlacedItem.opacity`，因此三套 GPU 后端无需改 shader 即可获得淡入效果；帧查询的回看窗口（`PreparedLayout.max_duration_seconds`）也覆盖自定义时长。`zRotate` 只解析不应用（instanced 渲染器绘制轴对齐矩形），源文本里的 `/n` 在单行字形布局中折为空格。
+Bilibili mode 7 的 `<d>` 内容是数组。JSON 轨道的 `type` 可写为 `7`，`content` 可直接传数组，也可传数组的 JSON 字符串。5 项格式保持原位，旧版 7 项格式用最后两项指定终点。纯文本 mode 7 仅在 XML 中转为顶部弹幕。跳过代码弹幕和 BAS（8、9）。
 
-载荷中出现 NaN、inf 等非有限数值时整条丢弃，时长限制在 0.1–60 秒。帧回看窗口由所有弹幕共享，不能让单条异常弹幕把它无限放大；布局阶段对外部手工构造的 `DanmakuSpecial` 会再做一次同样的校验。
+```xml
+<d p="0,7,25,16777215,1291190667,0,x,7">[10,20,"1-0.5",4,"A/nB",90,0,20,30,3000,500,true,"",1,"M120,50L220,50L220,250"]</d>
+```
+
+在 545×388 的原始视口中，第一行和第二行绕左上角顺时针旋转 90°。文字在 (120, 50) 停留 500 ms，随后用 3 秒沿折线匀速移动，1.5 秒时到达拐点 (220, 50)，3.5 秒时到达 (220, 250)。透明度在完整的 4 秒内从 1 降至 0.5，恰好 4 秒时弹幕消失。
+
+- `DanmakuTimeline::from_bilibili_xml` 保留完整动画。`parse_bilibili_xml` 返回的 `DanmakuItem` 列表仅保留 `special` 的基本字段。`special_motion(i)` 按时间轴内的行号查询附加信息，重复 ID、相同时间戳、过滤和多轨合并都不会混淆动画。
+- `mode7.rs` 将显示期限制在 0.1 至 60 秒，区间为 `[开始,结束)`。从零开始计数，数组第 9、10 项分别是移动时长和延迟（毫秒），第 13 项为 0 时直线采用二次缓出。第 14 项可指定绝对 `M/L` 折线。布局时按屏幕距离分配时间，跳转时二分查找当前线段。无效的可选路径回退到端点连线。
+- 端点或路径的全部坐标在 `[0,1]` 内时使用相对坐标，否则按发送日期映射历史播放器的像素。2013 年 11 月 10 日前使用 545×388，之后使用 862×568。高级弹幕不占碰撞轨道。
+- `rotation.rs` 在图集生成前旋转字形轮廓和彩色表情，角度精度为 0.01°。支持 `/n` 和换行符，空行保留间距。Y 轴透视、按条指定字体和描边开关尚未实现。
 
 ## 当前 DFM+ 替换边界
 
@@ -92,7 +105,7 @@ B站 mode 7 弹幕的 `<d>` 内容是 JSON 数组而非纯文本。`parse_bilibi
 
 这一段的输入应保持 NipaPlay DFM+ 的抽象：规范化弹幕 item、viewport、字体测量结果、用户配置。liberika 可以用自己的 Rust 类型承载这些字段，但字段语义要对齐 NipaPlay：时间、文本、type_code、颜色、is_me、paint_width/paint_height、display_area、scroll_duration、allow_stacking、merge、max_quantity、max_lines、track_gap、outline、block_words 等都应进入 DFM+ prepare。
 
-在 DFM+ 之前，liberika 现在多了一层 `DanmakuSession`。它不参与布局算法，只负责把播放器/Flutter 传入的弹幕输入面整理成 DFM+ 能消费的一条 active timeline：多个弹幕轨可以同时启用，按轨 offset 和全局 offset 会在 active timeline 构建时应用；合并完成后由 session 为当前内容版本分配唯一的布局 item id，不把宿主业务 id 打包进布局身份。prepare 在独立 worker 上异步执行，plan 请求以 `{media_time, viewport, generation}` 为 key，其中任何一项变化都会触发重新 prepare；结果 plan 只覆盖一个时间窗口。连续窗口会继承已经完成的轨道分配和拒绝决定，只有 timeline/session 内容、viewport 或布局配置变化才会重建这段规划历史。
+`DanmakuSession` 记录各轨道的启用状态和偏移。修改轨道时，播放器把启用轨道的只读视图交给后台。后台在原始时间轴上二分查找，只合并当前窗口所需的条目。全局延迟只影响导入的弹幕，观众发送的弹幕仍按视频时间定位。显式调用 `active_timeline()` 可获取整条合并时间轴。
 
 这一段的输出也应保持 NipaPlay DFM+ 的抽象：prepared layout 保存稳定布局结果；frame query 只根据 media time 输出当前 visible items 的 index 和位置。liberika 之后再把 item_index 对应的文本、颜色、字号、描边等样式转换成 `DanmakuFrameLayout` 和 `DanmakuRenderPlan`。
 
@@ -147,6 +160,28 @@ renderer 会 gate 掉不匹配的弹幕 plan。Metal 和 WGPU 都要求 plan 的
 
 这个契约的含义是：弹幕位置不是“暂停时不动”这么简单，而是任何时刻都由视频 media timeline 决定。播放位置连续推进时，滚动弹幕随 media time 流式变化；pause 时 media time 不变，所以弹幕位置不变；seek 后 media time 跳到新位置，prepared layout 根据新时间直接查询对应弹幕，旧 plan 因 generation 不匹配被丢弃。
 
+### 播放窗口与绘制复用
+
+`DanmakuTimeline` 的副本和连续窗口共享已排序的弹幕。向窗口追加内容时只复制窗口里的条目。原生播放、截图和浏览器都用 `layout_window` 选择回看范围，至少覆盖滚动弹幕和固定弹幕的显示时长。单独的索引会补入更早开始且仍在播放的 mode 7 动画。过滤、合并后再测量文本，计数后缀也参与居中、避让和速度计算。
+
+排版编号按全量合并时的轨道顺序和轨内位置计算，负延迟移到零之前的条目不占编号。相同时间的条目保留原顺序。浏览器在挂载时分配编号，追加内容不会改动已有编号。文件中的超大或重复 ID 不会合并绘制组。
+
+原生排版线程只保留最近的待处理请求和一个已完成窗口。配置和已加载的字体一起交接，单独切换内存字体也会刷新图集。显示线程检查代次、视口和时间后，才会把当前颜色和透明度应用到新窗口。
+
+`DfmPreparedLayout` 固定已完成的文字遮罩和彩色表情图集。`danmaku/presentation.rs` 中的 `DanmakuPresentation` 按窗口内的条目索引匹配绘制顺序。同一窗口、时间、代次、字号比例和视口可以直接复用上次的渲染计划。滚动弹幕按绝对媒体时间更新横坐标，固定弹幕保持原位。高级弹幕在原位置更新自己的字形和透明度。只有条目变化或在完全透明和可见之间切换时，才从变化处重建剩余部分。画笔设置、字体和窗口替换会使旧结果失效。
+
+原生渲染器通过 `renderer/danmaku_batch.rs` 将弹幕切分为互不重叠的条带。根据首尾字形的位置选择沿 X 轴或 Y 轴扫描，竖排时也只需检查附近的字形。沿扫描方向的两组边缘分别有序时直接合并，其余布局使用通用扫描算法。wgpu 和 D3D11 每个字形使用六个 RGBA32Float 纹素，均衡分行，只有最后一行需要填充。
+
+WebGPU 和 WebGL2 共享 `danmaku_batch.js`。每个实例占 80 字节，覆盖互不重叠的整列或整行像素。一般横排每 4 个字形取一个分界点。较长的旋转、折行或乱序文本按可见范围分段，保留每段内的首尾字形索引和包含阴影的边界。文字遮罩一次绘制，彩色表情单独绘制。
+
+Worker 同步读取 `WebDanmaku.frameForRenderer()` 的几何数组并上传。数组由 JavaScript 持有，WASM 内存增长时仍然有效，下一次调用可覆盖内容。需要保留几何快照时用 `frame()`。两者都按图集版本返回增量更新。
+
+`bench_danmaku_track_edits` 在两条共 5 万条评论的轨道上分别测量调整延迟、发送评论到提交请求及收到结果的耗时。其余测试覆盖窗口准备、逐帧更新、CPU 批处理和 4K 离屏绘制。GPU 测试包含上传和等待，不含视频解码与屏幕显示。
+
+```sh
+cargo test --locked --release -p erika --features wgpu --lib bench_danmaku_ -- --ignored --nocapture --test-threads=1
+```
+
 ## 字体、测量和 glyph atlas
 
 DFM+ 的碰撞结果依赖文本宽高。如果测量和实际绘制使用不同字体指标，轨道分配就会和最终画面不一致。因此 liberika 当前把 `DanmakuTextRasterizer` 放在 layout engine 内部：prepare 阶段会用同一套字体测量文本，render plan 阶段也用同一套 glyph rasterization / atlas 数据。
@@ -157,7 +192,7 @@ liberika 的 render plan 不把整张弹幕文本当一张位图。它把每个�
 
 当前 atlas 有 fill alpha 和 outline alpha 两份 mask，后者包含向外膨胀后的整个字形。atlas 带 version，renderer 以 version/尺寸/stride 判断是否复用 GPU 纹理，避免每帧无意义重传整张 atlas。
 
-Metal、D3D11 和 WGPU 共用 `renderer/danmaku_batch.rs`，将同一条弹幕划成互不重叠的竖条，每条只查询效果范围与它相交的邻近字形。fragment shader 先分别合并整条弹幕的正文、描边和阴影覆盖率，再按正文覆盖描边、描边覆盖阴影的顺序合成预乘颜色，最后只应用一次整条弹幕的不透明度。相邻字形共享这个合成过程，不同弹幕仍按原顺序叠加。这样半透明白字不会透出自身的黑描边，也不需要每条弹幕的离屏纹理或额外 render pass。SDR 保持输出编码空间的混合语义，EDR 保持已有线性光输出。共享 GPU 像素回读断言覆盖 SDR/浮点输出、1×/2× 字形、透明度、描边、阴影、抗锯齿、透明目标及移动中的重叠边界。D3D11/WGPU 使用实例顶点和 RGBA32Float 字形数据纹理，不要求 fragment storage buffer、浮点线性过滤或 Shader Model 5；彩色 emoji 继续使用独立 picture 路径。
+Metal、D3D11 和 WGPU 共用 `renderer/danmaku_batch.rs`，将同一条弹幕划成互不重叠的条带，每条只查询效果范围与它相交的邻近字形。fragment shader 先分别合并整条弹幕的正文、描边和阴影覆盖率，再按正文覆盖描边、描边覆盖阴影的顺序合成预乘颜色，最后只应用一次整条弹幕的不透明度。相邻字形共享这个合成过程，不同弹幕仍按原顺序叠加。这样半透明白字不会透出自身的黑描边，也不需要每条弹幕的离屏纹理或额外 render pass。SDR 保持输出编码空间的混合语义，EDR 保持已有线性光输出。共享 GPU 像素回读断言覆盖 SDR/浮点输出、1×/2× 字形、透明度、描边、阴影、抗锯齿、透明目标及移动中的重叠边界。D3D11/WGPU 使用实例顶点和 RGBA32Float 字形数据纹理，不要求 fragment storage buffer、浮点线性过滤或 Shader Model 5；彩色 emoji 继续使用独立 picture 路径。
 
 ## Renderer 合成位置
 

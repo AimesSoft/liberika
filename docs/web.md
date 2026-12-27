@@ -23,9 +23,9 @@ the WASM subtitle/text pipeline cannot load installed system font files automati
 when the page does not supply a fallback font.
 
 Since 0.3.6, danmaku renders color emoji through the browser’s own color fonts
-and canvas text renderer; libass subtitle emoji remain monochrome. Version 0.3.7 adds Bilibili
-mode 7 positioning, linear motion, custom duration and alpha fades. Rotation,
-multiline text, code comments (mode 8) and BAS (mode 9) are not supported. See
+and canvas text renderer; libass subtitle emoji remain monochrome. The current source also supports
+Bilibili mode 7 multiline text, Z rotation, motion delays, polyline paths and
+independent alpha ramps. Import skips code (8) and BAS (9). See
 [danmaku formats](danmaku_architecture.en.md).
 
 ## MKV subtitles and attached fonts
@@ -177,6 +177,11 @@ await player.configureDanmaku({ opacity: 0.8, fontSize: 30, delay: 0, supersampl
 await player.configureSubtitles({ scale: 1, supersampling: true });
 ```
 
+Use `await player.setSubtitleLayout("output")` to include black bars in the
+subtitle canvas. Restore the default with `"picture"` for ASS signs aligned
+to the video. The equivalent option is `configureSubtitles({layout: "output"})`.
+Both WebGPU and WebGL2 redraw paused subtitles without moving the video or danmaku.
+
 | Operation | API and behavior |
 |---|---|
 | Playback | `play()`, `pause()`, `seek(seconds)`; seek retains the paused/playing state |
@@ -254,22 +259,42 @@ above directly; Bern is only needed for the Erika host integration.
   must expose `Content-Range` for cross-origin requests. The FFmpeg/libass WASM
   module's memory is capped at 512 MiB. No complete-video copy into a virtual
   filesystem is needed.
-- Only compressed video packets cross from FFmpeg WASM into WebCodecs. Browser
-  VideoFrame objects go directly to WebGL texture upload, without a CPU pixel
-  readback into Rust/WASM. The browser controls the underlying GPU copy path.
-- Decode queues are bounded and stale frames are closed on seek/open/dispose.
-  Seek invalidates asynchronous output using a generation. ASS packets and
-  font attachments are extracted by the same demuxer.
+- FFmpeg sends compressed packets to WebCodecs. The renderer uploads each selected
+  `VideoFrame` to WebGPU or WebGL2 without reading video pixels back into WASM.
+  The browser controls the underlying copy path. If WebGPU rejects the frame
+  type, the renderer reuses a 2D `OffscreenCanvas` for the upload. Closing media
+  releases video textures and upscaling scratch buffers while keeping loaded models.
+- The worker preserves decode order separately for audio and video. It stops reading
+  at 32 queued packets or 16 MiB total. The last packet can cross the byte threshold.
+  Submission normally pauses at 16 pending pictures or 24 including outstanding
+  decoder work. Bursts retain at most 32 pending pictures, nearest first.
+  Each display tick reports the buffered video end so high rates and video-only
+  playback can advance independently of periodic statistics.
+- During a seek the worker keeps one preceding picture until it knows which
+  picture covers the target. Decoder preroll stays off screen and is excluded
+  from `stats.droppedVideo`. When a full decoder makes room, the worker can
+  resume feeding it before the next display tick.
+- `stats.presentedVideoTime` is the displayed picture's timestamp in seconds.
+  After `await player.seek(t)`, `await player.capture()` waits for a new picture.
+  Another seek, a source change or close can cancel a pending capture.
 - The native Rust DFM engine performs comment parsing, layout, collision
   avoidance, shaping and glyph rasterization. The GPU unions one comment's
   masks and applies its opacity once; dark neutral colors use a white outline,
   saturated colors retain black outlines.
+- WebGPU and WebGL2 share the instance layout in `danmaku_batch.js`. Text masks
+  use one instanced draw. Color emoji use a separate draw. Long, rotated and
+  multiline comments are split into non-overlapping strips, including any
+  shadows that extend across strip boundaries. The worker reuses geometry
+  buffers between frames.
 - Opacity updates reuse the atlas. Font-size changes preview using existing
   glyphs, then settle after 120 ms, with a 500 ms upper bound during dragging.
   Atlas updates use dirty rectangles when possible. Display ticks are
   acknowledged so a slow worker does not accumulate stale animation requests.
 - Subtitles and danmaku can supersample independently of video. Unchanged ASS
-  bitmaps retain their GPU textures. The complete fallback font is embedded
+  bitmaps retain their GPU textures. Fades can change tint without uploading
+  pixels. For subpixel motion the worker can reuse up to eight mask lists,
+  each limited to 64 images and 2 MiB of mask rows. Larger lists use only
+  the current textures. The complete fallback font is embedded
   once in `erika_core_bg.wasm`; the worker registers those bytes with libass on
   each media open. No separate `subfont.ttf` file or font request is needed,
   and incremental builds remove the former standalone asset. The fallback is
@@ -277,37 +302,79 @@ above directly; Bern is only needed for the Erika host integration.
 
 ## Current scope
 
-This backend targets browsers exposing WebCodecs VideoDecoder **and**
-AudioDecoder, OffscreenCanvas, WebGL2 and Web Audio in a secure context
-(HTTPS or localhost). It uses one worker per player; SharedArrayBuffer and
-cross-origin isolation are not required by this build.
+Serve the player over HTTPS or localhost. It uses one worker per player and
+requires WebCodecs video and audio decoders, OffscreenCanvas, Web Audio and
+either WebGPU or WebGL2. SharedArrayBuffer and cross-origin isolation are optional.
 
-Container readers include MP4/MOV, Matroska/WebM, MPEG-TS, AVI, FLV and Ogg.
-Browser codec adapters cover H.264/HEVC configuration records, VP8/VP9/AV1, and
-AAC/Opus/Vorbis/MP3/FLAC/ALAC; actual support must pass the runtime query.
-Some container/codec combinations need additional bitstream conversion and
-will be rejected if the necessary codec configuration is absent.
+### Containers and seeking
 
-Embedded ASS/SSA and external ASS/SSA, SRT and WebVTT are supported. Plain SRT/VTT
-is converted to ASS text; rich VTT positioning/HTML markup is not preserved.
-Embedded ASS seeks use five seconds of preroll and retain already observed
-events. For a local file, or a remote one small enough to be fetched whole, the
-first seek also starts indexing the file's ASS packets in the worker's idle
-time, a slice at a time. Once the index is complete (`stats.subtitleIndexing` is
-false again), a seek also shows the events that began before the preroll window
-and are still on, such as signs or song lyrics. Until then, and for HTTP Range
-sources, which are not read a second time, a seek into a long event that began
-before the window can miss that event. External full ASS scripts do not have
-this limitation.
+The demuxer reads MP4/MOV, Matroska/WebM, MPEG-TS, AVI, FLV and Ogg. The adapters
+handle H.264, HEVC, VP8, VP9, AV1, AAC, Opus, Vorbis, MP3, FLAC and ALAC. Codec
+support depends on the browser's runtime query and the stream configuration.
+For MPEG-TS, the worker builds `avcC` from H.264 Annex B parameter sets and sends
+length-prefixed units when possible. It tries Annex B if the record cannot be
+built or WebCodecs reports no support. HEVC keeps Annex B framing and ADTS AAC
+keeps its own headers. MP4 uses the container's decoder configuration records.
 
-Bitmap subtitles, embedded non-ASS subtitle conversion, DRM, live sources with
-unknown length, and desktop HDR/EDR/Dolby Vision processing are not part of
-this backend. Output is SDR. Real-time luma super-resolution (ArtCNN C4,
-Anime4K CNN, FSR 1.0, and custom `.esr` / mpv hook shaders) runs via WebGPU
-compute shaders when WebGPU is active; browsers that fall back to WebGL2 render
-at native resolution. Playback-rate changes preserve pitch: the worker time-stretches decoded PCM with SoundTouch before scheduling it.
+For standalone, seekable MPEG-TS files, the native and Web demuxers share a
+128-entry cache of verified random access points. A timestamp search alone can
+return a dependent picture. On a miss the player checks packets on the selected
+video stream, progressively looking back up to 64 seconds. The extra scan stops
+at 8,192 packets or 32 MiB of packet payload. The regular demuxer seek remains
+the fallback. This is file playback and does not add a browser HLS client.
+
+### Subtitles
+
+Use `info.tracks.filter(t => t.subtitleSupported)` to list playable embedded
+subtitles. Pass `preferredSubtitleLanguages` or `preferredAudioLanguages` to
+`player.open` to rank tracks by language. The worker considers track roles and
+prefers ASS/SSA among otherwise equal candidates. It tries the next supported
+track if a subtitle decoder cannot open. The player can also decode SubRip,
+WebVTT, UTF-8 text and MP4 timed text (`mov_text`) for libass. Use
+`await player.selectSubtitle(track.id)` to switch or `null` to hide subtitles.
+External ASS/SSA, SRT and WebVTT scripts are supported. External SRT and WebVTT
+use plain text and can lose rich positioning and markup.
+
+Embedded PGS, DVD (VobSub) and DVB subtitles use the same selector. The
+worker keeps their compressed packets until the display time. It expands the
+visible palette to premultiplied RGBA, fits the entire subtitle canvas in the
+chosen viewport and replaces or clears the previous picture at each display
+event. Font scale and supersampling apply to text. External `.sup` or paired
+`.idx`/`.sub` files are not accepted by `addSubtitle`.
+
+A bitmap display can contain up to 64 rectangles and 4,096 × 2,304 pixels in
+total. Before a complete index is available, the worker retains up to 512
+bitmap packets within a 16 MiB budget. A seek replays up to 32 packets with
+a 4 MiB lookback budget, always considering the latest packet. An older
+object or palette outside these limits can be missing until the next full
+display set. A DVD stream without a palette uses FFmpeg's color estimates.
+
+For ordinary indexed containers, the worker seeks backwards to a keyframe on
+the selected video track. It starts five seconds earlier only when an embedded
+subtitle track is active and its index is incomplete. Observed events are retained. On first seek, the worker also indexes supported subtitle
+packets in idle slices for a local file or a file fetched in full. The index
+has a 64 MiB budget. While `stats.subtitleIndexing` is true, after an abandoned
+scan or on HTTP Range sources, a cue that started before the read-back window
+can be missing. A completed index restores active long cues such as signs.
+External full scripts are already available in memory.
+
+### Output
+
+Output is SDR. WebGPU compute shaders support ArtCNN C4, Anime4K CNN, FSR 1.0
+and custom `.esr` or mpv hook shaders. WebGL2 renders at native resolution.
+SoundTouch preserves pitch during speed changes. HDR/EDR,
+Dolby Vision processing, DRM and live sources of unknown length are outside
+this backend's current scope.
 
 ## Verification
+
+On 2026-12-25, the standalone suite passed on macOS in Chrome **150.0.7871.187**
+(WebGPU and forced WebGL2), Playwright Firefox 146.0.1 (WebGPU) and 162.0.1
+(WebGL2), and WebKit 26 (WebGL2) and 27.2 (WebGPU). It checked embedded
+SubRip, WebVTT, MP4 timed text, PGS, DVD and DVB subtitles, track changes
+while paused, H.264/AAC transport streams and seeks across long and open GOPs.
+HEVC runs only when supported and was exercised in Chrome and WebKit. Immediate PNG captures at 13, 1
+and 9 seconds in a synthetic fade matched the settled pixels at each position.
 
 On 2026-10-22, the integrated Erika Web application passed browser regression
 in Chrome **155.0.8059.85** on macOS using synthetic media. Coverage includes:
@@ -332,7 +399,7 @@ are written to `target/web-review/` in that repository. On the same date, Safari
 ASS tracks and five font attachments: opening, subtitles, pause, chapter seeking
 and repeated skips. This fixed audio activation blocking the command queue and
 HEVC open-GOP RASL pictures causing decoder failure after random access.
-Firefox has not yet been verified. Run liberika's standalone regression as follows:
+Run liberika's standalone regression as follows:
 
 ```sh
 node --test packages/erika_web/tests/*.test.mjs
@@ -344,9 +411,11 @@ PLAYWRIGHT_MODULE="$PWD/target/web-tests/node_modules/playwright/index.mjs" \
   node packages/erika_web/tests/browser.mjs
 ```
 
-The browser regression uses installed Chrome by default. Set
-`ERIKA_BROWSER_CHANNEL` for another installed Playwright channel and
-`ERIKA_WEB_URL` for another local test URL. It checks actual decoded frames and
+The test clicks Play and defaults to installed Chrome. Set `ERIKA_WEB_ENGINE`
+to `chromium`, `firefox` or `webkit`. Install the latter two with
+`node target/web-tests/node_modules/playwright/cli.js install firefox webkit`.
+`ERIKA_BROWSER_CHANNEL` applies only to Chromium. Set `ERIKA_WEB_URL` for
+another local test URL. It checks actual decoded frames and
 PCM, embedded/external subtitles, dense danmaku, live opacity/size changes,
 pause/seek/rate, HTTP range playback, end of playback, reopen and cleanup.
 Reports/screenshots are saved under `target/web-tests/`. Browser/codec support

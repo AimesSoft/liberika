@@ -8,6 +8,7 @@ pub use super::wgpu_artcnn::{
     WgpuArtCnnInputKind as InputKind, WgpuArtCnnStats as Stats, WgpuArtCnnStatus as Status,
 };
 use super::{
+    build_worker::{BuildWorker, Cancellation},
     pipeline::{LumaUpscalerMode, UpscalerFamily},
     sr::{
         catalog,
@@ -21,19 +22,22 @@ use std::{
     collections::HashMap,
     mem,
     num::NonZeroU64,
-    sync::{Arc, Mutex, OnceLock, mpsc},
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 use wgpu::util::DeviceExt;
 
-#[derive(Debug, Clone, Copy)]
+mod tuning;
+use tuning::TuneResult;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeviceProfile {
     Portable,
     Apple,
     IntelVulkan,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Config {
     pub device_profile: DeviceProfile,
     pub tile: [u32; 2],
@@ -57,10 +61,14 @@ impl Default for Config {
         Self {
             device_profile: DeviceProfile::Portable,
             autotune: env("ERIKA_WGPU_SR_AUTOTUNE", 1) != 0
-                && !std::env::vars().any(|(k, _)| {
-                    k.starts_with("ERIKA_WGPU_SR_")
-                        && k != "ERIKA_WGPU_SR_AUTOTUNE"
-                        && k != "ERIKA_WGPU_SR_DUMP_DIR"
+                // An embedding process may have non-UTF-8 names or values.
+                // Only the names of explicit overrides affect autotuning.
+                && !std::env::vars_os().any(|(key, _)| {
+                    key.to_str().is_some_and(|name| {
+                        name.starts_with("ERIKA_WGPU_SR_")
+                            && name != "ERIKA_WGPU_SR_AUTOTUNE"
+                            && name != "ERIKA_WGPU_SR_DUMP_DIR"
+                    })
                 }),
             bounds_checks: env("ERIKA_WGPU_SR_BOUNDS_CHECKS", 0) != 0,
             loop_bounds: env("ERIKA_WGPU_SR_LOOP_BOUNDING", 0) != 0,
@@ -252,7 +260,12 @@ impl Network {
         device: &wgpu::Device,
         model: Option<Arc<SrModel>>,
         config: Config,
+        cancel: &Cancellation,
+        fingerprint: Option<u64>,
     ) -> Result<Self, String> {
+        if cancel.cancelled() {
+            return Err("superseded pipeline build".into());
+        }
         let mut options = config.kernel;
         if let Some(model) = &model {
             let width = model.tensors.iter().copied().max().unwrap_or(0);
@@ -391,6 +404,9 @@ impl Network {
         let mut layouts: HashMap<bool, wgpu::BindGroupLayout> = HashMap::new();
         let mut kernels = Vec::new();
         for spec in specs {
+            if cancel.cancelled() {
+                return Err("superseded pipeline build".into());
+            }
             if let Ok(dir) = std::env::var("ERIKA_WGPU_SR_DUMP_DIR") {
                 use std::hash::{Hash, Hasher};
                 let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -518,15 +534,18 @@ impl Network {
         if let Some(e) = error {
             return Err(e.to_string());
         }
+        if cancel.cancelled() {
+            return Err("superseded pipeline build".into());
+        }
         Ok(Self {
-            fingerprint: {
+            fingerprint: fingerprint.unwrap_or_else(|| {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 if let Some(m) = &model {
                     m.to_bytes(true).hash(&mut h);
                 }
                 h.finish()
-            },
+            }),
             model,
             kernels,
             halos,
@@ -548,6 +567,7 @@ struct Key {
     token: Option<u64>,
     range: LumaRange,
     kind: InputKind,
+    format: wgpu::TextureFormat,
     luma: [f32; 3],
 }
 struct Pool {
@@ -687,10 +707,9 @@ struct Pending {
     duration: Duration,
 }
 type BuildResult = Result<Arc<Network>, String>;
-type TuneResult = (String, Config, Arc<Network>);
-static TUNED: OnceLock<Mutex<HashMap<String, Config>>> = OnceLock::new();
 
 pub struct WgpuSr {
+    compiler: BuildWorker,
     capability: Capability,
     config: Config,
     base_config: Config,
@@ -707,8 +726,8 @@ pub struct WgpuSr {
     serial: u64,
     timestamps: Option<wgpu::QuerySet>,
     adapter: wgpu::Adapter,
-    tuning: Option<mpsc::Receiver<TuneResult>>,
-    tune_key: Option<String>,
+    tuning: Option<mpsc::Receiver<Option<TuneResult>>>,
+    tune_key: Option<tuning::Profile>,
 }
 
 impl WgpuSr {
@@ -754,6 +773,7 @@ impl WgpuSr {
         }
         capability.supported = capability.reasons.is_empty();
         Self {
+            compiler: BuildWorker::new("erika-wgpu-sr"),
             capability,
             config,
             base_config: config,
@@ -812,6 +832,9 @@ impl WgpuSr {
     }
     fn fail(&mut self, stage: FailureStage, reason: impl Into<String>) -> Failure {
         let f = Failure::new(stage, self.mode, None, reason);
+        self.compiler.cancel();
+        self.tuning = None;
+        self.job = None;
         self.status = Status::Inactive;
         self.pending = None;
         self.stats.fallback_count += 1;
@@ -831,6 +854,7 @@ impl WgpuSr {
         {
             return Ok(());
         }
+        self.compiler.cancel();
         self.config = self.base_config;
         self.mode = mode;
         self.pool = None;
@@ -861,52 +885,58 @@ impl WgpuSr {
         let custom = self.custom.clone();
         let config = self.config;
         let device = device.clone();
-        let (tx, rx) = mpsc::channel();
+        let job = self.compiler.submit(move |cancel| {
+            let model = if mode == LumaUpscalerMode::Fsr1 {
+                None
+            } else if mode == LumaUpscalerMode::Custom {
+                Some(custom.ok_or("no custom upscaler model loaded")?)
+            } else {
+                Some(catalog::execution_model(mode).map_err(|e| e.to_string())?)
+            };
+            Network::build(
+                &device,
+                model,
+                config,
+                cancel,
+                (!config.autotune).then_some(0),
+            )
+            .map(Arc::new)
+        });
+        self.job = Some(job.map_err(|e| self.fail(FailureStage::Pipeline, e.to_string()))?);
         self.status = Status::Building;
-        self.job = Some(rx);
-        if let Err(e) = std::thread::Builder::new()
-            .name("erika-wgpu-sr-build".into())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let model = if mode == LumaUpscalerMode::Fsr1 {
-                        None
-                    } else if mode == LumaUpscalerMode::Custom {
-                        Some(custom.ok_or("no custom upscaler model loaded")?)
-                    } else {
-                        Some(catalog::execution_model(mode).map_err(|e| e.to_string())?)
-                    };
-                    Network::build(&device, model, config).map(Arc::new)
-                }))
-                .unwrap_or_else(|_| Err("wgpu pipeline compilation panicked".into()));
-                let _ = tx.send(result);
-            })
-        {
-            return Err(self.fail(FailureStage::Pipeline, e.to_string()));
-        }
         Ok(())
     }
+    fn install(&mut self, network: Arc<Network>, config: Config) {
+        self.pool = None;
+        self.config = config;
+        self.cache.retain(|(m, _)| *m != self.mode);
+        if self.cache.len() >= 4 {
+            self.cache.remove(0);
+        }
+        self.cache.push((self.mode, network.clone()));
+        self.network = Some(network);
+        self.status = Status::Scalar;
+    }
+
     pub fn poll_build(&mut self) {
         if self.pending.is_none()
             && let Some(rx) = &self.tuning
         {
             match rx.try_recv() {
-                Ok((key, config, network)) => {
-                    // encode polls before creating a tentative output; an old
-                    // output's commit must never be redirected to a new pool.
-                    if self.pending.is_none() {
-                        self.pool = None;
+                Ok(Some((config, network))) => {
+                    // An old output's commit must never be redirected to the new pool.
+                    if self
+                        .network
+                        .as_ref()
+                        .is_none_or(|n| !Arc::ptr_eq(n, &network))
+                    {
+                        self.install(network, config);
+                    } else {
                         self.config = config;
-                        self.cache.retain(|(m, _)| *m != self.mode);
-                        if self.cache.len() >= 4 {
-                            self.cache.remove(0);
-                        }
-                        self.cache.push((self.mode, network.clone()));
-                        self.network = Some(network);
-                        self.tune_key = Some(key);
-                        self.tuning = None;
                     }
+                    self.tuning = None;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.tuning = None,
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => self.tuning = None,
                 Err(mpsc::TryRecvError::Empty) => (),
             }
         }
@@ -915,12 +945,7 @@ impl WgpuSr {
         };
         match rx.try_recv() {
             Ok(Ok(n)) => {
-                if self.cache.len() >= 4 {
-                    self.cache.remove(0);
-                }
-                self.cache.push((self.mode, n.clone()));
-                self.network = Some(n);
-                self.status = Status::Scalar;
+                self.install(n, self.config);
                 self.job = None;
             }
             Ok(Err(e)) => {
@@ -943,325 +968,11 @@ impl WgpuSr {
         self.config
     }
 
-    fn start_tuning(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        input: Input<'_>,
-        width: u32,
-        height: u32,
-        target: [u32; 2],
-        range: LumaRange,
-    ) {
-        let Some(network) = self.network.clone() else {
-            return;
-        };
-        let key = format!(
-            "{:?}/{:x}/{:?}/{}x{}/{}x{}",
-            self.adapter.get_info(),
-            network.fingerprint,
-            input.kind(),
-            width.div_ceil(512),
-            height.div_ceil(512),
-            target[0].div_ceil(512),
-            target[1].div_ceil(512)
-        );
-        if self.tune_key.as_ref() == Some(&key) || self.tuning.is_some() {
-            return;
-        }
-        self.tune_key = Some(key.clone());
-        let cached = TUNED
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap()
-            .get(&key)
-            .copied();
-        let config = Config {
-            kernel: network.options,
-            device_profile: DeviceProfile::Portable,
-            ..self.config
-        };
-        let adapter = self.adapter.clone();
-        let device = device.clone();
-        let queue = queue.clone();
-        let mode = self.mode;
-        let kind = input.kind();
-        let luma = input.luma_coefficients();
-        let (tx, rx) = mpsc::channel();
-        self.tuning = Some(rx);
-        let _ = std::thread::Builder::new()
-            .name("erika-wgpu-sr-tune".into())
-            .spawn(move || {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut candidates = vec![config];
-                    if let Some(c) = cached {
-                        candidates = vec![c];
-                    } else {
-                        let mut c = config;
-                        c.kernel.output_block = 16;
-                        c.kernel.unroll = !c.kernel.unroll;
-                        if c.kernel.register_blocking {
-                            c.kernel.register_blocking = false;
-                            c.kernel.pixels = 1;
-                        }
-                        candidates.push(c);
-                        let mut c = config;
-                        c.kernel.half = !c.kernel.half;
-                        c.kernel.half_products = !c.kernel.half_products;
-                        c.kernel.fusion = false;
-                        candidates.push(c);
-                        let mut c = config;
-                        c.kernel.fusion_max_channels = 8;
-                        c.kernel.fusion_depth = 2;
-                        c.kernel.group = [16, 8];
-                        candidates.push(c);
-                        let mut c = config;
-                        c.kernel.weights_half = !c.kernel.weights_half;
-                        candidates.push(c);
-                        if network
-                            .model
-                            .as_ref()
-                            .is_some_and(|m| m.tensors.iter().all(|&c| c <= 4))
-                        {
-                            let mut c = config;
-                            c.kernel.fusion = false;
-                            c.kernel.pixels = 2;
-                            c.kernel.register_blocking = true;
-                            candidates.push(c);
-                        }
-                        if config.kernel.cooperative {
-                            let mut c = config;
-                            c.kernel.cooperative = false;
-                            candidates.push(c);
-                        }
-                        if network.model.is_none() {
-                            candidates.truncate(1);
-                            let mut c = config;
-                            c.kernel.fsr_group = [8, 8];
-                            candidates.push(c);
-                        }
-                    }
-                    // All pipeline creation precedes timed work. Errors in an
-                    // optional candidate preserve the already working baseline.
-                    let mut built = Vec::new();
-                    for mut c in candidates {
-                        c.autotune = false;
-                        let n = if c.kernel == config.kernel {
-                            Ok(network.clone())
-                        } else {
-                            Network::build(&device, network.model.clone(), c).map(Arc::new)
-                        };
-                        if let Ok(n) = n {
-                            built.push((c, n));
-                        }
-                    }
-                    if cached.is_some() {
-                        if let Some((mut c, n)) = built.pop() {
-                            c.autotune = true;
-                            let _ = tx.send((key, c, n));
-                        }
-                        return;
-                    }
-                    // External Android/OHOS images can outlive neither their
-                    // producer lease nor the frame submission. Tune on an
-                    // owned representative image of the first frame's size,
-                    // never retain or re-read an imported video texture.
-                    let p010 = kind == InputKind::PlanarLuma && luma[1] > 0.0;
-                    let (format, bpp) = if kind == InputKind::NonlinearRgb {
-                        (wgpu::TextureFormat::Rgba8Unorm, 4)
-                    } else if p010 {
-                        (wgpu::TextureFormat::Rg8Unorm, 2)
-                    } else {
-                        (wgpu::TextureFormat::R8Unorm, 1)
-                    };
-                    let Some(nbytes) =
-                        usize::try_from(u64::from(width) * u64::from(height) * u64::from(bpp))
-                            .ok()
-                            .filter(|&n| n <= 128 << 20)
-                    else {
-                        return;
-                    };
-                    let mut bytes = Vec::new();
-                    if bytes.try_reserve_exact(nbytes).is_err() {
-                        return;
-                    }
-                    bytes.resize(nbytes, 0u8);
-                    for (i, pixel) in bytes.chunks_exact_mut(bpp as usize).enumerate() {
-                        let v = ((i ^ (i / (width as usize)).wrapping_mul(37)) & 255) as u8;
-                        pixel.fill(v);
-                        if bpp == 4 {
-                            pixel[3] = 255;
-                        }
-                    }
-                    let source = device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("SR tuning input"),
-                        size: wgpu::Extent3d {
-                            width,
-                            height,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format,
-                        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    });
-                    queue.write_texture(
-                        source.as_image_copy(),
-                        &bytes,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(width * bpp),
-                            rows_per_image: Some(height),
-                        },
-                        source.size(),
-                    );
-                    let view = source.create_view(&Default::default());
-                    // A test harness may coordinate this worker with other GPU
-                    // benchmarks. Production has no filesystem lock dependency.
-                    let lock =
-                        std::env::var_os("ERIKA_WGPU_SR_TUNE_LOCK").map(std::path::PathBuf::from);
-                    if let Some(p) = &lock {
-                        while std::fs::create_dir(p).is_err() {
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
-                    }
-                    struct Unlock(Option<std::path::PathBuf>);
-                    impl Drop for Unlock {
-                        fn drop(&mut self) {
-                            if let Some(p) = &self.0 {
-                                let _ = std::fs::remove_dir(p);
-                            }
-                        }
-                    }
-                    let _lock = Unlock(lock);
-                    let mut best = None;
-                    let mut best_ms = f64::INFINITY;
-                    for (c, n) in built {
-                        let mut sr = WgpuSr::new_with_config(&adapter, &device, c);
-                        sr.mode = mode;
-                        sr.status = Status::Scalar;
-                        sr.network = Some(n.clone());
-                        let sample = || {
-                            if kind == InputKind::NonlinearRgb {
-                                Input::NonlinearRgb {
-                                    view: &view,
-                                    luma_coefficients: luma,
-                                }
-                            } else {
-                                Input::PlanarLuma {
-                                    view: &view,
-                                    p010_le_bytes: luma[1] > 0.0,
-                                }
-                            }
-                        };
-                        let timestamp = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
-                        let qs = timestamp.then(|| {
-                            device.create_query_set(&wgpu::QuerySetDescriptor {
-                                label: Some("SR tune timestamps"),
-                                ty: wgpu::QueryType::Timestamp,
-                                count: 2,
-                            })
-                        });
-                        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
-                            label: None,
-                            size: 256,
-                            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                            mapped_at_creation: false,
-                        });
-                        let read = device.create_buffer(&wgpu::BufferDescriptor {
-                            label: None,
-                            size: 16,
-                            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                            mapped_at_creation: false,
-                        });
-                        let mut times = Vec::new();
-                        for frame in 0..4 {
-                            sr.timestamps = qs.clone();
-                            let mut e = device.create_command_encoder(&Default::default());
-                            let start = Instant::now();
-                            let Ok(Some(out)) = sr.encode(
-                                &device,
-                                &queue,
-                                &mut e,
-                                sample(),
-                                width,
-                                height,
-                                target,
-                                range,
-                                None,
-                            ) else {
-                                break;
-                            };
-                            if let Some(qs) = &qs {
-                                e.resolve_query_set(qs, 0..2, &resolve, 0);
-                                e.copy_buffer_to_buffer(&resolve, 0, &read, 0, 16);
-                            }
-                            queue.submit([e.finish()]);
-                            if sr.commit_encoded_output(&out).is_err() {
-                                break;
-                            }
-                            let ms = if timestamp {
-                                let (tx, rx) = mpsc::channel();
-                                read.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                                    let _ = tx.send(r);
-                                });
-                                if device.poll(wgpu::PollType::wait_indefinitely()).is_err()
-                                    || !matches!(rx.recv(), Ok(Ok(())))
-                                {
-                                    break;
-                                }
-                                let b = read.slice(..).get_mapped_range();
-                                let t0 = u64::from_le_bytes(b[..8].try_into().unwrap());
-                                let t1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
-                                drop(b);
-                                read.unmap();
-                                (t1.saturating_sub(t0)) as f64 * queue.get_timestamp_period() as f64
-                                    / 1e6
-                            } else {
-                                if device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
-                                    break;
-                                }
-                                start.elapsed().as_secs_f64() * 1e3
-                            };
-                            if frame > 0 {
-                                times.push(ms);
-                            }
-                        }
-                        if times.len() == 3 {
-                            times.sort_by(f64::total_cmp);
-                            if times[1] < best_ms {
-                                best_ms = times[1];
-                                best = Some((c, n));
-                            }
-                        }
-                    }
-                    if let Some((mut c, n)) = best {
-                        c.autotune = true;
-                        let mut cache = TUNED.get_or_init(Default::default).lock().unwrap();
-                        if cache.len() >= 64 {
-                            cache.clear();
-                        }
-                        cache.insert(key.clone(), c);
-                        drop(cache);
-                        let _ = tx.send((key, c, n));
-                    }
-                }));
-            });
-    }
     /// Test/tool helper. Renderers use `poll_build` and never wait.
     pub fn wait_ready(&mut self) -> Result<(), Failure> {
         if let Some(rx) = self.job.take() {
             match rx.recv() {
-                Ok(Ok(n)) => {
-                    if self.cache.len() >= 4 {
-                        self.cache.remove(0);
-                    }
-                    self.cache.push((self.mode, n.clone()));
-                    self.network = Some(n);
-                    self.status = Status::Scalar;
-                }
+                Ok(Ok(n)) => self.install(n, self.config),
                 Ok(Err(e)) => return Err(self.fail(FailureStage::Pipeline, e)),
                 Err(e) => return Err(self.fail(FailureStage::Pipeline, e.to_string())),
             }
@@ -1350,9 +1061,6 @@ impl WgpuSr {
         if !luma.iter().all(|x| x.is_finite()) || luma.iter().sum::<f32>() <= 0.0 {
             return Err(self.fail(FailureStage::Frame, "invalid input luma coefficients"));
         }
-        if self.config.autotune && self.pending.is_none() {
-            self.start_tuning(device, queue, input, width, height, target, range);
-        }
         let started = Instant::now();
         let network = self.network.as_ref().unwrap().clone();
         let packed = network.model.is_some();
@@ -1364,8 +1072,12 @@ impl WgpuSr {
             token,
             range,
             kind: input.kind(),
+            format: input_texture.format(),
             luma,
         };
+        if self.config.autotune {
+            self.start_tuning(device, queue, &network, key);
+        }
         if self
             .pool
             .as_ref()
@@ -1588,5 +1300,43 @@ impl WgpuSr {
             duration: started.elapsed(),
         });
         Ok(Some(output))
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn sr_config_accepts_non_unicode_environment() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Command};
+    const CHILD: &str = "ERIKA_TEST_SR_CONFIG";
+    if let Ok(case) = std::env::var(CHILD) {
+        let config = Config::default();
+        assert_eq!(config.autotune, case == "default");
+        assert_eq!(config.tile[0], if case == "default" { 256 } else { 64 });
+        return;
+    }
+
+    // Exercise process startup without changing the environment of other tests.
+    for case in ["default", "pinned"] {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "renderer::wgpu_sr::sr_config_accepts_non_unicode_environment",
+        ]);
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"ERIKA_WGPU_SR_") {
+                child.env_remove(key);
+            }
+        }
+        child
+            .env(CHILD, case)
+            .env(OsStr::from_bytes(b"ERIKA_TEST_\xff"), "1")
+            .env("ERIKA_TEST_UNRELATED", OsStr::from_bytes(b"/tmp/\xff"))
+            .env("ERIKA_WGPU_SR_DUMP_DIR", OsStr::from_bytes(b"dump-\xfe"));
+        if case == "pinned" {
+            child.env("ERIKA_WGPU_SR_TILE_X", "64");
+        }
+        let result = child.output().unwrap();
+        assert!(result.status.success(), "child failed: {result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
     }
 }

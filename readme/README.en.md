@@ -19,8 +19,8 @@ Current release: **0.3.9**. Start with the [documentation index](../docs/README.
 or `npm install @aimessoft/liberika-web`. The current
 source includes a [Web / WASM backend](../docs/web.md), integrated into Erika Web.
 WebCodecs decodes audio/video; libass in WASM renders subtitle fonts, positioning,
-outlines and effects; Rust danmaku and subtitles share the playback clock and
-WebGL2 compositor. Sites can keep their own UI and serve the original file with
+outlines and effects; Rust danmaku and subtitles share the playback clock.
+WebGPU or WebGL2 composites the layers. Sites can keep their own UI and serve the original file with
 HTTP Range, without first extracting subtitles or burning them into video on
 the server.
 
@@ -37,6 +37,7 @@ See the [changelog](../CHANGELOG.md) for changes and migration notes.
 
 - Hardware decoding with software fallback: VideoToolbox, D3D11VA, MediaCodec, AVCodec, and experimental Linux NVDEC / VA-API.
 - Metal, D3D11 and wgpu rendering with subtitles and danmaku, HDR/EDR, Dolby Vision mapping, and ArtCNN, Anime4K, FSR1 and platform upscaling where supported.
+- [Android HDR10 negotiation, accelerated HDR-to-SDR conversion and subtitle placement](../docs/rendering.md). Subtitles can use either the fitted video (default) or the full output including black bars.
 - Local files and HTTP(S), custom headers, background read-ahead and a bounded rewind cache.
 - Audio-master synchronization, pause, seek, playback rate, media tracks and external subtitles.
 - Rust, C ABI, Flutter, SwiftPM and native OpenHarmony ArkTS integration.
@@ -137,12 +138,12 @@ font libraries and build settings.
 | Android 8+ | MediaCodec / software | wgpu Vulkan / GLES | AAudio | Four ABI bundles, Flutter |
 | OpenHarmony API 18+ | AVCodec / software | wgpu | OHAudio | arm64 bundle, Flutter, OHPM |
 | Linux (experimental) | NVDEC / VA-API / software | wgpu X11 / Wayland | PulseAudio / pipewire-pulse | x64 / ARM64 × bundled / system release builds; Rust, C ABI, Flutter |
-| Browser | WebCodecs | WebGL2 / Canvas | Web Audio | Release Web archive or source-built JS / WASM package |
+| Browser | WebCodecs | WebGPU / WebGL2 | Web Audio | Release Web archive or source-built JS / WASM package |
 
 The [platform matrix](../docs/platform_matrix.zh.md) summarizes surface and HDR
 paths. The browser backend currently outputs SDR and has been verified in Chrome.
 It requires HTTPS or localhost, WebCodecs video/audio decoding, OffscreenCanvas,
-WebGL2 and Web Audio.
+WebGPU or WebGL2, and Web Audio.
 
 ## Development
 
@@ -166,7 +167,7 @@ See [building](../docs/building.md), [releasing](../docs/releasing.md) and
 | `crates/erika_ffmpeg_sys` | FFmpeg bindings |
 | `packages/erika_flutter` | Flutter plugin |
 | `packages/erika_ohos` | OpenHarmony ArkTS SDK |
-| `packages/erika_web` | Browser Player, Worker, WebGL2 compositor and TypeScript types |
+| `packages/erika_web` | Browser Player, Worker, WebGPU or WebGL2 compositor and TypeScript types |
 | `examples` | Native, Flutter, ArkTS and browser player examples |
 | `xtask` | Native dependencies and complete Web package builds |
 | `docs` | Guides and design; historical investigation and validation records in `investigations/` |

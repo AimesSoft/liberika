@@ -659,6 +659,7 @@ pub(crate) struct PresentationStats {
     uploaded_frames: u64,
     superseded_uploads: u64,
     last_present: Option<(Instant, Duration, u64)>,
+    displayed_generation: Option<u64>,
     new_frames_presented: u64,
     frame_interval_window: Window,
     jitter_window: Window,
@@ -690,6 +691,12 @@ impl PresentationStats {
         self.uploaded_frames = self.uploaded_frames.saturating_add(1);
     }
 
+    /// Includes a paused seek preview. Drawing an old snapshot again does
+    /// not make it a presentation from the new timeline.
+    pub(crate) fn displayed_generation(&self) -> Option<u64> {
+        self.displayed_generation
+    }
+
     pub(crate) fn on_render(
         &mut self,
         now: Instant,
@@ -705,6 +712,7 @@ impl PresentationStats {
         };
         self.new_frames_presented = self.new_frames_presented.saturating_add(1);
         self.last_present_at = Some(now);
+        self.displayed_generation = Some(generation);
         if playing
             && let Some((previous_at, previous_pts, previous_generation)) = self.last_present
             && previous_generation == generation
@@ -1130,6 +1138,24 @@ mod tests {
         assert!(json["jitterMs"]["p50Ms"].as_f64().unwrap() < 1.0);
         assert_eq!(json["ticks"], 4);
         assert_eq!(json["lastPresentAgoMs"], 0.0);
+    }
+
+    #[test]
+    fn video_generation_requires_a_successful_presentation_of_a_new_upload() {
+        let now = Instant::now();
+        let mut stats = PresentationStats::default();
+        stats.on_upload(Duration::ZERO, 1);
+        stats.on_render(now, false, true, 1.0);
+        assert_eq!(stats.displayed_generation(), None);
+        stats.on_render(now, true, true, 1.0);
+        assert_eq!(stats.displayed_generation(), Some(1));
+        stats.on_render(now, true, true, 1.0);
+        stats.on_upload(Duration::from_secs(2), 2);
+        assert_eq!(stats.displayed_generation(), Some(1));
+        stats.on_render(now, true, false, 1.0);
+        assert_eq!(stats.displayed_generation(), Some(2));
+        stats.reset();
+        assert_eq!(stats.displayed_generation(), None);
     }
 
     #[test]

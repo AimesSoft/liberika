@@ -18,7 +18,7 @@ use std::ffi::c_void;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use ::windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
@@ -40,6 +40,7 @@ use ::windows::core::{Interface, PCSTR};
 
 use crate::core::{LumaUpscalerBackendStatus, PlayerError, Result};
 use crate::renderer::artcnn::FrameTokenCache;
+use crate::renderer::build_worker::{BuildWorker, Cancellation};
 use crate::renderer::pipeline::{LumaUpscalerMode, UpscalerFamily};
 use crate::renderer::sr::catalog::execution_model;
 #[cfg(test)]
@@ -147,6 +148,7 @@ pub(crate) struct UpscaledLuma {
 
 #[derive(Default)]
 pub(crate) struct D3d11SrEngine {
+    compiler: BuildWorker,
     mode: LumaUpscalerMode,
     custom: Option<Arc<SrModel>>,
     status: LumaUpscalerBackendStatus,
@@ -225,6 +227,7 @@ impl D3d11SrEngine {
     ) -> Result<()> {
         self.network = None;
         self.pool = None;
+        self.compiler.cancel();
         self.pending = None;
         self.queries.clear();
         self.mode = LumaUpscalerMode::Off;
@@ -256,6 +259,7 @@ impl D3d11SrEngine {
         self.mode = mode;
         self.network = None;
         self.pool = None;
+        self.compiler.cancel();
         self.pending = None;
         self.last_failure = None;
         if mode == LumaUpscalerMode::Off {
@@ -302,12 +306,11 @@ impl D3d11SrEngine {
             .map(|value| value == "1")
             .unwrap_or_else(|| intel && model.tensors.iter().any(|&channels| channels >= 64));
         self.status = LumaUpscalerBackendStatus::Building;
-        let (sender, receiver) = channel();
-        std::thread::Builder::new()
-            .name("erika-sr-compile".to_string())
-            .spawn(move || {
+        let receiver = self
+            .compiler
+            .submit(move |cancel| {
                 let plan = plan_for_adapter(&model, intel);
-                let _ = sender.send(compile_plan(&plan).map(|blobs| (model, plan, blobs)));
+                compile_plan(&plan, cancel).map(|blobs| (model, plan, blobs))
             })
             .map_err(|error| {
                 PlayerError::Renderer(format!("cannot spawn SR compile thread: {error}"))
@@ -610,6 +613,7 @@ impl D3d11SrEngine {
         self.status = LumaUpscalerBackendStatus::Inactive;
         self.network = None;
         self.pool = None;
+        self.compiler.cancel();
         self.pending = None;
         self.last_failure = Some(error.to_string());
         self.fallback_count = self.fallback_count.saturating_add(1);
@@ -1357,7 +1361,10 @@ fn read_query<T: Default>(
 
 /// Compiles every distinct kernel source of `plan` on a few threads and
 /// returns one blob per kernel.
-fn compile_plan(plan: &D3d11Plan) -> std::result::Result<Vec<Vec<u8>>, String> {
+fn compile_plan(
+    plan: &D3d11Plan,
+    cancel: &Cancellation,
+) -> std::result::Result<Vec<Vec<u8>>, String> {
     let mut unique: Vec<&str> = Vec::new();
     // Kernel sources first, then ring sources of the kernels that have one.
     let sources: Vec<&str> = plan
@@ -1392,7 +1399,7 @@ fn compile_plan(plan: &D3d11Plan) -> std::result::Result<Vec<Vec<u8>>, String> {
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
-                loop {
+                while !cancel.cancelled() {
                     let item = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(source) = unique.get(item) else {
                         break;
@@ -1402,6 +1409,9 @@ fn compile_plan(plan: &D3d11Plan) -> std::result::Result<Vec<Vec<u8>>, String> {
             });
         }
     });
+    if cancel.cancelled() {
+        return Err("superseded pipeline build".into());
+    }
     let blobs = results
         .into_iter()
         .map(|slot| slot.into_inner().expect("compile slot").expect("compiled"))
@@ -1515,6 +1525,7 @@ fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
 /// presentation size.
 #[derive(Default)]
 pub(crate) struct D3d11Fsr1 {
+    compiler: BuildWorker,
     shader: Option<ID3D11ComputeShader>,
     pending: Option<Receiver<std::result::Result<Vec<u8>, String>>>,
     params: Option<ID3D11Buffer>,
@@ -1571,7 +1582,11 @@ impl D3d11Fsr1 {
 
     /// Drops device resources (the compiled blob is recompiled from cache).
     pub(crate) fn reset(&mut self) {
-        *self = Self::default();
+        self.compiler.cancel();
+        *self = Self {
+            compiler: std::mem::take(&mut self.compiler),
+            ..Self::default()
+        };
     }
 
     /// Shader shape and source; kept separate for cold compile measurements.
@@ -1615,14 +1630,8 @@ impl D3d11Fsr1 {
         let (source, tile, pixels) = Self::shader_source();
         self.tile = tile;
         self.pixels = pixels;
-        let (sender, receiver) = channel();
-        let spawned = std::thread::Builder::new()
-            .name("erika-fsr1-compile".to_string())
-            .spawn(move || {
-                let _ = sender.send(compile_cached(&source));
-            });
-        match spawned {
-            Ok(_) => self.pending = Some(receiver),
+        match self.compiler.submit(move |_| compile_cached(&source)) {
+            Ok(receiver) => self.pending = Some(receiver),
             Err(error) => self.failure = Some(format!("cannot spawn FSR1 compile thread: {error}")),
         }
     }

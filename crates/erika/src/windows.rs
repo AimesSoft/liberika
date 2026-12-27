@@ -1,6 +1,5 @@
 #[cfg(target_os = "windows")]
 pub mod wasapi {
-    use std::slice;
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
@@ -15,7 +14,7 @@ pub mod wasapi {
         AudioClockSnapshot, AudioOutputBackend, AudioOutputRuntimeStats, AudioOutputState,
         AudioPushResult, AudioReadResult, AudioRingBuffer, AudioRingBufferConfig,
         AudioRingBufferStats, AudioTempoStage, RecoveryBackoff, RecoverySignals, apply_volume,
-        apply_volume_ramp, audio_output_queue_has_capacity, normalize_volume,
+        apply_volume_ramp, normalize_volume,
     };
     use crate::ffmpeg::{PcmAudioFrame, PcmFormat, PcmSampleFormat};
 
@@ -221,11 +220,7 @@ pub mod wasapi {
         }
 
         pub fn can_accept_audio_frame(&self) -> bool {
-            self.buffer.lock().is_ok_and(|buffer| {
-                buffer.format().is_none_or(|format| {
-                    audio_output_queue_has_capacity(buffer.queued_frames(), format.sample_rate)
-                })
-            })
+            self.buffer.lock().is_ok_and(|ring| ring.can_accept_frame())
         }
 
         pub fn push(&mut self, frame: PcmAudioFrame) -> Result<AudioPushResult> {
@@ -323,6 +318,18 @@ pub mod wasapi {
 
         fn can_accept_audio_frame(&self) -> bool {
             WasapiAudioOutput::can_accept_audio_frame(self)
+        }
+
+        fn finish_input(&mut self) -> crate::audio::Result<()> {
+            if let Some(tail) = self.tempo.finish() {
+                self.buffer
+                    .lock()
+                    .map_err(|_| {
+                        crate::audio::AudioError::Backend("audio ring lock poisoned".into())
+                    })?
+                    .push_prepared_frame(tail)?;
+            }
+            Ok(())
         }
 
         fn push(&mut self, frame: PcmAudioFrame) -> crate::audio::Result<AudioPushResult> {
@@ -727,10 +734,14 @@ pub mod wasapi {
             let data = unsafe { self.render_client.GetBuffer(frames) }
                 .map_err(|error| wasapi_error("IAudioRenderClient::GetBuffer", error))?;
             let sample_count = frames as usize * self.channels;
-            let mut silent = false;
+            // A failed read must release a silent packet too.
+            let mut silent = true;
             let mut reached_volume = normalize_volume(from_volume);
             let result = (|| {
-                let output = unsafe { slice::from_raw_parts_mut(data.cast::<f32>(), sample_count) };
+                // SAFETY: GetBuffer lends this negotiated F32 packet exclusively
+                // until the matching ReleaseBuffer below.
+                let output =
+                    unsafe { crate::audio::device_buffer(data.cast::<f32>(), sample_count) };
                 let read_result = {
                     let mut buffer = buffer
                         .lock()

@@ -22,7 +22,7 @@ demo, and builds from source with `cargo run -p xtask -- web build` into
 is not deployable.
 
 [Build, API and browser requirements](../../docs/web.md) ·
-[中文说明](../../docs/web.zh.md)
+[中文说明](../../docs/web.zh.md) · [日本語ガイド](../../docs/web.ja.md)
 
 The package includes the native Rust danmaku engine, portable WGSL
 super-resolution planner, patched libass, text libraries and FFmpeg demuxer as
@@ -39,8 +39,8 @@ requires the host to supply font bytes instead; the WASM subtitle/text pipeline
 cannot load installed system font files automatically:
 `Player.create({ canvas, fallbackFont: { data, index } })`.
 
-Version 0.3.7 supports Bilibili mode 7 positioning, linear motion, custom duration
-and alpha fades; rotation, multiline text and modes 8 / 9 remain unsupported.
+Bilibili mode 7 supports multiline text, Z rotation, motion delays, polyline
+paths and independent alpha ramps. Import skips code (8) and BAS (9).
 Color emoji danmaku arrived in 0.3.6 and uses the browser’s own color fonts
 through canvas text drawing; libass subtitle emoji remain monochrome.
 
@@ -63,12 +63,34 @@ additional fonts, appended danmaku files, live style settings and PNG capture.
 Keep the instance and canvas across UI transitions; call `close()` to clear
 media or `destroy()` when removing the player. See `index.d.ts` for the full API.
 
+Use `await player.setSubtitleLayout("output")` to include black bars in the
+subtitle canvas. Restore the default with `"picture"` for ASS signs aligned
+to the video. The equivalent option is `configureSubtitles({layout: "output"})`.
+Both WebGPU and WebGL2 redraw paused subtitles without moving the video or danmaku.
+
+Use `info.tracks.filter(t => t.subtitleSupported)` for embedded ASS/SSA,
+SubRip, WebVTT, UTF-8, MP4 timed text, PGS, DVD (VobSub) and DVB subtitles.
+Pass `preferredSubtitleLanguages` and `preferredAudioLanguages` to `player.open`
+to set language preferences. ASS/SSA wins among otherwise equal subtitle tracks.
+Font scale and supersampling apply to text.
+Bitmap subtitles use the source canvas and support color, transparency,
+replacements and clear events. External bitmap files are not supported.
+Pass a track ID to `selectSubtitle(id)` or `null` to hide subtitles.
+
+Seekable MPEG-TS files can carry H.264 or HEVC Annex B video and ADTS AAC
+audio when the browser supports those configurations. After `await player.seek(t)`,
+`await player.capture()` waits for the new picture. A newer seek or close can
+cancel a pending capture. `player.stats.presentedVideoTime` reports the displayed
+picture's timestamp in seconds.
+
 Serve over HTTPS or localhost. Remote media needs CORS when cross-origin;
 large files need HTTP Range and an exposed `Content-Range`. Playback requires
 WebCodecs video/audio decoding, OffscreenCanvas, WebGPU or WebGL2, and Web Audio.
-Chrome regression and Safari 27.0.1 HEVC Main 10 / Opus / ASS playback and seeking
-have been verified; detailed codec requirements and current limits are
-in the browser guide above.
+The standalone player was tested in Chrome, Playwright Firefox and WebKit on
+macOS. HEVC coverage includes Chrome and WebKit. Browser codec support varies.
+The worker can reframe H.264 from TS for WebCodecs and reuse a 2D canvas if
+WebGPU cannot copy a decoded frame directly. See the guide for tested versions,
+seek behavior and codec requirements.
 
 ## Licenses
 

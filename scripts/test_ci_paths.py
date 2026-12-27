@@ -27,6 +27,12 @@ class SelectionTest(unittest.TestCase):
     def test_documentation(self):
         self.assert_platforms(["README.md", "docs/guide.md", "packages/erika_ohos/README.md"], set())
 
+    def test_vulkan_video_import(self):
+        for module in ("vulkan_video.rs", "vulkan_video/target.rs"):
+            self.assert_platforms([RENDERER + module], {"android", "ohos"})
+        self.assert_platforms([RENDERER + "android_vulkan.rs"], {"android"})
+        self.assert_platforms([RENDERER + "ohos_vulkan.rs"], {"ohos"})
+
     def test_shared_and_unknown(self):
         for path in (
             SOURCE + "core.rs", RENDERER + "metal/mod.rs", RENDERER + "metal/new.rs",
@@ -45,8 +51,11 @@ class SelectionTest(unittest.TestCase):
             (RENDERER + "d3d12_linalg/head.hlsl", "windows"),
             (RENDERER + "vk_coopmat/head.spv", "windows"),
             (RENDERER + "android_ahb.frag", "android"),
+            ("scripts/check_android.py", "android"),
             (SOURCE + "ohos/gles.rs", "ohos"),
             (SOURCE + "web/media.c", "web"),
+            ("scripts/web_npm_package.py", "web"),
+            ("crates/erika/testdata/web/embedded.vtt", "web"),
             ("packages/erika_flutter/ios/Classes/Player.swift", "ios"),
             ("packages/erika_ohos/Index.ets", "ohos"),
             ("packages/erika_web/worker.js", "web"),

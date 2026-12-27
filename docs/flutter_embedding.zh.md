@@ -53,16 +53,11 @@ Windows texture 每次画面内容变化后通过 GPU copy 发布完成且不可
 
 ## Android Surface Strategies
 
-Android 上两个视频 widget 都使用同一套 native-view selector。SDR 使用真实的
-`TextureView`，且已完成验证；wgpu 优先选择 Vulkan，并提供有界 GLES fallback。请求
-`ErikaOutputMode.extendedLinear` 时则通过 `PlatformViewLink` 和 Hybrid Composition
-创建 `SurfaceView`，避免 FP16 scRGB 经过 Flutter texture-layer compositor。surface 由
-`Choreographer` 驱动，lifecycle、resize、audio focus 和 output fallback 仍由 plugin 管理。
+Android 默认输出 SDR。不透明视频指定 `ErikaOutputMode.auto` 后使用直接合成的 `SurfaceView`，当显示器、Vulkan 交换链和原生窗口均支持 BT.2020/PQ 时，HDR 视频可以输出 HDR10。SDR 片源保持 SDR。FP16 scRGB 使用 `ErikaOutputMode.extendedLinear`。Apple 平台可自动切换 SDR 和 EDR。
 
-FP16 extended-linear scRGB 已实现完整的 `Rgba16Float` 协商和
-`ADATASPACE_SCRGB_LINEAR` 验证，但 active path 尚不宣称通过真机验收；最终仍需 API 35
-HDR 真机。显示器不支持 HDR、GLES、`TextureView`、缺少 FP16 或 dataspace 验证失败时都会
-继续 SDR 播放，并提供可查询的 fallback reason 和明确日志。
+两个视频组件共用 Android 视图选择逻辑，通过 `PlatformViewLink` 和 Hybrid Composition 承载直接合成表面。插件监听当前显示器，能力变化后重新绑定表面。`Auto` 下的打包透明通道使用透明 `TextureView`，遇到 HDR 输入时报告 SDR 回退码 11。首帧呈现后、旋转后应查询 `getOutputStatus()`。HDR10 和 scRGB 的真机检查见[渲染指南](rendering.zh.md)。
+
+字幕默认按视频画面定位。调用 `await player.setSubtitleLayout(ErikaSubtitleLayout.output)` 可让字幕使用包含黑边的完整输出区域。用 `ErikaSubtitleLayout.picture` 恢复相对画面的 ASS 定位。如果运行库缺少此命令，方法会返回 `false`。
 
 ## HarmonyOS Surface Strategies
 
@@ -166,7 +161,7 @@ Flutter Texture 是一个能力更低的兼容路径。
 Apple HDR 路径仍使用 native Metal，Windows 使用 native Direct3D 11 渲染器（D3D11VA
 零拷贝解码、HDR10 输出）。Android 上 wgpu 是实际渲染器：Vulkan 通过 AHardwareBuffer
 导入 MediaCodec Surface 帧，software frame 则有明确的 CPU upload fallback；视频、字幕、
-弹幕、截图和 ArtCNN compute 共用这条路径。Vulkan 可协商 FP16 extended-linear scRGB，
+弹幕、截图和 ArtCNN compute 共用这条路径。Vulkan 可协商 HDR10 或 FP16 extended-linear scRGB，
 GLES 或能力协商失败会明确回退 SDR。Android SDR 已验证，API 35 HDR 真机 active path
 仍待验收；Linux 提供实验性 X11 / Wayland 与 Flutter 接入。
 

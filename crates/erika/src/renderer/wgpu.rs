@@ -16,15 +16,31 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex},
 };
-use wgpu::util::DeviceExt;
 
+#[cfg(any(target_os = "android", test))]
+mod android_output;
 mod danmaku;
+mod hdr10;
+mod overlay_batch;
+mod pipelines;
+mod planar;
+#[cfg(test)]
+mod plane_tests;
+mod readback;
+mod resources;
+mod staging;
+mod subtitles;
+use overlay_batch::OverlayDraw;
+#[cfg(test)]
+mod subtitle_benchmark;
+mod tone_lut;
 mod video_cache;
 use danmaku::{DanmakuDraws, DanmakuPipeline, DanmakuResources};
 use video_cache::{ToneMapCache, VideoKey};
 
 #[cfg(target_os = "android")]
-use crate::android::{AndroidDataSpaceErrorKind, AndroidNativeWindow};
+use crate::android::AndroidNativeWindow;
+#[cfg(any(test, target_os = "android"))]
 use crate::core::ColorPrimaries;
 #[cfg(any(
     target_os = "android",
@@ -42,23 +58,14 @@ use crate::core::{
 use crate::danmaku::{DanmakuAtlasUpdate, DanmakuColorAtlas, DanmakuGlyphAtlas, DanmakuRenderPlan};
 use crate::ffmpeg::{DecoderBackend, PlanarFrame, PlanarPixelFormat};
 use crate::overlay::OverlayFrame;
-#[cfg(target_os = "android")]
-use crate::renderer::android_vulkan::{
-    AndroidAhbConversionError, AndroidAhbCrop, AndroidAhbFrameDescription,
-    AndroidAhbIntermediateFormat, AndroidVulkanInterop, retire_ahb_conversion_after_submission,
-};
 use crate::renderer::gamut::{
-    GamutLut, GamutLutJob, GamutLutParams, LUT_SIZE_C, LUT_SIZE_H, LUT_SIZE_I, pack_rgba16f,
+    GamutLutParams, LUT_SIZE_C, LUT_SIZE_H, LUT_SIZE_I, pq_code_for_lut,
+    texture::{Packing, TextureCache},
 };
 use crate::renderer::metal::{MetalRendererConfig, VideoAlphaMode};
-#[cfg(target_env = "ohos")]
-use crate::renderer::ohos_vulkan::{
-    OhosNativeBufferConversionError, OhosNativeBufferCrop, OhosNativeBufferFrameDescription,
-    OhosVulkanInterop, retire_ohb_conversion_after_submission,
-};
 use crate::renderer::output::{
-    ActiveOutputEncoding, OutputDescription, OutputFallbackReason, OutputMode, OutputRuntimeStatus,
-    OutputSurfaceFormat,
+    ActiveOutputEncoding, OutputColorSpace, OutputDescription, OutputFallbackReason, OutputMode,
+    OutputRuntimeStatus, OutputSurfaceFormat,
 };
 use crate::renderer::pipeline::{
     LumaUpscalerMode, SourceColorState, UpscalerCapabilities, VideoRenderPipeline,
@@ -66,7 +73,14 @@ use crate::renderer::pipeline::{
 use crate::renderer::post_process::{
     PostProcessRuntimeInfo, PostProcessShader, PostProcessStage, PostProcessUniforms,
 };
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+use crate::renderer::vulkan_video::{
+    BufferCrop, ConversionError, ConversionTarget, FrameDescription, IntermediateFormat,
+    VulkanVideoInterop,
+};
 use crate::renderer::wgpu_post_process::WgpuPostProcess;
+#[cfg(test)]
+use planar::{PlanarUploadPath, prepare_planar_upload};
 
 /// Lightweight default capabilities reported on wgpu platforms before a
 /// `WgpuRenderer` adapter has been initialized. Once a renderer exists,
@@ -224,6 +238,14 @@ pub struct OverlayUniforms {
     pub color: [f32; 4],
 }
 
+fn ui_encoding(output: OutputDescription) -> u32 {
+    match output.color_space {
+        OutputColorSpace::Srgb => 0,
+        OutputColorSpace::ExtendedSrgbLinear => 1,
+        OutputColorSpace::Bt2020Pq => 2,
+    }
+}
+
 impl OverlayUniforms {
     /// A straight-RGBA subtitle plane placed at pixel `rect` within the viewport.
     fn rgba_plane(
@@ -306,48 +328,53 @@ impl OverlayUniforms {
     }
 
     fn for_output(mut self, output: OutputDescription) -> Self {
-        self.output_encoding = u32::from(output.extended_linear);
+        self.output_encoding = ui_encoding(output);
         self
     }
 }
 
-/// Decode the packed (source << 8 | target) primaries codes from
-/// `VideoUniforms::_gamut_reserved`, used to key the perceptual LUT cache.
-fn gamut_lut_key_of(uniforms: VideoUniforms) -> Option<(ColorPrimaries, ColorPrimaries, u32, u32)> {
-    if uniforms.gamut_lut_enabled == 0 {
-        return None;
+/// Limit recoverable allocation and pipeline errors to the attempted
+/// operation. Pop every nested scope, including when the inner one failed.
+pub(super) fn try_device_operation<T>(
+    device: &wgpu::Device,
+    f: impl FnOnce() -> T,
+) -> std::result::Result<T, wgpu::Error> {
+    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let result = f();
+    let errors = [
+        pollster::block_on(validation.pop()),
+        pollster::block_on(internal.pop()),
+        pollster::block_on(oom.pop()),
+    ];
+    match errors.into_iter().flatten().next() {
+        Some(error) => Err(error),
+        None => Ok(result),
     }
-    let packed = uniforms._gamut_primaries;
-    let source = match packed >> 8 {
-        1 => ColorPrimaries::Bt2020,
-        2 => ColorPrimaries::DisplayP3,
-        _ => ColorPrimaries::Bt709,
-    };
-    let target = match packed & 0xff {
-        1 => ColorPrimaries::Bt2020,
-        2 => ColorPrimaries::DisplayP3,
-        _ => ColorPrimaries::Bt709,
-    };
-    // The LUT's I axis spans [target black, target peak] in PQ codes; any
-    // change to either endpoint changes the sampled range, so include both
-    // (`tone_map_extra.z` is the target black in nits).
-    let target_black_pq = quantize_luma_pq(uniforms.tone_map_extra[2]);
-    let target_peak_pq = quantize_luma_pq(uniforms.nits[1]);
-    Some((source, target, target_black_pq, target_peak_pq))
 }
 
-/// Quantize a luminance (nits) to its PQ code for the LUT cache key. The key
-/// only has to change when the LUT's I axis changes, so 16-bit PQ resolution
-/// is ample (and keeps the sub-1-nit target blacks of SDR targets distinct).
-fn quantize_luma_pq(nits: f32) -> u32 {
-    (pq_code_for_lut(nits) * 65535.0) as u32
+/// Use the existing padding to move PQ encoding of three constant endpoints
+/// out of the pixel loop. The shader reads the reserved words as floats.
+fn shader_uniforms(u: &mut VideoUniforms) {
+    if u.tone_map != 0
+        || u.source_transfer >= 3
+        || u.gamut_lut_enabled != 0
+        || (u._gamut_primaries >> 8) != (u._gamut_primaries & 255)
+    {
+        u.tone_map_extra[3] = pq_code_for_lut(u.nits[0].max(1.0));
+        u._gamut_reserved0 = pq_code_for_lut(u.tone_map_extra[2]).to_bits();
+        u._gamut_reserved1 = pq_code_for_lut(u.nits[1].max(1.0)).to_bits();
+    }
 }
 
 /// Lazily-built GPU objects for the NV12/P010 video pipeline, tied to the color
 /// target format the pipeline was compiled for.
 struct VideoPipeline {
     shader: wgpu::ShaderModule,
+    uniforms: wgpu::Buffer,
     blit: std::sync::OnceLock<wgpu::RenderPipeline>,
+    direct_sdr: std::sync::OnceLock<Option<wgpu::RenderPipeline>>,
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -418,15 +445,6 @@ struct OverlayPipeline {
     format: wgpu::TextureFormat,
 }
 
-/// Per-plane GPU resources for one overlay draw. The texture and uniform buffer are
-/// retained so the bind group stays valid for the duration of the render pass.
-struct OverlayDraw {
-    bind_group: wgpu::BindGroup,
-    dynamic_offset: u32,
-    _texture: wgpu::Texture,
-    _uniform: wgpu::Buffer,
-}
-
 struct WgpuDanmakuAtlasCache {
     version: u64,
     width: u32,
@@ -445,56 +463,39 @@ impl WgpuDanmakuAtlasCache {
     }
 }
 
+// A TextureView owns its texture. Keep one default view per plane with
+// the upload (and with each reusable slot), including on paused redraws.
+// The RGB conversion path samples the same view at both texture bindings.
 enum UploadedVideoTextures {
     Planar {
-        luma: wgpu::Texture,
-        chroma: wgpu::Texture,
+        luma: wgpu::TextureView,
+        chroma: wgpu::TextureView,
     },
+    #[cfg(any(test, target_os = "android", target_env = "ohos"))]
     Rgb {
-        texture: wgpu::Texture,
+        view: wgpu::TextureView,
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
+        conversion: Option<std::sync::Arc<ConversionTarget>>,
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PlanarUploadPath {
-    Native,
-    GpuP010Bytes,
-}
-
-struct PreparedPlanarUpload {
-    frame: PlanarFrame,
-    uniforms: VideoUniforms,
-    path: PlanarUploadPath,
-}
-
-fn prepare_planar_upload(
-    frame: PlanarFrame,
-    mut uniforms: VideoUniforms,
-    supports_16bit_norm: bool,
-) -> PreparedPlanarUpload {
-    let path = if frame.format == PlanarPixelFormat::P010 && !supports_16bit_norm {
-        PlanarUploadPath::GpuP010Bytes
-    } else {
-        PlanarUploadPath::Native
-    };
-    uniforms = uniforms
-        .with_p010_representation(frame.format == PlanarPixelFormat::P010)
-        .p010_byte_planes(path == PlanarUploadPath::GpuP010Bytes);
-    PreparedPlanarUpload {
-        frame,
-        uniforms,
-        path,
+impl UploadedVideoTextures {
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    fn imported_planes(luma: wgpu::Texture, chroma: wgpu::Texture) -> Self {
+        Self::Planar {
+            luma: luma.create_view(&Default::default()),
+            chroma: chroma.create_view(&Default::default()),
+        }
     }
-}
 
-fn pq_code_for_lut(nits: f32) -> f32 {
-    let m1 = 0.1593017578125_f32;
-    let m2 = 78.84375_f32;
-    let c1 = 0.8359375_f32;
-    let c2 = 18.8515625_f32;
-    let c3 = 18.6875_f32;
-    let p = (nits / 10000.0).clamp(0.0, 1.0).powf(m1);
-    ((c1 + c2 * p) / (1.0 + c3 * p).max(0.000_001)).powf(m2)
+    #[cfg(any(test, target_env = "ohos"))]
+    fn rgb(texture: wgpu::Texture) -> Self {
+        Self::Rgb {
+            view: texture.create_view(&Default::default()),
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
+            conversion: None,
+        }
+    }
 }
 
 fn source_color_for_player_frame(frame: &PlayerVideoFrame) -> SourceColorState {
@@ -512,8 +513,8 @@ fn source_color_for_player_frame(frame: &PlayerVideoFrame) -> SourceColorState {
 #[cfg(target_os = "android")]
 fn android_ahb_intermediate_format(
     source: SourceColorState,
-    interop: &AndroidVulkanInterop,
-) -> AndroidAhbIntermediateFormat {
+    interop: &VulkanVideoInterop,
+) -> IntermediateFormat {
     // HDR and wide-gamut SDR retain the floating-point target so gamut conversion and tone
     // mapping can preserve values outside the normalized range. Ordinary SDR uses a packed
     // 10-bit target, halving intermediate-frame storage without reducing 10-bit decode precision.
@@ -524,9 +525,9 @@ fn android_ahb_intermediate_format(
         )
         || !interop.supports_rgb10a2_intermediate()
     {
-        AndroidAhbIntermediateFormat::Rgba16Float
+        IntermediateFormat::Rgba16Float
     } else {
-        AndroidAhbIntermediateFormat::Rgb10a2Unorm
+        IntermediateFormat::Rgb10a2Unorm
     }
 }
 
@@ -561,6 +562,7 @@ impl UploadedVideoFrame {
         .p010_byte_planes(self.uniforms.has_p010_byte_planes());
         match &self.textures {
             UploadedVideoTextures::Planar { .. } => uniforms,
+            #[cfg(any(test, target_os = "android", target_env = "ohos"))]
             UploadedVideoTextures::Rgb { .. } => uniforms.rgb_texture_input(),
         }
     }
@@ -569,7 +571,6 @@ impl UploadedVideoFrame {
 struct AttachedSurface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
-    sdr_format: wgpu::TextureFormat,
     output: OutputDescription,
     fallback_reason: OutputFallbackReason,
     data_space_failure: bool,
@@ -580,7 +581,7 @@ struct AttachedSurface {
     // Declared after `surface` so the wgpu surface is dropped before its native
     // window reference during normal field destruction.
     #[cfg(target_os = "android")]
-    _android_window: Option<AndroidNativeWindow>,
+    android: android_output::AndroidSurface,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -610,18 +611,29 @@ enum SurfaceFrame {
     Skipped,
 }
 
+#[derive(Default)]
+struct Hdr10Counters {
+    frames: u64,
+    metadata_updates: u64,
+    metadata_failures: u64,
+    failures: u64,
+}
+
 pub struct WgpuRenderer {
+    hdr10: Hdr10Counters,
+    output_mode_switches: u64,
+    hdr10_scene: Option<hdr10::Scene>,
     flutter_metrics: Option<crate::core::SurfaceMetrics>,
-    flutter_frame: Option<crate::core::RendererFrameCapture>,
+    flutter_frame: Option<readback::Target>,
     _instance: wgpu::Instance,
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     linux_display: Option<(WgpuSurfaceKind, u64)>,
-    // Keep one renderer-owned CPU frame so an EGL display can be released at
-    // detach and recreated at attach, including while playback is paused.
+    // A packed public upload or a ref-counted decoded frame survives EGL
+    // display recreation, including while paused. Scratch is never the owner.
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     linux_frame: Option<(PlanarFrame, VideoUniforms, Option<SourceColorState>)>,
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-    linux_hardware_frame: Option<PlayerVideoFrame>,
+    linux_decoded_frame: Option<PlayerVideoFrame>,
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     linux_vulkan:
         Option<std::result::Result<crate::renderer::linux_vulkan::LinuxVulkanInterop, String>>,
@@ -635,14 +647,13 @@ pub struct WgpuRenderer {
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     linux_dmabuf_pool: Option<crate::renderer::vulkan_dmabuf_export::DmabufExportPool>,
     adapter: wgpu::Adapter,
-    #[cfg(target_os = "android")]
-    android_vulkan: Option<AndroidVulkanInterop>,
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    vulkan_video: Option<VulkanVideoInterop>,
     #[cfg(target_os = "android")]
     android_device_health: Arc<AndroidWgpuDeviceHealth>,
     #[cfg(target_os = "android")]
     android_backend_candidate_index: usize,
-    #[cfg(target_env = "ohos")]
-    ohos_vulkan: Option<OhosVulkanInterop>,
+
     #[cfg(target_env = "ohos")]
     ohos_native_buffer_surface: Option<std::sync::Arc<crate::ohos::avcodec::OhosAvCodecSurface>>,
     #[cfg(target_env = "ohos")]
@@ -652,27 +663,20 @@ pub struct WgpuRenderer {
     surface: Option<AttachedSurface>,
     video_pipeline: Option<VideoPipeline>,
     overlay_pipeline: Option<OverlayPipeline>,
+    subtitles: subtitles::Subtitles,
+    subtitle_layout: crate::core::SubtitleLayout,
     danmaku_pipeline: Option<DanmakuPipeline>,
     danmaku_resources: Option<DanmakuResources>,
-    /// Perceptual gamut-mapping 3D LUT cache, keyed by the source/target
-    /// primaries plus the target black/peak (PQ codes) that parametrize the
-    /// LUT's I axis.
-    gamut_lut: Option<(
-        (ColorPrimaries, ColorPrimaries, u32, u32),
-        wgpu::Texture,
-        wgpu::TextureView,
-    )>,
-    /// Background generation for a cache miss; the fast `gamut_compress`
-    /// path renders until the LUT lands.
-    gamut_lut_job: Option<GamutLutJob>,
+    gamut_lut: TextureCache<wgpu::TextureView>,
     /// 1x1x1 fallback view so binding 4 always has a valid resource.
     dummy_lut: Option<wgpu::TextureView>,
     current_video: Option<UploadedVideoFrame>,
     tone_map_cache: ToneMapCache,
+    tone_lut: tone_lut::ToneLut,
     current_video_visible: bool,
     upload_serial: u64,
     danmaku_atlas_cache: Option<WgpuDanmakuAtlasCache>,
-    danmaku_picture_cache: Option<(u64, wgpu::Texture)>,
+    danmaku_picture_cache: Option<danmaku::PictureCache>,
     supports_16bit_norm: bool,
     output_mode: OutputMode,
     video_alpha_mode: VideoAlphaMode,
@@ -686,9 +690,13 @@ pub struct WgpuRenderer {
     upscaler_active_frame_reported: bool,
     cpu_video_frame_fallback_reported: bool,
     p010_byte_planes_reported: bool,
-    /// Rotate upload storage so writing the next frame does not overwrite a
-    /// texture still being sampled by the previous GPU submission.
-    planar_upload_pool: std::collections::VecDeque<(wgpu::Texture, wgpu::Texture)>,
+    /// CPU packing storage is only needed for strided or split planes.
+    software_scaler: crate::ffmpeg::SoftwareScaler,
+    upload_scratch: PlanarFrame,
+    reuse_upload_buffer: bool,
+    upload_staging: staging::Staging,
+    /// Rotate uploads so a new frame rarely writes to a texture still in use.
+    planar_upload_pool: std::collections::VecDeque<(wgpu::TextureView, wgpu::TextureView)>,
     sdr_hdr_output_reported: bool,
     #[cfg(target_os = "android")]
     android_shared_frame_reported: bool,
@@ -702,12 +710,13 @@ pub struct WgpuRenderer {
 /// Offscreen readback targets use a linear `Rgba8Unorm` format so a clear value of
 /// `c` reads back as `round(c * 255)` with no transfer-function surprises.
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-#[cfg(target_os = "android")]
-const ANDROID_WGPU_DROP_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+const MOBILE_WGPU_DROP_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct WgpuSurfaceOutputSelection {
     format: wgpu::TextureFormat,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
     sdr_format: wgpu::TextureFormat,
     output: OutputDescription,
     fallback_reason: OutputFallbackReason,
@@ -896,14 +905,14 @@ fn requested_device_limits(adapter_limits: wgpu::Limits, backend: wgpu::Backend)
     limits
 }
 
-fn wgpu_instance_flags() -> wgpu::InstanceFlags {
+pub(super) fn wgpu_instance_flags(_backends: wgpu::Backends) -> wgpu::InstanceFlags {
     let flags = wgpu::InstanceFlags::from_build_config().with_env();
     #[cfg(target_os = "android")]
     {
-        // Android Emulator's ranchu Vulkan driver can dereference a null
-        // debug-utils object while assigning HAL labels. Keep wgpu validation
-        // enabled, but do not forward object labels into that vendor path.
-        return flags | wgpu::InstanceFlags::DISCARD_HAL_LABELS;
+        if _backends.contains(wgpu::Backends::VULKAN) {
+            return crate::renderer::vulkan_video::vulkan_instance_flags(flags);
+        }
+        flags | wgpu::InstanceFlags::DISCARD_HAL_LABELS
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -911,8 +920,7 @@ fn wgpu_instance_flags() -> wgpu::InstanceFlags {
     }
 }
 
-#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-fn linux_adapter_is_hardware(device_type: wgpu::DeviceType, name: &str) -> bool {
+fn adapter_is_hardware(device_type: wgpu::DeviceType, name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     device_type != wgpu::DeviceType::Cpu
         && ![
@@ -974,14 +982,12 @@ struct WgpuDeviceContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
     supports_16bit_norm: bool,
-    #[cfg(target_os = "android")]
-    android_vulkan: Option<AndroidVulkanInterop>,
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    vulkan_video: Option<VulkanVideoInterop>,
     #[cfg(target_os = "android")]
     android_device_health: Arc<AndroidWgpuDeviceHealth>,
     #[cfg(target_os = "android")]
     android_backend_candidate_index: usize,
-    #[cfg(target_env = "ohos")]
-    ohos_vulkan: Option<OhosVulkanInterop>,
 }
 
 #[cfg(target_env = "ohos")]
@@ -1167,6 +1173,7 @@ fn backend_candidate_order(
         .collect()
 }
 
+#[cfg(any(target_os = "android", test))]
 fn attempted_candidate_prefix(
     candidate_order: &[usize],
     selected_candidate: Option<usize>,
@@ -1276,7 +1283,7 @@ fn request_wgpu_device(
 
     #[cfg(target_os = "android")]
     if candidate.android_ahb_interop {
-        let context = crate::renderer::android_vulkan::create_device().map_err(|message| {
+        let context = crate::renderer::vulkan_video::create_device().map_err(|message| {
             crate::trace::diagnostic(
                 serde_json::json!({
                     "event": "wgpu_renderer",
@@ -1323,7 +1330,7 @@ fn request_wgpu_device(
             device: context.device,
             queue: context.queue,
             supports_16bit_norm: context.supports_16bit_norm,
-            android_vulkan: Some(context.interop),
+            vulkan_video: Some(context.interop),
             android_device_health,
             android_backend_candidate_index: backend_candidate_index,
         });
@@ -1331,7 +1338,7 @@ fn request_wgpu_device(
 
     #[cfg(target_env = "ohos")]
     if candidate.ohos_native_buffer_interop {
-        let context = crate::renderer::ohos_vulkan::create_device().map_err(|message| {
+        let context = crate::renderer::vulkan_video::create_device().map_err(|message| {
             crate::trace::diagnostic(
                 serde_json::json!({
                     "event": "wgpu_renderer",
@@ -1371,7 +1378,7 @@ fn request_wgpu_device(
             device: context.device,
             queue: context.queue,
             supports_16bit_norm: context.supports_16bit_norm,
-            ohos_vulkan: Some(context.interop),
+            vulkan_video: Some(context.interop),
         });
     }
 
@@ -1379,7 +1386,7 @@ fn request_wgpu_device(
     retain_wsl_d3d_runtime();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: candidate.backends,
-        flags: wgpu_instance_flags(),
+        flags: wgpu_instance_flags(candidate.backends),
         #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         display: linux_surface.map(|handle| Box::new(LinuxDisplayHandle(handle)) as _),
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -1420,7 +1427,7 @@ fn request_wgpu_device(
     let adapter_info = adapter.get_info();
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     {
-        let hardware = linux_adapter_is_hardware(adapter_info.device_type, &adapter_info.name);
+        let hardware = adapter_is_hardware(adapter_info.device_type, &adapter_info.name);
         if !hardware && std::env::var("ERIKA_REQUIRE_HARDWARE_GPU").as_deref() == Ok("1") {
             crate::trace::diagnostic(
                 serde_json::json!({
@@ -1643,14 +1650,12 @@ fn request_wgpu_device(
         device,
         queue,
         supports_16bit_norm,
-        #[cfg(target_os = "android")]
-        android_vulkan: None,
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
+        vulkan_video: None,
         #[cfg(target_os = "android")]
         android_device_health,
         #[cfg(target_os = "android")]
         android_backend_candidate_index: backend_candidate_index,
-        #[cfg(target_env = "ohos")]
-        ohos_vulkan: None,
     })
 }
 
@@ -1782,10 +1787,12 @@ impl WgpuRenderer {
         };
 
         let upscaler = WgpuArtCnn::new(&context.adapter, &context.device);
+        let info = context.adapter.get_info();
+        let hardware = adapter_is_hardware(info.device_type, &info.name);
         #[cfg(target_env = "ohos")]
         let ohos_native_buffer_surface = {
             let enabled = ohos_vulkan_video_enabled();
-            if enabled && context.ohos_vulkan.is_some() {
+            if enabled && context.vulkan_video.is_some() {
                 match crate::ohos::avcodec::OhosAvCodecSurface::new_native_buffer() {
                     Ok(surface) => {
                         crate::trace::diagnostic(
@@ -1867,7 +1874,7 @@ impl WgpuRenderer {
             #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             linux_frame: None,
             #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-            linux_hardware_frame: None,
+            linux_decoded_frame: None,
             #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             linux_vulkan: None,
             #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
@@ -1878,17 +1885,25 @@ impl WgpuRenderer {
             linux_dmabuf_pool: None,
             flutter_metrics: None,
             flutter_frame: None,
+            hdr10: Hdr10Counters::default(),
+            output_mode_switches: 0,
+            hdr10_scene: None,
+            tone_lut: tone_lut::ToneLut::new(
+                &context.adapter,
+                &context.device,
+                info.backend,
+                hardware,
+            ),
             adapter: context.adapter,
             device: context.device,
             queue: context.queue,
-            #[cfg(target_os = "android")]
-            android_vulkan: context.android_vulkan,
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
+            vulkan_video: context.vulkan_video,
             #[cfg(target_os = "android")]
             android_device_health: context.android_device_health,
             #[cfg(target_os = "android")]
             android_backend_candidate_index: context.android_backend_candidate_index,
-            #[cfg(target_env = "ohos")]
-            ohos_vulkan: context.ohos_vulkan,
+
             #[cfg(target_env = "ohos")]
             ohos_native_buffer_surface,
             #[cfg(target_env = "ohos")]
@@ -1896,6 +1911,8 @@ impl WgpuRenderer {
             surface: None,
             video_pipeline: None,
             overlay_pipeline: None,
+            subtitles: subtitles::Subtitles::default(),
+            subtitle_layout: Default::default(),
             danmaku_pipeline: None,
             danmaku_resources: None,
             current_video: None,
@@ -1911,8 +1928,7 @@ impl WgpuRenderer {
             output_headroom: OutputHeadroomState::default(),
             upscaler_mode: LumaUpscalerMode::Off,
             custom_upscaler_model: None,
-            gamut_lut: None,
-            gamut_lut_job: None,
+            gamut_lut: TextureCache::default(),
             dummy_lut: None,
             upscaler,
             post_process: WgpuPostProcess::default(),
@@ -1920,6 +1936,12 @@ impl WgpuRenderer {
             upscaler_active_frame_reported: false,
             cpu_video_frame_fallback_reported: false,
             p010_byte_planes_reported: false,
+            software_scaler: Default::default(),
+            upload_scratch: PlanarFrame::empty(),
+            // CPU drivers already have host-visible textures. Another submit
+            // and mapping for each upload costs more than it saves there.
+            reuse_upload_buffer: hardware,
+            upload_staging: Default::default(),
             planar_upload_pool: std::collections::VecDeque::new(),
             sdr_hdr_output_reported: false,
             #[cfg(target_os = "android")]
@@ -1947,11 +1969,13 @@ impl WgpuRenderer {
         replacement.set_custom_upscaler_model(self.custom_upscaler_model.clone());
         replacement.set_luma_upscaler(self.upscaler_mode);
         replacement.set_post_process_shader(self.post_process.shader());
+        replacement.subtitle_layout = self.subtitle_layout;
+        replacement.output_mode_switches = self.output_mode_switches;
         replacement.upload_serial = self.upload_serial;
         if let Some((frame, uniforms, color)) = self.linux_frame.as_ref() {
             replacement.upload_planar_with_context(frame.clone(), *uniforms, *color)?;
             replacement.current_video_visible = self.current_video_visible;
-        } else if let Some(frame) = self.linux_hardware_frame.as_ref() {
+        } else if let Some(frame) = self.linux_decoded_frame.as_ref() {
             // Return shared decoder memory before a second VkDevice imports
             // it. Retaining the AVFrame keeps the paused picture available.
             if self
@@ -2026,26 +2050,39 @@ impl WgpuRenderer {
     }
 
     fn observe_attached_output(&mut self, attached: AttachedOutputState, count_fallback: bool) {
-        self.output_status.active_encoding = if attached.output.extended_linear {
-            if cfg!(all(target_os = "linux", not(target_env = "ohos"))) {
-                ActiveOutputEncoding::LinuxExtendedLinearScRgb
+        let previous = self.output_status.active_encoding;
+        self.output_status.active_encoding =
+            if attached.output.color_space == OutputColorSpace::Bt2020Pq {
+                ActiveOutputEncoding::Hdr10Pq
+            } else if attached.output.extended_linear {
+                if cfg!(all(target_os = "linux", not(target_env = "ohos"))) {
+                    ActiveOutputEncoding::LinuxExtendedLinearScRgb
+                } else {
+                    ActiveOutputEncoding::AndroidExtendedLinearScRgb
+                }
             } else {
-                ActiveOutputEncoding::AndroidExtendedLinearScRgb
+                ActiveOutputEncoding::SdrSrgb
+            };
+        if previous != self.output_status.active_encoding {
+            self.output_mode_switches = self.output_mode_switches.saturating_add(1);
+            if previous == ActiveOutputEncoding::Hdr10Pq {
+                self.hdr10_scene = None;
             }
-        } else {
-            ActiveOutputEncoding::SdrSrgb
-        };
+        }
         self.output_status.surface_format = attached.output.surface_format;
         self.output_status.native_data_space = attached.native_data_space;
-        self.output_status.active_headroom = if attached.output.extended_linear {
-            if self.output_headroom.known {
-                self.output_headroom.headroom
+        self.output_status.active_headroom =
+            if attached.output.color_space == OutputColorSpace::Bt2020Pq {
+                attached.output.target.peak_nits / attached.output.target.reference_white_nits
+            } else if attached.output.extended_linear {
+                if self.output_headroom.known {
+                    self.output_headroom.headroom
+                } else {
+                    attached.output.target.edr_headroom.max(1.0)
+                }
             } else {
-                attached.output.target.edr_headroom.max(1.0)
-            }
-        } else {
-            1.0
-        };
+                1.0
+            };
         self.output_status.active_headroom_known = if attached.output.extended_linear {
             self.output_headroom.known
         } else {
@@ -2055,6 +2092,10 @@ impl WgpuRenderer {
         self.output_status.fallback_reason = attached.fallback_reason;
         if count_fallback && attached.fallback_reason != OutputFallbackReason::None {
             self.output_status.fallback_count = self.output_status.fallback_count.saturating_add(1);
+            #[cfg(target_os = "android")]
+            if matches!(self.output_mode, OutputMode::Auto { .. }) {
+                self.hdr10.failures = self.hdr10.failures.saturating_add(1);
+            }
         }
         if count_fallback && attached.data_space_failure {
             self.output_status.data_space_failures =
@@ -2069,6 +2110,10 @@ impl WgpuRenderer {
             return;
         }
         self.output_headroom = state;
+        #[cfg(target_os = "android")]
+        if let Some(attached) = self.surface.as_mut() {
+            attached.android.headroom = state;
+        }
 
         let mut effective_content_headroom = None;
         let mut extended_linear_active = false;
@@ -2164,139 +2209,6 @@ impl WgpuRenderer {
         Ok(())
     }
 
-    /// Render a single clear pass into an offscreen `width`x`height` target and read
-    /// the result back to host memory. This is the backend's headless test path: it
-    /// needs no window or platform surface, so it runs under plain `cargo test`.
-    pub fn clear_offscreen(
-        &mut self,
-        width: u32,
-        height: u32,
-        color: WgpuClearColor,
-    ) -> Result<WgpuOffscreenReadback> {
-        if width == 0 || height == 0 {
-            return Err(PlayerError::Renderer(
-                "offscreen target must have non-zero dimensions".to_string(),
-            ));
-        }
-
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("erika-wgpu-offscreen"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("erika-wgpu-offscreen-encoder"),
-            });
-        {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("erika-wgpu-offscreen-clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(color.to_wgpu()),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        }
-
-        self.queue.submit(Some(encoder.finish()));
-
-        let rgba = self.read_back_rgba8(&texture, width, height)?;
-        self.stats.offscreen_frames += 1;
-        Ok(WgpuOffscreenReadback {
-            width,
-            height,
-            rgba,
-        })
-    }
-
-    /// Copy an RGBA8 texture into host memory, stripping the row padding that
-    /// `copy_texture_to_buffer` requires (rows aligned to COPY_BYTES_PER_ROW_ALIGNMENT).
-    fn read_back_rgba8(&self, texture: &wgpu::Texture, width: u32, height: u32) -> Result<Vec<u8>> {
-        let unpadded_bytes_per_row = width * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
-        let buffer_size = (padded_bytes_per_row * height) as wgpu::BufferAddress;
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("erika-wgpu-readback"),
-            size: buffer_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("erika-wgpu-readback-encoder"),
-            });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.queue.submit(Some(encoder.finish()));
-
-        let slice = readback.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| PlayerError::Renderer(format!("wgpu device poll failed: {error}")))?;
-        receiver
-            .recv()
-            .map_err(|_| PlayerError::Renderer("wgpu readback channel dropped".to_string()))?
-            .map_err(|error| PlayerError::Renderer(format!("wgpu buffer map failed: {error}")))?;
-
-        let mapped = slice.get_mapped_range();
-        let mut rgba = Vec::with_capacity((unpadded_bytes_per_row * height) as usize);
-        for row in 0..height {
-            let start = (row * padded_bytes_per_row) as usize;
-            let end = start + unpadded_bytes_per_row as usize;
-            rgba.extend_from_slice(&mapped[start..end]);
-        }
-        drop(mapped);
-        readback.unmap();
-        Ok(rgba)
-    }
-
     /// Render a software-decoded NV12 frame through the WGSL video pipeline into an
     /// offscreen RGBA8 target and read it back. Mirrors the Metal `render_video_frame`
     /// path so results can be compared against the native backend.
@@ -2315,184 +2227,6 @@ impl WgpuRenderer {
         self.upload_nv12(width, height, luma, chroma, uniforms)?;
         self.render_current_offscreen(None)?
             .ok_or_else(|| PlayerError::Renderer("no current frame after upload".to_string()))
-    }
-
-    /// Upload tightly packed NV12 planes as the current video frame. `luma` is
-    /// `width * height` bytes; `chroma` is the interleaved Cb/Cr plane at half
-    /// resolution (`ceil(width / 2) * ceil(height / 2) * 2` bytes).
-    pub fn upload_nv12(
-        &mut self,
-        width: u32,
-        height: u32,
-        luma: &[u8],
-        chroma: &[u8],
-        uniforms: VideoUniforms,
-    ) -> Result<()> {
-        self.upload_planar(
-            PlanarFrame {
-                format: PlanarPixelFormat::Nv12,
-                width,
-                height,
-                luma: luma.to_vec(),
-                chroma: chroma.to_vec(),
-            },
-            uniforms,
-        )
-    }
-
-    /// Upload a repacked planar frame (8-bit NV12 or 10-bit P010) as the current
-    /// video frame. When the adapter lacks `TEXTURE_FORMAT_16BIT_NORM`, P010 is
-    /// uploaded unchanged as byte pairs and reconstructed by the GPU. This
-    /// preserves all 10 bits without a per-pixel CPU conversion.
-    pub fn upload_planar(&mut self, frame: PlanarFrame, uniforms: VideoUniforms) -> Result<()> {
-        self.upload_planar_with_context(frame, uniforms, None)
-    }
-
-    fn upload_planar_with_context(
-        &mut self,
-        frame: PlanarFrame,
-        uniforms: VideoUniforms,
-        source_color: Option<SourceColorState>,
-    ) -> Result<()> {
-        let prepared = prepare_planar_upload(frame, uniforms, self.supports_16bit_norm);
-        if prepared.path == PlanarUploadPath::GpuP010Bytes && !self.p010_byte_planes_reported {
-            self.p010_byte_planes_reported = true;
-            crate::trace::diagnostic(
-                serde_json::json!({
-                    "event": "video_frame_import",
-                    "stage": "gpu_p010_byte_planes",
-                    "renderer": "wgpu",
-                    "width": prepared.frame.width,
-                    "height": prepared.frame.height,
-                    "sourcePixelFormat": "P010",
-                    "uploadPixelFormat": "P010_LE_BYTES",
-                    "sourceBitDepth": 10,
-                    "uploadBitDepth": 10,
-                    "adapterSupports16BitNorm": self.supports_16bit_norm,
-                    "colorPipelinePreserved": true,
-                    "hdrDescriptionPreserved": true,
-                    "fullRange": prepared.uniforms.full_range != 0,
-                    "sourceTransferCode": prepared.uniforms.source_transfer,
-                    "sourcePeakNits": prepared.uniforms.nits[0],
-                    "toneMapCode": prepared.uniforms.tone_map,
-                    "reason": "adapter lacks TEXTURE_FORMAT_16BIT_NORM; sample unchanged P010 bytes through RG8/RGBA8 textures and reconstruct 16-bit UNORM on the GPU",
-                })
-                .to_string(),
-            );
-        }
-        let frame = prepared.frame;
-        let uniforms = prepared.uniforms;
-        let width = frame.width;
-        let height = frame.height;
-        if width == 0 || height == 0 {
-            return Err(PlayerError::Renderer(
-                "planar frame dimensions must be non-zero".to_string(),
-            ));
-        }
-        let (luma_format, chroma_format, bytes_per_sample) = match frame.format {
-            PlanarPixelFormat::Nv12 => (
-                wgpu::TextureFormat::R8Unorm,
-                wgpu::TextureFormat::Rg8Unorm,
-                1u32,
-            ),
-            PlanarPixelFormat::P010 if uniforms.has_p010_byte_planes() => (
-                wgpu::TextureFormat::Rg8Unorm,
-                wgpu::TextureFormat::Rgba8Unorm,
-                2u32,
-            ),
-            PlanarPixelFormat::P010 => (
-                wgpu::TextureFormat::R16Unorm,
-                wgpu::TextureFormat::Rg16Unorm,
-                2u32,
-            ),
-        };
-        let chroma_width = width.div_ceil(2);
-        let chroma_height = height.div_ceil(2);
-        let expected_luma = (width * height * bytes_per_sample) as usize;
-        let expected_chroma = (chroma_width * chroma_height * 2 * bytes_per_sample) as usize;
-        if frame.luma.len() != expected_luma {
-            return Err(PlayerError::Renderer(format!(
-                "{:?} luma plane is {} bytes, expected {expected_luma}",
-                frame.format,
-                frame.luma.len()
-            )));
-        }
-        if frame.chroma.len() != expected_chroma {
-            return Err(PlayerError::Renderer(format!(
-                "{:?} chroma plane is {} bytes, expected {expected_chroma}",
-                frame.format,
-                frame.chroma.len()
-            )));
-        }
-
-        // The pool contains CPU upload storage only, never decoder aliases.
-        // Rotate three slots to avoid serializing upload with the last draw.
-        if self
-            .planar_upload_pool
-            .front()
-            .is_some_and(|(luma, chroma)| {
-                luma.width() != width
-                    || luma.height() != height
-                    || luma.format() != luma_format
-                    || chroma.width() != chroma_width
-                    || chroma.height() != chroma_height
-                    || chroma.format() != chroma_format
-            })
-        {
-            self.planar_upload_pool.clear();
-        }
-        let reusable = if self.planar_upload_pool.len() == 3 {
-            self.planar_upload_pool.pop_front()
-        } else {
-            None
-        };
-        let (luma_texture, chroma_texture) = if let Some((luma, chroma)) = reusable {
-            // Queue ordering still protects reuse if the GPU falls behind.
-            self.write_plane_texture(&luma, &frame.luma, width * bytes_per_sample);
-            self.write_plane_texture(&chroma, &frame.chroma, chroma_width * 2 * bytes_per_sample);
-            (luma, chroma)
-        } else {
-            let luma_texture = self.create_plane_texture(
-                "erika-wgpu-luma",
-                width,
-                height,
-                luma_format,
-                &frame.luma,
-                width * bytes_per_sample,
-            );
-            let chroma_texture = self.create_plane_texture(
-                "erika-wgpu-chroma",
-                chroma_width,
-                chroma_height,
-                chroma_format,
-                &frame.chroma,
-                chroma_width * 2 * bytes_per_sample,
-            );
-            (luma_texture, chroma_texture)
-        };
-        self.planar_upload_pool
-            .push_back((luma_texture.clone(), chroma_texture.clone()));
-        let frame_token = self.next_upload_serial();
-        self.current_video = Some(UploadedVideoFrame {
-            textures: UploadedVideoTextures::Planar {
-                luma: luma_texture,
-                chroma: chroma_texture,
-            },
-            width,
-            height,
-            uniforms,
-            source_color,
-            frame_token,
-            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-            _linux_direct: None,
-        });
-        self.current_video_visible = true;
-        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-        {
-            self.linux_frame = Some((frame, uniforms, source_color));
-            self.linux_hardware_frame = None;
-        }
-        Ok(())
     }
 
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
@@ -2562,23 +2296,13 @@ impl WgpuRenderer {
                 };
             }
         };
-        let retained = PlayerVideoFrame {
-            frame: frame
-                .frame
-                .try_clone_ref()
-                .map_err(|e| PlayerError::Renderer(e.to_string()))?,
-            decode_backend: frame.decode_backend,
-            pts: frame.pts,
-            media_time: frame.media_time,
-            late_by: frame.late_by,
-            generation: frame.generation,
-            scene_avg_nits: frame.scene_avg_nits,
-        };
+        let retained = retain_player_video_frame(frame, None)?;
+        self.release_software_uploads();
         let uniforms = self.video_uniforms_for_frame(frame, is_p010);
         let frame_token = self.next_upload_serial();
         let direct_zero_copy = direct.is_some() && !wsl_copy;
         self.current_video = Some(UploadedVideoFrame {
-            textures: UploadedVideoTextures::Planar { luma, chroma },
+            textures: UploadedVideoTextures::imported_planes(luma, chroma),
             width: frame.frame.width(),
             height: frame.frame.height(),
             uniforms,
@@ -2588,7 +2312,7 @@ impl WgpuRenderer {
         });
         self.current_video_visible = true;
         self.linux_frame = None;
-        self.linux_hardware_frame = Some(retained);
+        self.linux_decoded_frame = Some(retained);
         self.stats.hardware_video_frames += 1;
         self.stats.shared_handle_video_frames += 1;
         if direct_zero_copy {
@@ -2622,10 +2346,10 @@ impl WgpuRenderer {
         let pipeline = VideoRenderPipeline::new(source, output.tone_map_target_for(&source));
         if source.is_hdr() {
             self.stats.hdr_source_frames += 1;
-            if !output.extended_linear && pipeline.requires_tone_mapping() {
+            if output.color_space == OutputColorSpace::Srgb && pipeline.requires_tone_mapping() {
                 self.stats.sdr_tonemap_frames += 1;
             }
-            if !output.extended_linear && !self.sdr_hdr_output_reported {
+            if output.color_space == OutputColorSpace::Srgb && !self.sdr_hdr_output_reported {
                 self.sdr_hdr_output_reported = true;
                 crate::trace::diagnostic(
                     serde_json::json!({
@@ -2649,7 +2373,7 @@ impl WgpuRenderer {
 
     #[cfg(target_os = "android")]
     fn upload_android_mediacodec_frame(&mut self, frame: &PlayerVideoFrame) -> Result<()> {
-        if self.android_vulkan.is_none() {
+        if self.vulkan_video.is_none() {
             return Err(PlayerError::Renderer(
                 "stage=android_mediacodec_import reason=vulkan_ahardwarebuffer_interop_unavailable"
                     .to_string(),
@@ -2665,7 +2389,7 @@ impl WgpuRenderer {
         let timestamp_ns = image.timestamp_ns();
         let owner: std::sync::Arc<dyn std::any::Any + Send + Sync> = image.clone();
         let hardware_buffer = image.hardware_buffer().cast::<ash::vk::AHardwareBuffer>();
-        let crop = AndroidAhbCrop {
+        let crop = BufferCrop {
             left: crop.left as u32,
             top: crop.top as u32,
             right: crop.right as u32,
@@ -2674,16 +2398,16 @@ impl WgpuRenderer {
         let visible_width = crop.right.saturating_sub(crop.left);
         let visible_height = crop.bottom.saturating_sub(crop.top);
         let (output_width, output_height) =
-            self.android_ahb_conversion_extent(visible_width, visible_height);
+            self.native_buffer_conversion_extent(visible_width, visible_height);
         let source_color = source_color_for_player_frame(frame);
         let output_format = android_ahb_intermediate_format(
             source_color,
-            self.android_vulkan
+            self.vulkan_video
                 .as_ref()
                 .expect("Android Vulkan interop checked"),
         );
-        let frame_description = AndroidAhbFrameDescription {
-            hardware_buffer,
+        let frame_description = FrameDescription {
+            native_buffer: hardware_buffer,
             buffer_width: description.width,
             buffer_height: description.height,
             crop,
@@ -2694,57 +2418,8 @@ impl WgpuRenderer {
             output_format,
             owner,
         };
-        let mut state_encoder =
-            self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("erika-android-ahb-state-encoder"),
-                });
-        let mut conversion_encoder =
-            self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("erika-android-ahb-conversion-encoder"),
-                });
-        let conversion = unsafe {
-            self.android_vulkan
-                .as_ref()
-                .expect("Android Vulkan interop checked")
-                .convert_ahardware_buffer(
-                    &self.device,
-                    &mut state_encoder,
-                    &mut conversion_encoder,
-                    frame_description,
-                )
-        }
-        .map_err(|error| match error {
-            AndroidAhbConversionError::Backpressure { .. } => PlayerError::RendererBackpressure(
-                format!("stage=android_ahardwarebuffer_conversion reason={error}"),
-            ),
-            AndroidAhbConversionError::Interop(_) => PlayerError::Renderer(format!(
-                "stage=android_ahardwarebuffer_conversion reason={error}"
-            )),
-        })?;
-        let uniforms = self.video_uniforms_for_frame(frame, false);
-        // Preserve this order: the wgpu command buffer establishes the tracked
-        // COLOR_ATTACHMENT state, then the raw Vulkan command buffer overwrites
-        // the texture while leaving the real image in that same state.
-        let submission = self
-            .queue
-            .submit([state_encoder.finish(), conversion_encoder.finish()]);
-        let _ = submission;
-        let conversion_output_format = conversion.output_format;
-        retire_ahb_conversion_after_submission(&self.queue, conversion.pending);
-        self.upload_converted_rgb_texture(
-            conversion.texture,
-            conversion.width,
-            conversion.height,
-            uniforms,
-            Some(source_color),
-        )?;
-        self.stats.hardware_video_frames += 1;
-        self.stats.zero_copy_video_frames += 1;
-        self.stats.shared_handle_video_frames += 1;
-        let conversion_downscaled =
-            conversion.width < visible_width || conversion.height < visible_height;
+        let (width, height) = self.upload_native_buffer(frame, frame_description, source_color)?;
+        let conversion_downscaled = width < visible_width || height < visible_height;
         if !self.android_shared_frame_reported
             || (conversion_downscaled && !self.android_downscaled_frame_reported)
         {
@@ -2758,8 +2433,8 @@ impl WgpuRenderer {
                     "timestampNs": timestamp_ns,
                     "bufferWidth": description.width,
                     "bufferHeight": description.height,
-                    "visibleWidth": conversion.width,
-                    "visibleHeight": conversion.height,
+                    "visibleWidth": width,
+                    "visibleHeight": height,
                     "decodedVisibleWidth": visible_width,
                     "decodedVisibleHeight": visible_height,
                     "conversionDownscaled": conversion_downscaled,
@@ -2770,8 +2445,8 @@ impl WgpuRenderer {
                         "bottom": crop.bottom,
                     },
                     "directPlaneSampling": false,
-                    "conversionTarget": conversion_output_format.diagnostic_name(),
-                    "conversionTargetBytesPerPixel": conversion_output_format.bytes_per_pixel(),
+                    "conversionTarget": output_format.diagnostic_name(),
+                    "conversionTargetBytesPerPixel": output_format.bytes_per_pixel(),
                 })
                 .to_string(),
             );
@@ -2779,8 +2454,60 @@ impl WgpuRenderer {
         Ok(())
     }
 
-    #[cfg(target_os = "android")]
-    fn android_ahb_conversion_extent(&self, source_width: u32, source_height: u32) -> (u32, u32) {
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    fn upload_native_buffer(
+        &mut self,
+        frame: &PlayerVideoFrame,
+        description: FrameDescription,
+        source_color: SourceColorState,
+    ) -> Result<(u32, u32)> {
+        #[cfg(target_os = "android")]
+        const STAGE: &str = "android_ahardwarebuffer_conversion";
+        #[cfg(target_env = "ohos")]
+        const STAGE: &str = "ohos_native_buffer_conversion";
+        let interop = self.vulkan_video.as_ref().ok_or_else(|| {
+            PlayerError::Renderer(format!("stage={STAGE} reason=interop_unavailable"))
+        })?;
+        let previous = self
+            .current_video
+            .as_ref()
+            .and_then(|frame| match &frame.textures {
+                UploadedVideoTextures::Rgb { conversion, .. } => conversion.as_ref(),
+                UploadedVideoTextures::Planar { .. } => None,
+            });
+        // SAFETY: both platform paths supply prepared images with completed
+        // acquire fences. The image owner moves into the submission callback.
+        // All drawing from the previous upload was submitted to this queue.
+        let output = unsafe {
+            interop.convert_native_buffer(&self.device, &self.queue, description, previous)
+        }
+        .map_err(|error| {
+            let message = format!("stage={STAGE} reason={error}");
+            match error {
+                ConversionError::Backpressure { .. } => PlayerError::RendererBackpressure(message),
+                ConversionError::Interop(_) => PlayerError::Renderer(message),
+            }
+        })?;
+        let size = output.view.texture().size();
+        let uniforms = self.video_uniforms_for_frame(frame, false);
+        self.upload_converted_rgb_frame(
+            UploadedVideoTextures::Rgb {
+                view: output.view.clone(),
+                conversion: Some(output),
+            },
+            size.width,
+            size.height,
+            uniforms,
+            Some(source_color),
+        )?;
+        self.stats.hardware_video_frames += 1;
+        self.stats.zero_copy_video_frames += 1;
+        self.stats.shared_handle_video_frames += 1;
+        Ok((size.width, size.height))
+    }
+
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    fn native_buffer_conversion_extent(&self, source_width: u32, source_height: u32) -> (u32, u32) {
         let Some(surface) = self.surface.as_ref() else {
             return (source_width, source_height);
         };
@@ -2792,10 +2519,28 @@ impl WgpuRenderer {
         )
     }
 
-    #[cfg(any(test, target_os = "android", target_env = "ohos"))]
+    #[cfg(any(test, target_env = "ohos"))]
     fn upload_converted_rgb_texture(
         &mut self,
         texture: wgpu::Texture,
+        width: u32,
+        height: u32,
+        uniforms: VideoUniforms,
+        source_color: Option<SourceColorState>,
+    ) -> Result<()> {
+        self.upload_converted_rgb_frame(
+            UploadedVideoTextures::rgb(texture),
+            width,
+            height,
+            uniforms,
+            source_color,
+        )
+    }
+
+    #[cfg(any(test, target_os = "android", target_env = "ohos"))]
+    fn upload_converted_rgb_frame(
+        &mut self,
+        textures: UploadedVideoTextures,
         width: u32,
         height: u32,
         uniforms: VideoUniforms,
@@ -2807,8 +2552,9 @@ impl WgpuRenderer {
             ));
         }
         let frame_token = self.next_upload_serial();
+        self.release_software_uploads();
         self.current_video = Some(UploadedVideoFrame {
-            textures: UploadedVideoTextures::Rgb { texture },
+            textures,
             width,
             height,
             uniforms: uniforms.rgb_texture_input(),
@@ -2826,7 +2572,7 @@ impl WgpuRenderer {
         let image = frame.frame.prepared_ohos_native_buffer().map_err(|error| {
             PlayerError::Renderer(format!("stage=ohos_native_buffer_prepare reason={error}"))
         })?;
-        if let Some(interop) = self.ohos_vulkan.as_ref() {
+        if self.vulkan_video.is_some() {
             let (native_buffer, config) = image.native_buffer().map_err(|error| {
                 PlayerError::Renderer(format!("stage=ohos_native_buffer_acquire reason={error}"))
             })?;
@@ -2845,14 +2591,16 @@ impl WgpuRenderer {
             let visible_width = frame.frame.width().min(buffer_width);
             let visible_height = frame.frame.height().min(buffer_height);
             let (output_width, output_height) =
-                self.ohos_native_buffer_conversion_extent(visible_width, visible_height);
+                self.native_buffer_conversion_extent(visible_width, visible_height);
             let owner: std::sync::Arc<dyn std::any::Any + Send + Sync> = image.clone();
-            let description = OhosNativeBufferFrameDescription {
+            let output_format = IntermediateFormat::Rgba16Float;
+            let description = FrameDescription {
+                output_format,
                 native_buffer,
                 buffer_width,
                 buffer_height,
                 usage: config.usage as u32 as u64,
-                crop: OhosNativeBufferCrop {
+                crop: BufferCrop {
                     left: 0,
                     top: 0,
                     right: visible_width,
@@ -2864,49 +2612,11 @@ impl WgpuRenderer {
                 matrix_coefficients: frame.frame.matrix_coefficients(),
                 owner,
             };
-            let mut state_encoder =
-                self.device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("erika-ohos-native-buffer-state-encoder"),
-                    });
-            let mut conversion_encoder =
-                self.device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("erika-ohos-native-buffer-conversion-encoder"),
-                    });
-            let conversion = unsafe {
-                interop.convert_native_buffer(
-                    &self.device,
-                    &mut state_encoder,
-                    &mut conversion_encoder,
-                    description,
-                )
-            }
-            .map_err(|error| match error {
-                OhosNativeBufferConversionError::Backpressure { .. } => {
-                    PlayerError::RendererBackpressure(format!(
-                        "stage=ohos_native_buffer_conversion reason={error}"
-                    ))
-                }
-                OhosNativeBufferConversionError::Interop(_) => PlayerError::Renderer(format!(
-                    "stage=ohos_native_buffer_conversion reason={error}"
-                )),
-            })?;
-            let source_color = source_color_for_player_frame(frame);
-            let uniforms = self.video_uniforms_for_frame(frame, false);
-            self.queue
-                .submit([state_encoder.finish(), conversion_encoder.finish()]);
-            retire_ohb_conversion_after_submission(&self.queue, conversion.pending);
-            self.upload_converted_rgb_texture(
-                conversion.texture,
-                conversion.width,
-                conversion.height,
-                uniforms,
-                Some(source_color),
+            let (width, height) = self.upload_native_buffer(
+                frame,
+                description,
+                source_color_for_player_frame(frame),
             )?;
-            self.stats.hardware_video_frames += 1;
-            self.stats.zero_copy_video_frames += 1;
-            self.stats.shared_handle_video_frames += 1;
             if !self.ohos_shared_frame_reported {
                 self.ohos_shared_frame_reported = true;
                 crate::trace::diagnostic(
@@ -2916,14 +2626,15 @@ impl WgpuRenderer {
                         "decodeBackend": frame.decode_backend.as_str(),
                         "bufferWidth": buffer_width,
                         "bufferHeight": buffer_height,
-                        "visibleWidth": conversion.width,
-                        "visibleHeight": conversion.height,
+                        "visibleWidth": width,
+                        "visibleHeight": height,
                         "decodedWidth": visible_width,
                         "decodedHeight": visible_height,
                         "nativeFormat": config.format,
                         "nativeStride": config.stride,
                         "nativeUsage": config.usage,
-                        "conversionTarget": "rgba16float",
+                        "conversionTarget": output_format.diagnostic_name(),
+                        "conversionTargetBytesPerPixel": output_format.bytes_per_pixel(),
                         "cpuReadback": false,
                         "synchronization": "acquire_fence_then_wgpu_submission_retirement",
                     })
@@ -2956,19 +2667,8 @@ impl WgpuRenderer {
             );
             return Ok(());
         };
-        let uniforms = self
-            .video_uniforms_for_frame(frame, false)
-            .rgb_texture_input();
-        let frame_token = self.next_upload_serial();
-        self.current_video = Some(UploadedVideoFrame {
-            textures: UploadedVideoTextures::Rgb { texture },
-            width,
-            height,
-            uniforms,
-            source_color: Some(source_color),
-            frame_token,
-        });
-        self.current_video_visible = true;
+        let uniforms = self.video_uniforms_for_frame(frame, false);
+        self.upload_converted_rgb_texture(texture, width, height, uniforms, Some(source_color))?;
         self.stats.hardware_video_frames += 1;
         self.stats.zero_copy_video_frames += 1;
         self.stats.shared_handle_video_frames += 1;
@@ -2991,23 +2691,6 @@ impl WgpuRenderer {
         Ok(())
     }
 
-    #[cfg(target_env = "ohos")]
-    fn ohos_native_buffer_conversion_extent(
-        &self,
-        source_width: u32,
-        source_height: u32,
-    ) -> (u32, u32) {
-        let Some(surface) = self.surface.as_ref() else {
-            return (source_width, source_height);
-        };
-        fit_extent_without_upscale(
-            source_width,
-            source_height,
-            surface.config.width,
-            surface.config.height,
-        )
-    }
-
     /// Render the current video frame (optionally compositing `overlay`) into an
     /// offscreen RGBA8 target and read it back. Returns `None` if no frame has been
     /// uploaded.
@@ -3025,145 +2708,206 @@ impl WgpuRenderer {
         self.render_current_offscreen_sized(width, height, overlay, None)
     }
 
-    fn render_current_offscreen_sized(
+    fn render_with_subtitles(
         &mut self,
-        width: u32,
-        height: u32,
-        overlay: Option<&OverlayFrame>,
-        danmaku: Option<&DanmakuRenderPlan>,
-    ) -> Result<Option<WgpuOffscreenReadback>> {
-        if self.current_video.is_none() {
-            return Ok(None);
+        context: RenderFrameContext<'_>,
+        owner: Option<&std::sync::Arc<OverlayFrame>>,
+    ) -> Result<bool> {
+        let overlay = context
+            .overlay
+            .map(|frame| subtitles::Input { frame, owner });
+        if let Some(metrics) = self.flutter_metrics {
+            let (width, height) = metrics.physical_size();
+            let danmaku = context.danmaku.filter(|plan| {
+                plan.generation == context.generation
+                    && plan.viewport.width == width
+                    && plan.viewport.height == height
+            });
+            let previous = self.flutter_frame.take();
+            self.flutter_frame = self.render_readback(width, height, overlay, danmaku, previous)?;
+            return Ok(self.flutter_frame.is_some());
         }
-        if width == 0 || height == 0 {
-            return Err(PlayerError::Renderer(
-                "offscreen target must have non-zero dimensions".to_string(),
-            ));
+        #[cfg(target_env = "ohos")]
+        if let Some(interop) = &self.ohos_gles {
+            interop.drain_discarded_frames().map_err(|error| {
+                PlayerError::Renderer(format!(
+                    "stage=ohos_native_image_drain_discarded reason={error}"
+                ))
+            })?;
         }
-        self.ensure_video_pipeline(OFFSCREEN_FORMAT);
-        if overlay.is_some_and(overlay_has_planes) || danmaku.is_some_and(|plan| !plan.is_empty()) {
-            self.ensure_overlay_pipeline(OFFSCREEN_FORMAT);
+        if !self.current_video_visible || self.current_video.is_none() {
+            return Ok(false);
         }
-        let target = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("erika-wgpu-video-target"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+        if self.surface.is_none() {
+            // No surface to present to (e.g. ticked before attach); the presenter
+            // falls back to a test frame.
+            return Ok(false);
+        }
+        let danmaku = context.danmaku.filter(|plan| {
+            plan.generation == context.generation
+                && (context.output_width == 0 || plan.viewport.width == context.output_width)
+                && (context.output_height == 0 || plan.viewport.height == context.output_height)
         });
-        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        let danmaku_draws = self.draw_current_video(
-            &target_view,
-            width,
-            height,
-            overlay,
-            danmaku,
-            OutputDescription::sdr(),
-        )?;
-        let rgba = self.read_back_rgba8(&target, width, height)?;
+        #[cfg(target_os = "android")]
+        {
+            // A new window may be attached to a paused frame. Also recover
+            // the correct signal if a subsequent upload failed.
+            let hdr = self
+                .current_video
+                .as_ref()
+                .and_then(|v| v.source_color)
+                .is_some_and(|s| s.is_hdr());
+            self.update_android_output_for_source(hdr)?;
+        }
+        let SurfaceFrame::Texture {
+            texture: frame,
+            reconfigure_after_present,
+        } = self.acquire_surface_frame()?
+        else {
+            // A timeout or occlusion skips this tick but the current video frame
+            // remains valid; report it handled so the presenter does not clear it.
+            return Ok(true);
+        };
+        let (format, target_width, target_height, output) = {
+            let attached = self.surface.as_ref().expect("surface present");
+            (
+                attached.config.format,
+                attached.config.width,
+                attached.config.height,
+                attached.output,
+            )
+        };
+        let overlays = context.overlay.is_some_and(overlay_has_planes)
+            || danmaku.is_some_and(|plan| !plan.is_empty());
+        let prepared =
+            self.prepare_surface_draw(format, target_width, target_height, output, overlays);
+        #[cfg(target_os = "android")]
+        if let Err(error) = &prepared
+            && output.color_space == OutputColorSpace::Bt2020Pq
+        {
+            // A swapchain cannot be reconfigured with a live acquired
+            // image. Release it, switch permanently to SDR for this
+            // attachment, and render the same frame with SDR uniforms.
+            drop(frame);
+            self.fallback_android_composition(error)?;
+            return self.render_with_subtitles(context, owner);
+        }
+        prepared?;
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let danmaku_draws =
+            self.draw_current_video(&view, target_width, target_height, overlay, danmaku, output)?;
+        if output.color_space == OutputColorSpace::Bt2020Pq {
+            #[cfg(target_os = "android")]
+            if let (Some(attached), Some(source)) = (
+                self.surface.as_mut(),
+                self.current_video.as_ref().and_then(|v| v.source_color),
+            ) {
+                match attached
+                    .android
+                    .metadata
+                    .publish(&self.device, &attached.surface, source)
+                {
+                    Some(true) => self.hdr10.metadata_updates += 1,
+                    Some(false) => self.hdr10.metadata_failures += 1,
+                    None => {}
+                }
+            }
+            self.hdr10.frames += 1;
+        }
+        frame.present();
+        if reconfigure_after_present {
+            self.reconfigure_surface()?;
+        }
         self.stats.rendered_frames += 1;
-        self.stats.offscreen_frames += 1;
+        if output.extended_linear {
+            self.output_status.extended_linear_frames =
+                self.output_status.extended_linear_frames.saturating_add(1);
+        }
         if danmaku_draws > 0 {
             self.stats.danmaku_passes += 1;
             self.stats.danmaku_items += danmaku_draws as u64;
         }
-        Ok(Some(WgpuOffscreenReadback {
-            width,
-            height,
-            rgba,
-        }))
+        Ok(true)
     }
 
     /// Lazily create (and cache) the perceptual gamut LUT texture described
     /// by the current uniforms. Returns `None` while the fast path is active
     /// or the background generation has not finished yet; callers must then
     /// mask `gamut_lut_enabled` off so the shader keeps the fast path.
-    fn gamut_lut_view(&mut self, uniforms: VideoUniforms) -> Option<wgpu::TextureView> {
-        let (source, target, target_black_pq, target_peak_pq) = gamut_lut_key_of(uniforms)?;
-        let cached = self.gamut_lut.as_ref().is_some_and(|(key, _, _)| {
-            key.0 == source
-                && key.1 == target
-                && key.2 == target_black_pq
-                && key.3 == target_peak_pq
-        });
-        if !cached {
-            let peak_nits = uniforms.nits[1].max(1.0);
-            let params = GamutLutParams {
-                source,
-                target,
-                // Same target black the shader derives from tone_map_extra.z.
-                min_luma: pq_code_for_lut(uniforms.tone_map_extra[2]),
-                max_luma: pq_code_for_lut(peak_nits),
-            };
-            let job_params = self
-                .gamut_lut_job
-                .as_ref()
-                .map(GamutLutJob::params)
-                .filter(|job_params| *job_params == params);
-            match job_params {
-                // A matching job is running: take its result once it lands.
-                Some(_) => {
-                    let lut = self.gamut_lut_job.as_ref().and_then(GamutLutJob::poll)?;
-                    self.gamut_lut_job = None;
-                    self.upload_gamut_lut(lut, source, target, target_black_pq, target_peak_pq);
-                }
-                None => {
-                    // First request (or the key changed): spawn generation
-                    // and keep the fast path for this frame.
-                    self.gamut_lut_job = Some(GamutLutJob::spawn(params));
-                    return None;
-                }
-            }
+    fn gamut_lut_view(&mut self, uniforms: &VideoUniforms) -> Result<Option<wgpu::TextureView>> {
+        let params =
+            (uniforms.gamut_lut_enabled != 0).then(|| GamutLutParams::for_uniforms(uniforms));
+        // Uniform quantization preserves more precision near P/T = 0.5
+        // than half floats. Keep the filterable FP16 fallback for GLES.
+        let (packing, format) = if self.supports_16bit_norm {
+            (Packing::Unorm16, wgpu::TextureFormat::Rgba16Unorm)
+        } else {
+            (Packing::Float16, wgpu::TextureFormat::Rgba16Float)
+        };
+        self.gamut_lut
+            .get_or_upload(params, packing, |bytes| {
+                try_device_operation(&self.device, || {
+                    Self::upload_gamut_lut(&self.device, &self.queue, format, bytes)
+                })
+                .map_err(|error| {
+                    PlayerError::Renderer(format!("gamut texture upload failed: {error}"))
+                })
+            })
+            .or_else(|error| {
+                self.gamut_lut.reject_pending();
+                crate::trace::diagnostic(
+                    serde_json::json!({
+                        "event": "video_gamut_lut", "stage": "texture_upload_failed",
+                        "renderer": "wgpu", "fallback": "analytic", "reason": error.to_string(),
+                    })
+                    .to_string(),
+                );
+                Ok(None)
+            })
+    }
+
+    #[cfg(test)]
+    fn wait_for_gamut_lut(&mut self, uniforms: &VideoUniforms) {
+        use std::time::{Duration, Instant};
+        assert_ne!(uniforms.gamut_lut_enabled, 0);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.gamut_lut_view(uniforms).unwrap().is_none() {
+            assert!(Instant::now() < deadline, "gamut texture timed out");
+            std::thread::sleep(Duration::from_millis(2));
         }
-        Some(
-            self.gamut_lut
-                .as_ref()
-                .expect("gamut lut after upload")
-                .2
-                .clone(),
-        )
     }
 
     fn upload_gamut_lut(
-        &mut self,
-        lut: GamutLut,
-        source: ColorPrimaries,
-        target: ColorPrimaries,
-        target_black_pq: u32,
-        target_peak_pq: u32,
-    ) {
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        rgba16: &[u8],
+    ) -> wgpu::TextureView {
         let size = wgpu::Extent3d {
             width: LUT_SIZE_I as u32,
             height: LUT_SIZE_C as u32,
             depth_or_array_layers: LUT_SIZE_H as u32,
         };
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("erika-wgpu-gamut-lut"),
             size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::Rgba16Float,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        // The texels are packed RGB (I, P+0.5, T+0.5); pad to RGBA16F.
-        let rgba16 = pack_rgba16f(&lut.texels, 1.0);
-        self.queue.write_texture(
+        queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &rgba16,
+            rgba16,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some((LUT_SIZE_I * 8) as u32),
@@ -3172,12 +2916,7 @@ impl WgpuRenderer {
             },
             size,
         );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.gamut_lut = Some((
-            (source, target, target_black_pq, target_peak_pq),
-            texture,
-            view,
-        ));
+        texture.create_view(&wgpu::TextureViewDescriptor::default())
     }
 
     /// A tiny 1x1x1 view for binding 4 when no LUT is in use.
@@ -3207,19 +2946,37 @@ impl WgpuRenderer {
     /// must be initialized.
     fn draw_current_video(
         &mut self,
-        target_view: &wgpu::TextureView,
+        final_target: &wgpu::TextureView,
         target_width: u32,
         target_height: u32,
-        overlay: Option<&OverlayFrame>,
+        overlay: Option<subtitles::Input<'_>>,
         danmaku: Option<&DanmakuRenderPlan>,
         output: OutputDescription,
     ) -> Result<usize> {
-        let overlay_draws = match overlay {
-            Some(frame) if overlay_has_planes(frame) => {
-                self.prepare_overlay_draws(frame, output)?
-            }
-            _ => Vec::new(),
-        };
+        let (encoder, draws) = self.encode_current_video(
+            final_target,
+            target_width,
+            target_height,
+            overlay,
+            danmaku,
+            output,
+        )?;
+        self.queue.submit([encoder.finish()]);
+        Ok(draws)
+    }
+
+    // Offscreen clients append the copy before the single queue submission.
+    fn encode_current_video(
+        &mut self,
+        final_target: &wgpu::TextureView,
+        target_width: u32,
+        target_height: u32,
+        overlay: Option<subtitles::Input<'_>>,
+        danmaku: Option<&DanmakuRenderPlan>,
+        output: OutputDescription,
+    ) -> Result<(wgpu::CommandEncoder, usize)> {
+        let overlay_batch = self.prepare_overlay_draws(overlay, output)?;
+        let overlay_draws = overlay_batch.as_deref().unwrap_or_default();
         let danmaku_draws = match danmaku {
             Some(plan) if !plan.is_empty() => self.prepare_danmaku_draws(plan, output)?,
             _ => DanmakuDraws::default(),
@@ -3238,16 +2995,11 @@ impl WgpuRenderer {
                 .as_ref()
                 .ok_or_else(|| PlayerError::Renderer("no current video frame".to_string()))?;
             let (luma_view, chroma_view, source_is_rgb) = match &video.textures {
-                UploadedVideoTextures::Planar { luma, chroma } => (
-                    luma.create_view(&wgpu::TextureViewDescriptor::default()),
-                    chroma.create_view(&wgpu::TextureViewDescriptor::default()),
-                    false,
-                ),
-                UploadedVideoTextures::Rgb { texture } => (
-                    texture.create_view(&wgpu::TextureViewDescriptor::default()),
-                    texture.create_view(&wgpu::TextureViewDescriptor::default()),
-                    true,
-                ),
+                UploadedVideoTextures::Planar { luma, chroma } => {
+                    (luma.clone(), chroma.clone(), false)
+                }
+                #[cfg(any(test, target_os = "android", target_env = "ohos"))]
+                UploadedVideoTextures::Rgb { view, .. } => (view.clone(), view.clone(), true),
             };
             (
                 luma_view,
@@ -3398,11 +3150,17 @@ impl WgpuRenderer {
             .as_ref()
             .map_or(&native_luma_view, |output| &output.view);
         let chroma_view = &native_chroma_view;
+        let has_overlays = !overlay_draws.is_empty() || !danmaku_draws.is_empty();
+        let linear = output.color_space == OutputColorSpace::Bt2020Pq
+            && (has_overlays || self.post_process.is_enabled());
+        if linear {
+            video_uniforms = video_uniforms.scene_linear_output();
+        }
         // Create/cache the gamut LUT first: it needs `&mut self`, while the
         // pipeline borrow below is immutable and would otherwise conflict.
         // While the background generation is pending the uniform keeps the
         // fast gamut_compress path and the dummy LUT holds binding 4.
-        let gamut_lut_view = self.gamut_lut_view(video_uniforms);
+        let gamut_lut_view = self.gamut_lut_view(&video_uniforms)?;
         if gamut_lut_view.is_none() {
             video_uniforms.gamut_lut_enabled = 0;
         }
@@ -3413,6 +3171,19 @@ impl WgpuRenderer {
             .video_pipeline
             .as_ref()
             .ok_or_else(|| PlayerError::Renderer("video pipeline not initialized".to_string()))?;
+        let scene = if linear {
+            Some(self.hdr10_scene.as_ref().ok_or_else(|| {
+                PlayerError::Renderer("missing linear HDR10 composition target".into())
+            })?)
+        } else {
+            None
+        };
+        let target_view = scene.map_or(final_target, |s| &s.view);
+        let draw_format = if linear {
+            hdr10::LINEAR
+        } else {
+            pipeline.format
+        };
         let post_stage = self.post_process.stage();
         let full_target = PresentationViewport {
             x: 0.0,
@@ -3427,15 +3198,14 @@ impl WgpuRenderer {
         };
         let post_w = post_rect.width.round().max(1.0) as u32;
         let post_h = post_rect.height.round().max(1.0) as u32;
-        let post_source =
-            if self
-                .post_process
-                .prepare(&self.device, post_w, post_h, pipeline.format)
-            {
-                self.post_process.source_view()
-            } else {
-                None
-            };
+        let post_source = if self
+            .post_process
+            .prepare(&self.device, post_w, post_h, draw_format)
+        {
+            self.post_process.source_view()
+        } else {
+            None
+        };
         let main_source = post_source.filter(|_| post_stage == PostProcessStage::Main);
         let composite_target = post_source
             .filter(|_| post_stage == PostProcessStage::Output)
@@ -3465,6 +3235,7 @@ impl WgpuRenderer {
             self.tone_map_cache.prepare(
                 &self.device,
                 pipeline,
+                frame_token,
                 target_width,
                 target_height,
                 main_source,
@@ -3485,15 +3256,34 @@ impl WgpuRenderer {
         } else {
             wgpu::Color::BLACK
         };
-        let has_overlays = !overlay_draws.is_empty() || !danmaku_draws.is_empty();
-        let composite_overlays = |pass: &mut wgpu::RenderPass<'_>| -> Result<()> {
-            if !has_overlays {
-                return Ok(());
-            }
-            let overlay_pipeline = self.overlay_pipeline.as_ref().ok_or_else(|| {
+        let overlays = if has_overlays {
+            Some(self.overlay_pipeline.as_ref().ok_or_else(|| {
                 PlayerError::Renderer("overlay pipeline not initialized".to_string())
-            })?;
-            // Subtitles stay in the picture. Danmaku can use the letterbox.
+            })?)
+        } else {
+            None
+        };
+        // A single uniform buffer suffices. Each draw has its own queue
+        // submission, so writes cannot overtake a previous draw or dispatch.
+        let baked = if hit {
+            None
+        } else {
+            shader_uniforms(&mut video_uniforms);
+            self.queue
+                .write_buffer(&pipeline.uniforms, 0, bytemuck::bytes_of(&video_uniforms));
+            self.tone_lut.encode(
+                &self.device,
+                pipeline,
+                &mut encoder,
+                &video_uniforms,
+                video_rect,
+            )
+        };
+        let composite_overlays = |pass: &mut wgpu::RenderPass<'_>| {
+            let Some(overlay_pipeline) = overlays else {
+                return;
+            };
+            let viewport = self.subtitle_layout.select(viewport, full_target);
             pass.set_pipeline(&overlay_pipeline.pipeline);
             pass.set_viewport(
                 viewport.x,
@@ -3503,30 +3293,21 @@ impl WgpuRenderer {
                 0.0,
                 1.0,
             );
-            for draw in &overlay_draws {
-                pass.set_bind_group(0, &draw.bind_group, &[draw.dynamic_offset]);
-                pass.draw(0..4, 0..1);
+            for draw in overlay_draws {
+                draw.encode(pass);
             }
             pass.set_viewport(0.0, 0.0, full_target.width, full_target.height, 0.0, 1.0);
             self.encode_danmaku_draws(pass, &danmaku_draws);
-            Ok(())
         };
 
         if !hit {
-            let uniform_buffer =
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("erika-wgpu-video-uniforms"),
-                        contents: bytemuck::bytes_of(&video_uniforms),
-                        usage: wgpu::BufferUsages::UNIFORM,
-                    });
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("erika-wgpu-video-bind-group"),
                 layout: &pipeline.bind_group_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: uniform_buffer.as_entire_binding(),
+                        resource: pipeline.uniforms.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -3556,7 +3337,20 @@ impl WgpuRenderer {
                 video_target,
                 wgpu::LoadOp::Clear(clear_color),
             );
-            pass.set_pipeline(&pipeline.pipeline);
+            if let Some((draw, table)) = baked {
+                pass.set_pipeline(&draw);
+                pass.set_bind_group(1, &table, &[]);
+            } else {
+                let selected = scene.map_or_else(
+                    || {
+                        pipeline
+                            .direct_sdr(&self.device, &video_uniforms)
+                            .unwrap_or(&pipeline.pipeline)
+                    },
+                    |s| &s.video,
+                );
+                pass.set_pipeline(selected);
+            }
             pass.set_bind_group(0, &bind_group, &[]);
             pass.set_viewport(
                 video_rect.x,
@@ -3568,7 +3362,7 @@ impl WgpuRenderer {
             );
             pass.draw(0..3, 0..1);
             if plane.is_none() && main_source.is_none() {
-                composite_overlays(&mut pass)?;
+                composite_overlays(&mut pass);
             }
         }
         if let Some((blit, binding)) = plane.and_then(|cache| cache.blit.as_ref()) {
@@ -3581,7 +3375,7 @@ impl WgpuRenderer {
             pass.set_pipeline(blit);
             pass.set_bind_group(0, binding, &[]);
             pass.draw(0..3, 0..1);
-            composite_overlays(&mut pass)?;
+            composite_overlays(&mut pass);
         }
         if post_source.is_some() {
             // OUTPUT sees the current overlays. MAIN sees only video and runs
@@ -3608,11 +3402,13 @@ impl WgpuRenderer {
                     target_view,
                     wgpu::LoadOp::Load,
                 );
-                composite_overlays(&mut pass)?;
+                composite_overlays(&mut pass);
             }
         }
 
-        self.queue.submit(Some(encoder.finish()));
+        if let Some(scene) = scene {
+            scene.encode(&mut encoder, final_target);
+        }
         if let Some(plane) = &mut self.tone_map_cache.plane {
             plane.key = Some(key);
         }
@@ -3621,82 +3417,17 @@ impl WgpuRenderer {
         } else if tonemap_to_sdr {
             self.stats.tonemap_passes += 1;
         }
-        Ok(danmaku_draws.len())
-    }
-
-    /// Build per-quad GPU resources for the overlay: straight-RGBA subtitle planes
-    /// (mode 0) plus libass alpha coverage bitmaps packed into one R8 atlas (mode 1).
-    fn prepare_overlay_draws(
-        &self,
-        frame: &OverlayFrame,
-        output: OutputDescription,
-    ) -> Result<Vec<OverlayDraw>> {
-        if self.overlay_pipeline.is_none() {
-            return Err(PlayerError::Renderer(
-                "overlay pipeline not initialized".to_string(),
-            ));
-        }
-        let viewport_w = frame.viewport.width;
-        let viewport_h = frame.viewport.height;
-        let mut draws = Vec::new();
-
-        for plane in &frame.subtitle_planes {
-            if plane.width == 0 || plane.height == 0 {
-                continue;
-            }
-            let expected = plane.width as usize * plane.height as usize * 4;
-            if plane.rgba.len() != expected {
-                return Err(PlayerError::Renderer(format!(
-                    "overlay subtitle plane has {} bytes, expected {expected} for {}x{} RGBA",
-                    plane.rgba.len(),
-                    plane.width,
-                    plane.height
-                )));
-            }
-            let texture = self.create_plane_texture(
-                "erika-wgpu-overlay-plane",
-                plane.width,
-                plane.height,
-                wgpu::TextureFormat::Rgba8Unorm,
-                &plane.rgba,
-                plane.width * 4,
-            );
-            let (x, y, width, height) = plane.scaled_rect(viewport_w, viewport_h);
-            let uniforms = OverlayUniforms::rgba_plane(x, y, width, height, viewport_w, viewport_h)
-                .for_output(output);
-            draws.push(self.make_overlay_draw(&texture, uniforms));
-        }
-
-        self.append_alpha_atlas_draws(frame, viewport_w, viewport_h, output, &mut draws)?;
-        Ok(draws)
-    }
-
-    fn prepare_danmaku_picture_texture(&mut self, atlas: &DanmakuColorAtlas) -> wgpu::Texture {
-        if let Some((version, texture)) = &self.danmaku_picture_cache
-            && *version == atlas.version
-        {
-            return texture.clone();
-        }
-        let texture = self.create_plane_texture(
-            "erika-wgpu-danmaku-picture-atlas",
-            atlas.width,
-            atlas.height,
-            wgpu::TextureFormat::Rgba8Unorm,
-            &atlas.rgba,
-            atlas.width * 4,
-        );
-        self.danmaku_picture_cache = Some((atlas.version, texture.clone()));
-        texture
+        Ok((encoder, danmaku_draws.len()))
     }
 
     fn prepare_danmaku_atlas_textures(
         &mut self,
         atlas: &DanmakuGlyphAtlas,
     ) -> (wgpu::Texture, wgpu::Texture) {
-        if let Some(cache) = &self.danmaku_atlas_cache {
-            if cache.can_reuse_for(atlas) {
-                return (cache.fill_texture.clone(), cache.outline_texture.clone());
-            }
+        if let Some(cache) = &self.danmaku_atlas_cache
+            && cache.can_reuse_for(atlas)
+        {
+            return (cache.fill_texture.clone(), cache.outline_texture.clone());
         }
         let incremental = self.danmaku_atlas_cache.as_ref().and_then(|cache| {
             atlas
@@ -3782,172 +3513,6 @@ impl WgpuRenderer {
         );
     }
 
-    /// Pack libass alpha coverage bitmaps into R8 atlases and add a mode-1 (coverage
-    /// tinted by the bitmap's color) draw per placement.
-    ///
-    /// Bitmaps sit side by side in one row per page, and each page stays within the
-    /// device's `max_texture_dimension_2d`. One row for the whole frame grew as wide as
-    /// all bitmaps together: a couple of long ASS events (fill and outline are separate
-    /// bitmaps) reached 19k+ texels, and `create_texture` then failed and panicked the
-    /// engine thread (#292). Metal's `OverlayAlphaAtlasPlan::pack` solves the same
-    /// problem more fully (shelves, viewport cropping, tiles and gutters); this path
-    /// does none of that yet.
-    fn append_alpha_atlas_draws(
-        &self,
-        frame: &OverlayFrame,
-        viewport_w: u32,
-        viewport_h: u32,
-        output: OutputDescription,
-        draws: &mut Vec<OverlayDraw>,
-    ) -> Result<()> {
-        let bitmaps = &frame.subtitle_alpha_planes;
-        for bitmap in bitmaps {
-            if bitmap.placement.width == 0 || bitmap.placement.height == 0 {
-                continue;
-            }
-            if !bitmap.is_valid() {
-                return Err(PlayerError::Renderer(format!(
-                    "overlay alpha bitmap has {} bytes, expected at least {} for {}x{} stride {}",
-                    bitmap.alpha.len(),
-                    bitmap.required_len(),
-                    bitmap.placement.width,
-                    bitmap.placement.height,
-                    bitmap.stride
-                )));
-            }
-        }
-
-        let sizes: Vec<(usize, usize)> = bitmaps
-            .iter()
-            .map(|bitmap| {
-                (
-                    bitmap.placement.width as usize,
-                    bitmap.placement.height as usize,
-                )
-            })
-            .collect();
-        let max_dimension = self.device.limits().max_texture_dimension_2d.max(1) as usize;
-        for page in alpha_atlas_pages(&sizes, max_dimension) {
-            self.append_alpha_atlas_page(&page, bitmaps, viewport_w, viewport_h, output, draws);
-        }
-        Ok(())
-    }
-
-    /// Pack one page's bitmaps into one R8 atlas and add a draw per placement.
-    /// The caller guarantees that their widths add up to at most the device limit.
-    fn append_alpha_atlas_page(
-        &self,
-        page: &[usize],
-        bitmaps: &[crate::subtitle::SubtitleAlphaBitmap],
-        viewport_w: u32,
-        viewport_h: u32,
-        output: OutputDescription,
-        draws: &mut Vec<OverlayDraw>,
-    ) {
-        let atlas_width: usize = page
-            .iter()
-            .map(|index| bitmaps[*index].placement.width as usize)
-            .sum();
-        let atlas_height: usize = page
-            .iter()
-            .map(|index| bitmaps[*index].placement.height as usize)
-            .max()
-            .unwrap_or(0);
-        if atlas_width == 0 || atlas_height == 0 {
-            return;
-        }
-
-        let mut pixels = vec![0u8; atlas_width * atlas_height];
-        let mut cursor_x = 0usize;
-        let mut placements: Vec<(usize, usize)> = Vec::with_capacity(page.len());
-        for index in page {
-            let bitmap = &bitmaps[*index];
-            let bw = bitmap.placement.width as usize;
-            let bh = bitmap.placement.height as usize;
-            for row in 0..bh {
-                let src = row * bitmap.stride;
-                let dst = row * atlas_width + cursor_x;
-                pixels[dst..dst + bw].copy_from_slice(&bitmap.alpha[src..src + bw]);
-            }
-            placements.push((*index, cursor_x));
-            cursor_x += bw;
-        }
-
-        let atlas = self.create_plane_texture(
-            "erika-wgpu-overlay-atlas",
-            atlas_width as u32,
-            atlas_height as u32,
-            wgpu::TextureFormat::R8Unorm,
-            &pixels,
-            atlas_width as u32,
-        );
-        for (index, atlas_x) in placements {
-            let bitmap = &bitmaps[index];
-            let uniforms = OverlayUniforms::alpha_atlas(
-                bitmap.color_rgba,
-                bitmap.placement.x,
-                bitmap.placement.y,
-                bitmap.placement.width,
-                bitmap.placement.height,
-                atlas_x as u32,
-                atlas_width as u32,
-                atlas_height as u32,
-                viewport_w,
-                viewport_h,
-            )
-            .for_output(output);
-            draws.push(self.make_overlay_draw(&atlas, uniforms));
-        }
-    }
-
-    /// Create the bind group (uniform + texture + sampler) for one overlay quad,
-    /// retaining the texture and uniform buffer alongside it. The overlay pipeline
-    /// must be initialized.
-    fn make_overlay_draw(&self, texture: &wgpu::Texture, uniforms: OverlayUniforms) -> OverlayDraw {
-        let pipeline = self
-            .overlay_pipeline
-            .as_ref()
-            .expect("overlay pipeline initialized");
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let uniform = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("erika-wgpu-overlay-uniforms"),
-                contents: bytemuck::bytes_of(&uniforms),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("erika-wgpu-overlay-bind-group"),
-            layout: &pipeline.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &uniform,
-                        offset: 0,
-                        size: std::num::NonZeroU64::new(
-                            std::mem::size_of::<OverlayUniforms>() as u64
-                        ),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&pipeline.sampler),
-                },
-            ],
-        });
-        OverlayDraw {
-            bind_group,
-            dynamic_offset: 0,
-            _texture: texture.clone(),
-            _uniform: uniform,
-        }
-    }
-
     fn create_plane_texture(
         &self,
         label: &str,
@@ -3997,219 +3562,31 @@ impl WgpuRenderer {
         );
     }
 
-    fn ensure_video_pipeline(&mut self, format: wgpu::TextureFormat) {
-        // The render pipeline's color target format must match the render pass
-        // attachment, so rebuild if the target format changed (offscreen Rgba8Unorm
-        // vs the surface's format).
-        if self
-            .video_pipeline
-            .as_ref()
-            .is_some_and(|video| video.format == format)
-        {
-            return;
+    fn prepare_surface_draw(
+        &mut self,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        output: OutputDescription,
+        overlays: bool,
+    ) -> Result<()> {
+        self.ensure_video_pipeline(format)?;
+        let linear = output.color_space == OutputColorSpace::Bt2020Pq
+            && (overlays || self.post_process.is_enabled());
+        if linear {
+            let pipeline = self
+                .video_pipeline
+                .as_ref()
+                .ok_or_else(|| PlayerError::Renderer("video pipeline not initialized".into()))?;
+            hdr10::Scene::prepare(&mut self.hdr10_scene, &self.device, pipeline, width, height)
+                .map_err(|e| {
+                    PlayerError::Renderer(format!("HDR10 linear composition failed: {e}"))
+                })?;
         }
-        let shader = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("erika-wgpu-video-shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("wgpu_video.wgsl").into()),
-            });
-        let texture_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let bind_group_layout =
-            self.device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("erika-wgpu-video-bgl"),
-                    entries: &[
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Uniform,
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
-                        },
-                        texture_entry(1),
-                        texture_entry(2),
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 3,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 4,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                                view_dimension: wgpu::TextureViewDimension::D3,
-                                multisampled: false,
-                            },
-                            count: None,
-                        },
-                    ],
-                });
-        let layout = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("erika-wgpu-video-layout"),
-                bind_group_layouts: &[Some(&bind_group_layout)],
-                immediate_size: 0,
-            });
-        let pipeline = create_video_pipeline(
-            &self.device,
-            &shader,
-            format,
-            Some(&layout),
-            "erika_video_fragment",
-        );
-        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("erika-wgpu-video-sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-        self.video_pipeline = Some(VideoPipeline {
-            shader,
-            blit: std::sync::OnceLock::new(),
-            pipeline,
-            bind_group_layout,
-            sampler,
-            format,
-        });
-    }
-
-    fn ensure_overlay_pipeline(&mut self, format: wgpu::TextureFormat) {
-        self.ensure_danmaku_pipeline(format);
-        if self
-            .overlay_pipeline
-            .as_ref()
-            .is_some_and(|overlay| overlay.format == format)
-        {
-            return;
+        if overlays {
+            self.ensure_overlay_pipeline(if linear { hdr10::LINEAR } else { format })?;
         }
-        let shader = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("erika-wgpu-overlay-shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("wgpu_overlay.wgsl").into()),
-            });
-        let bind_group_layout =
-            self.device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("erika-wgpu-overlay-bgl"),
-                    entries: &[
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Uniform,
-                                has_dynamic_offset: true,
-                                min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
-                                    OverlayUniforms,
-                                >(
-                                )
-                                    as u64),
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 1,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                multisampled: false,
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 2,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                            count: None,
-                        },
-                    ],
-                });
-        let layout = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("erika-wgpu-overlay-layout"),
-                bind_group_layouts: &[Some(&bind_group_layout)],
-                immediate_size: 0,
-            });
-        let pipeline = self
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("erika-wgpu-overlay-pipeline"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("erika_overlay_vertex"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("erika_overlay_fragment"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        // Straight-alpha blending, matching the Metal overlay pipeline.
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::SrcAlpha,
-                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
-        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("erika-wgpu-overlay-sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-        self.overlay_pipeline = Some(OverlayPipeline {
-            pipeline,
-            bind_group_layout,
-            sampler,
-            format,
-        });
+        Ok(())
     }
 
     fn render_surface_clear(&mut self, color: WgpuClearColor) -> Result<()> {
@@ -4254,7 +3631,7 @@ impl WgpuRenderer {
         self.queue.submit(Some(encoder.finish()));
         frame.present();
         if reconfigure_after_present {
-            self.reconfigure_surface();
+            self.reconfigure_surface()?;
         }
         self.stats.rendered_frames += 1;
         Ok(())
@@ -4328,7 +3705,7 @@ impl WgpuRenderer {
                     let owned_window = unsafe { AndroidNativeWindow::acquire(raw_window) };
                     let window_handle =
                         wgpu::rwh::AndroidNdkWindowHandle::new(owned_window.as_non_null());
-                    android_window = Some(owned_window);
+                    android_window = owned_window;
                     wgpu::SurfaceTargetUnsafe::RawHandle {
                         raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Android(
                             wgpu::rwh::AndroidDisplayHandle::new(),
@@ -4363,8 +3740,31 @@ impl WgpuRenderer {
                 unsafe { self._instance.create_surface_unsafe(target) }.map_err(|error| {
                     PlayerError::Renderer(format!("wgpu surface creation failed: {error}"))
                 })?;
-            let caps = surface.get_capabilities(&self.adapter);
             let adapter_backend = self.adapter.get_info().backend;
+            #[cfg(target_os = "android")]
+            let eligibility = android_output::AutoOutput::eligible(
+                handle.output_capabilities,
+                adapter_backend,
+                !self.video_alpha_mode.has_alpha(),
+            );
+            #[cfg(target_os = "android")]
+            let hdr10_wsi = matches!(self.output_mode, OutputMode::Auto { .. })
+                && eligibility == OutputFallbackReason::None
+                && android_output::enable_hdr10(&surface);
+            let caps = surface.get_capabilities(&self.adapter);
+            #[cfg(target_os = "android")]
+            let android_auto = if matches!(self.output_mode, OutputMode::Auto { .. }) {
+                Some(
+                    android_output::AutoOutput::new(eligibility, hdr10_wsi, &caps.formats)
+                        .ok_or_else(|| {
+                            PlayerError::Renderer(
+                                "Android surface has no SDR fallback format".into(),
+                            )
+                        })?,
+                )
+            } else {
+                None
+            };
             #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
             let selection = select_wgpu_surface_output(
                 self.output_mode,
@@ -4382,6 +3782,17 @@ impl WgpuRenderer {
                 adapter_backend,
                 &caps.formats,
             );
+            #[cfg(target_os = "android")]
+            let selection = android_auto
+                .map(|auto| {
+                    let hdr = self
+                        .current_video
+                        .as_ref()
+                        .and_then(|v| v.source_color)
+                        .is_some_and(|s| s.is_hdr());
+                    auto.select(hdr)
+                })
+                .or(selection);
             let selection = selection.ok_or_else(|| {
                 PlayerError::Renderer(
                     "wgpu surface exposes no usable SDR presentation format".to_string(),
@@ -4426,7 +3837,7 @@ impl WgpuRenderer {
                     PlayerError::Renderer("wgpu surface exposes no alpha modes".to_string())
                 })?;
             let (width, height) = handle.metrics().physical_size();
-            let mut config = wgpu::SurfaceConfiguration {
+            let config = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format: selection.format,
                 width,
@@ -4436,7 +3847,6 @@ impl WgpuRenderer {
                 alpha_mode,
                 view_formats: vec![],
             };
-            surface.configure(&self.device, &config);
             let mut output = selection.output;
             if output.extended_linear && !cfg!(all(target_os = "linux", not(target_env = "ohos"))) {
                 output = OutputDescription::extended_linear(effective_extended_linear_headroom(
@@ -4445,103 +3855,42 @@ impl WgpuRenderer {
                     self.output_headroom,
                 ));
             }
-            let mut fallback_reason = selection.fallback_reason;
-            #[cfg(target_os = "android")]
-            let mut data_space_verification = None;
-            #[cfg(target_os = "android")]
-            let mut data_space_failure = false;
-            #[cfg(target_os = "android")]
-            if output.extended_linear {
-                let verification = android_window
-                    .as_ref()
-                    .expect("Android surface retains an ANativeWindow")
-                    .ensure_scrgb_linear_data_space();
-                match verification {
-                    Ok(verification) => data_space_verification = Some(verification),
-                    Err(error) => {
-                        data_space_failure = true;
-                        fallback_reason = match error.kind {
-                            AndroidDataSpaceErrorKind::ApiUnavailable => {
-                                OutputFallbackReason::NativeWindowDataSpaceApiUnavailable
-                            }
-                            AndroidDataSpaceErrorKind::VerificationFailed => {
-                                OutputFallbackReason::ScrgbDataSpaceVerificationFailed
-                            }
-                        };
-                        crate::trace::diagnostic(
-                            serde_json::json!({
-                                "event": "video_output_mode",
-                                "stage": "native_dataspace_verification_failed",
-                                "renderer": "wgpu",
-                                "requested": "extended_linear",
-                                "backend": format!("{adapter_backend:?}"),
-                                "surfaceFormat": format!("{:?}", config.format),
-                                "expectedDataSpace": "SCRGB_LINEAR",
-                                "reason": error.to_string(),
-                                "fallback": "sdr",
-                            })
-                            .to_string(),
-                        );
-                        config.format = selection.sdr_format;
-                        surface.configure(&self.device, &config);
-                        output = OutputDescription::sdr();
-                    }
-                }
-            }
-            #[cfg(target_os = "android")]
-            crate::trace::diagnostic(
-                serde_json::json!({
-                    "event": "video_output_mode",
-                    "stage": if output.extended_linear { "surface_active" } else { "surface_fallback" },
-                    "renderer": "wgpu",
-                    "requestedMode": format!("{:?}", self.output_mode),
-                    "activeEncoding": if output.extended_linear { "android_extended_linear_scrgb" } else { "sdr_srgb" },
-                    "backend": format!("{adapter_backend:?}"),
-                    "surfaceFormat": format!("{:?}", config.format),
-                    "colorSpace": output.color_space.label(),
-                    "surfaceFormatClass": output.surface_format.label(),
-                    "requestedHeadroom": self.output_mode.headroom(),
-                    "surfaceDesiredHeadroom": handle.output_capabilities.desired_headroom,
-                    "reportedHeadroom": self.output_headroom.headroom,
-                    "reportedHeadroomKnown": self.output_headroom.known,
-                    "effectiveContentHeadroom": output.target.edr_headroom,
-                    "surfaceExtendedLinearCapable": handle.output_capabilities.extended_linear,
-                    "surfaceDirectComposition": handle.output_capabilities.direct_composition,
-                    "availableFormats": caps.formats.iter().map(|format| format!("{format:?}")).collect::<Vec<_>>(),
-                    "dataSpaceBefore": data_space_verification.map(|value| value.before),
-                    "dataSpaceAfter": data_space_verification.map(|value| value.after),
-                    "dataSpaceCorrected": data_space_verification.is_some_and(|value| value.corrected),
-                    "fallback": fallback_reason != OutputFallbackReason::None,
-                    "reasonCode": fallback_reason as i32,
-                    "reason": fallback_reason.label(),
-                })
-                .to_string(),
-            );
-            Ok(AttachedSurface {
+            let mut attached = AttachedSurface {
                 surface,
                 config,
-                sdr_format: selection.sdr_format,
                 output,
-                fallback_reason,
-                #[cfg(target_os = "android")]
-                data_space_failure,
-                #[cfg(not(target_os = "android"))]
+                fallback_reason: selection.fallback_reason,
                 data_space_failure: false,
-                #[cfg(target_os = "android")]
-                native_data_space: data_space_verification.map_or(-1, |value| value.after),
-                #[cfg(not(target_os = "android"))]
                 native_data_space: -1,
                 handle,
                 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
                 formats: caps.formats,
                 #[cfg(target_os = "android")]
-                _android_window: android_window,
-            })
+                android: android_output::AndroidSurface {
+                    window: android_window,
+                    auto: android_auto,
+                    sdr_format: selection.sdr_format,
+                    backend: adapter_backend,
+                    formats: caps.formats,
+                    requested_mode: self.output_mode,
+                    headroom: self.output_headroom,
+                    configured: false,
+                    metadata: Default::default(),
+                },
+            };
+            configure_attached_surface(&self.device, &mut attached, "attach_surface")?;
+            Ok(attached)
         }
     }
 
     fn acquire_surface_frame(&mut self) -> Result<SurfaceFrame> {
-        for recovery_attempt in 0..2 {
+        // A failed HDR configure may have already replaced the old swapchain.
+        // Re-establish the last verified signal before any further acquisition.
+        #[cfg(target_os = "android")]
+        if self.surface.as_ref().is_some_and(|s| !s.android.configured) {
+            self.reconfigure_surface()?;
+        }
+        for _recovery_attempt in 0..2 {
             let status = self
                 .surface
                 .as_ref()
@@ -4571,13 +3920,13 @@ impl WgpuRenderer {
                             "event": "android_gpu_recovery",
                             "stage": "surface_outdated",
                             "backendCandidate": self.android_backend_candidate_label(),
-                            "surfaceRecoveryAttempt": recovery_attempt + 1,
+                            "surfaceRecoveryAttempt": _recovery_attempt + 1,
                             "surfaceRecoveryAttemptLimit": 2,
                             "action": "reconfigure_surface_on_current_device",
                         })
                         .to_string(),
                     );
-                    self.reconfigure_surface();
+                    self.reconfigure_surface()?;
                 }
                 wgpu::CurrentSurfaceTexture::Lost => {
                     #[cfg(target_os = "android")]
@@ -4586,7 +3935,7 @@ impl WgpuRenderer {
                             "event": "android_gpu_recovery",
                             "stage": "surface_lost",
                             "backendCandidate": self.android_backend_candidate_label(),
-                            "surfaceRecoveryAttempt": recovery_attempt + 1,
+                            "surfaceRecoveryAttempt": _recovery_attempt + 1,
                             "surfaceRecoveryAttemptLimit": 2,
                             "action": "recreate_surface_on_current_device",
                         })
@@ -4601,7 +3950,7 @@ impl WgpuRenderer {
                             "event": "android_gpu_recovery",
                             "stage": "surface_validation_failed",
                             "backendCandidate": self.android_backend_candidate_label(),
-                            "surfaceRecoveryAttempt": recovery_attempt + 1,
+                            "surfaceRecoveryAttempt": _recovery_attempt + 1,
                             "surfaceRecoveryAttemptLimit": 2,
                             "action": "escalate_to_renderer_rebuild",
                         })
@@ -4643,36 +3992,29 @@ impl WgpuRenderer {
         Ok(())
     }
 
-    fn reconfigure_surface(&mut self) {
-        let output_state = {
-            let Some(attached) = self.surface.as_mut() else {
-                return;
-            };
-            let new_fallback =
-                configure_attached_surface(&self.device, attached, "reconfigure_surface");
-            (attached.output_state(), new_fallback)
+    fn reconfigure_surface(&mut self) -> Result<()> {
+        let Some(attached) = self.surface.as_mut() else {
+            return Ok(());
         };
-        self.observe_attached_output(output_state.0, output_state.1);
+        let new_fallback =
+            configure_attached_surface(&self.device, attached, "reconfigure_surface")?;
+        let state = attached.output_state();
+        self.observe_attached_output(state, new_fallback);
+        Ok(())
     }
 
-    fn configure_surface(&mut self, width: u32, height: u32) {
-        let (surface_width, surface_height, output_state, new_fallback) = {
-            let Some(attached) = self.surface.as_mut() else {
-                return;
-            };
-            attached.config.width = width.max(1);
-            attached.config.height = height.max(1);
-            let new_fallback = configure_attached_surface(&self.device, attached, "resize_surface");
-            (
-                attached.config.width,
-                attached.config.height,
-                attached.output_state(),
-                new_fallback,
-            )
+    fn configure_surface(&mut self, width: u32, height: u32) -> Result<()> {
+        let Some(attached) = self.surface.as_mut() else {
+            return Ok(());
         };
-        self.stats.surface_width = surface_width;
-        self.stats.surface_height = surface_height;
-        self.observe_attached_output(output_state, new_fallback);
+        attached.config.width = width.max(1);
+        attached.config.height = height.max(1);
+        let new_fallback = configure_attached_surface(&self.device, attached, "resize_surface")?;
+        self.stats.surface_width = attached.config.width;
+        self.stats.surface_height = attached.config.height;
+        let state = attached.output_state();
+        self.observe_attached_output(state, new_fallback);
+        Ok(())
     }
 }
 
@@ -4735,58 +4077,20 @@ fn linux_surface_target(handle: WgpuSurfaceHandle) -> Result<wgpu::SurfaceTarget
     })
 }
 
+#[cfg(target_os = "android")]
+use android_output::configure as configure_attached_surface;
+
+#[cfg(not(target_os = "android"))]
 fn configure_attached_surface(
     device: &wgpu::Device,
     attached: &mut AttachedSurface,
     operation: &'static str,
-) -> bool {
-    attached.surface.configure(device, &attached.config);
-    #[cfg(target_os = "android")]
-    if attached.output.extended_linear {
-        match attached
-            ._android_window
-            .as_ref()
-            .expect("Android surface retains an ANativeWindow")
-            .ensure_scrgb_linear_data_space()
-        {
-            Ok(verification) => attached.native_data_space = verification.after,
-            Err(error) => {
-                let fallback_reason = match error.kind {
-                    AndroidDataSpaceErrorKind::ApiUnavailable => {
-                        OutputFallbackReason::NativeWindowDataSpaceApiUnavailable
-                    }
-                    AndroidDataSpaceErrorKind::VerificationFailed => {
-                        OutputFallbackReason::ScrgbDataSpaceVerificationFailed
-                    }
-                };
-                crate::trace::diagnostic(
-                    serde_json::json!({
-                        "event": "video_output_mode",
-                        "stage": "native_dataspace_revalidation_failed",
-                        "renderer": "wgpu",
-                        "operation": operation,
-                        "surfaceFormat": format!("{:?}", attached.config.format),
-                        "expectedDataSpace": "SCRGB_LINEAR",
-                        "reason": error.to_string(),
-                        "reasonCode": fallback_reason as i32,
-                        "reasonLabel": fallback_reason.label(),
-                        "fallback": "sdr",
-                    })
-                    .to_string(),
-                );
-                attached.config.format = attached.sdr_format;
-                attached.output = OutputDescription::sdr();
-                attached.fallback_reason = fallback_reason;
-                attached.data_space_failure = true;
-                attached.native_data_space = -1;
-                attached.surface.configure(device, &attached.config);
-                return true;
-            }
-        }
-    }
-    #[cfg(not(target_os = "android"))]
-    let _ = operation;
-    false
+) -> Result<bool> {
+    try_device_operation(device, || {
+        attached.surface.configure(device, &attached.config)
+    })
+    .map_err(|error| PlayerError::Renderer(format!("wgpu {operation} failed: {error}")))?;
+    Ok(false)
 }
 
 type PresentationViewport = PresentationRect;
@@ -4801,27 +4105,34 @@ fn aspect_fit_viewport(
         .presentation_rect()
 }
 
-#[cfg(target_os = "android")]
-fn android_wgpu_drop_poll_type() -> wgpu::PollType {
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+fn mobile_wgpu_drop_poll_type() -> wgpu::PollType {
     wgpu::PollType::Wait {
         submission_index: None,
-        timeout: Some(ANDROID_WGPU_DROP_POLL_TIMEOUT),
+        timeout: Some(MOBILE_WGPU_DROP_POLL_TIMEOUT),
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 impl Drop for WgpuRenderer {
     fn drop(&mut self) {
-        if let Err(error) = self.device.poll(android_wgpu_drop_poll_type()) {
+        // A final poll releases native frame owners even when playback ends
+        // before the next upload. Keep the existing OpenHarmony GLES path
+        // independent of Vulkan submission retirement.
+        #[cfg(target_env = "ohos")]
+        if self.vulkan_video.is_none() {
+            return;
+        }
+        if let Err(error) = self.device.poll(mobile_wgpu_drop_poll_type()) {
             let timeout = matches!(&error, wgpu::PollError::Timeout);
             crate::trace::diagnostic(
                 serde_json::json!({
                     "event": "wgpu_renderer",
                     "stage": if timeout { "drop_poll_timeout" } else { "drop_poll_error" },
                     "errorKind": if timeout { "timeout" } else { "poll_error" },
-                    "timeoutMs": ANDROID_WGPU_DROP_POLL_TIMEOUT.as_millis() as u64,
+                    "timeoutMs": MOBILE_WGPU_DROP_POLL_TIMEOUT.as_millis() as u64,
                     "message": error.to_string(),
-                    "reason": "Android renderer teardown uses a bounded GPU wait so lifecycle destruction cannot block indefinitely",
+                    "reason": "Mobile renderer teardown uses a bounded wait to retire GPU resources",
                 })
                 .to_string(),
             );
@@ -4830,6 +4141,11 @@ impl Drop for WgpuRenderer {
 }
 
 impl RendererBackend for WgpuRenderer {
+    fn set_subtitle_layout(&mut self, layout: crate::core::SubtitleLayout) -> Result<()> {
+        self.subtitle_layout = layout;
+        Ok(())
+    }
+
     fn attach_surface(&mut self, surface: PlatformSurface) -> Result<()> {
         #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         if let PlatformSurface::FlutterTexture(handle) = surface {
@@ -4874,7 +4190,15 @@ impl RendererBackend for WgpuRenderer {
     }
 
     fn detach_surface(&mut self) -> Result<()> {
+        self.software_scaler.clear();
         self.tone_map_cache = ToneMapCache::default();
+        self.tone_lut.clear();
+        self.gamut_lut.cancel_pending();
+        self.subtitles.clear();
+        self.danmaku_atlas_cache = None;
+        self.danmaku_resources = None;
+        self.danmaku_picture_cache = None;
+        self.hdr10_scene = None;
         self.flutter_metrics = None;
         self.flutter_frame = None;
         // Release native window references even when headless device recovery
@@ -4908,7 +4232,7 @@ impl RendererBackend for WgpuRenderer {
             .physical_size();
         let (surface_width, surface_height) = metrics.physical_size();
         if current_size != (surface_width, surface_height) {
-            self.configure_surface(surface_width, surface_height);
+            self.configure_surface(surface_width, surface_height)?;
         }
         if let Some(attached) = self.surface.as_mut() {
             attached.handle.resize(metrics);
@@ -4931,6 +4255,8 @@ impl RendererBackend for WgpuRenderer {
     fn upload_player_frame(&mut self, frame: &PlayerVideoFrame) -> Result<()> {
         #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         self.update_linux_output_for_source(source_color_for_player_frame(frame).is_hdr())?;
+        #[cfg(target_os = "android")]
+        self.update_android_output_for_source(source_color_for_player_frame(frame).is_hdr())?;
         #[cfg(target_os = "android")]
         if frame.decode_backend == DecoderBackend::MediaCodec && frame.frame.is_mediacodec() {
             return self.upload_android_mediacodec_frame(frame);
@@ -4978,53 +4304,7 @@ impl RendererBackend for WgpuRenderer {
         } else {
             None
         };
-        let planes = downloaded
-            .as_ref()
-            .and_then(|value| value.to_planar_frame())
-            .or_else(|| frame.frame.to_planar_frame());
-        let planar = if let Some(planar) = planes {
-            match frame.decode_backend {
-                DecoderBackend::Software => self.stats.software_video_frames += 1,
-                DecoderBackend::VideoToolbox
-                | DecoderBackend::D3d11va
-                | DecoderBackend::Cuda
-                | DecoderBackend::Vaapi
-                | DecoderBackend::MediaCodec
-                | DecoderBackend::AvCodec => {
-                    self.stats.hardware_video_frames += 1;
-                    self.stats.cpu_video_frame_fallbacks += 1;
-                    if !self.cpu_video_frame_fallback_reported {
-                        self.cpu_video_frame_fallback_reported = true;
-                        crate::trace::diagnostic(
-                            serde_json::json!({
-                                "event": "video_frame_import",
-                                "stage": "cpu_upload_fallback",
-                                "decodeBackend": frame.decode_backend.as_str(),
-                                "pixelFormat": frame.frame.pixel_format(),
-                                "lineSizes": frame.frame.line_sizes(),
-                                "fallbackCount": self.stats.cpu_video_frame_fallbacks,
-                                "reason": "hardware decoder produced CPU-readable planes; wgpu uploaded those planes because native zero-copy interop was unavailable",
-                            })
-                            .to_string(),
-                        );
-                    }
-                }
-            }
-            planar
-        } else if hardware_frame {
-            self.stats.hardware_video_frames += 1;
-            return Err(PlayerError::Renderer(
-                "wgpu: hardware video frames require zero-copy native interop; use software decode or a native hardware renderer".to_string(),
-            ));
-        } else {
-            return Err(PlayerError::Renderer(
-                "wgpu: frame is not software 4:2:0 8-bit/10-bit".to_string(),
-            ));
-        };
-        let is_p010 = matches!(planar.format, PlanarPixelFormat::P010);
-        let source_color = source_color_for_player_frame(frame);
-        let uniforms = self.video_uniforms_for_frame(frame, is_p010);
-        self.upload_planar_with_context(planar, uniforms, Some(source_color))
+        self.upload_software_video(frame, downloaded.as_ref(), hardware_frame)
     }
 
     fn clear_current_frame(&mut self) -> Result<()> {
@@ -5032,11 +4312,20 @@ impl RendererBackend for WgpuRenderer {
         self.current_video_visible = false;
         self.current_video = None;
         self.tone_map_cache = ToneMapCache::default();
-        self.planar_upload_pool.clear();
+        self.tone_lut.clear();
+        self.gamut_lut.cancel_pending();
+        self.subtitles.clear();
+        self.danmaku_atlas_cache = None;
+        self.danmaku_resources = None;
+        self.danmaku_picture_cache = None;
+        self.hdr10_scene = None;
+        self.release_software_uploads();
+        #[cfg(target_os = "android")]
+        self.update_android_output_for_source(false)?;
         #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
             self.linux_frame = None;
-            self.linux_hardware_frame = None;
+            self.linux_decoded_frame = None;
             self.linux_import_failure = None;
         }
         if self.surface.is_some() {
@@ -5060,99 +4349,33 @@ impl RendererBackend for WgpuRenderer {
     }
 
     fn render_current_frame(&mut self, context: RenderFrameContext<'_>) -> Result<bool> {
-        if let Some(metrics) = self.flutter_metrics {
-            let (width, height) = metrics.physical_size();
-            let danmaku = context.danmaku.filter(|plan| {
-                plan.generation == context.generation
-                    && plan.viewport.width == width
-                    && plan.viewport.height == height
-            });
-            if let Some(readback) =
-                self.render_current_offscreen_sized(width, height, context.overlay, danmaku)?
-            {
-                self.flutter_frame = Some(crate::core::RendererFrameCapture {
-                    width,
-                    height,
-                    rgba: readback.rgba,
-                });
-                return Ok(true);
-            }
-            return Ok(false);
-        }
-        #[cfg(target_env = "ohos")]
-        if let Some(interop) = &self.ohos_gles {
-            interop.drain_discarded_frames().map_err(|error| {
-                PlayerError::Renderer(format!(
-                    "stage=ohos_native_image_drain_discarded reason={error}"
-                ))
-            })?;
-        }
-        if !self.current_video_visible || self.current_video.is_none() {
-            return Ok(false);
-        }
-        if self.surface.is_none() {
-            // No surface to present to (e.g. ticked before attach); the presenter
-            // falls back to a test frame.
-            return Ok(false);
-        }
-        let danmaku = context.danmaku.filter(|plan| {
-            plan.generation == context.generation
-                && (context.output_width == 0 || plan.viewport.width == context.output_width)
-                && (context.output_height == 0 || plan.viewport.height == context.output_height)
-        });
-        let SurfaceFrame::Texture {
-            texture: frame,
-            reconfigure_after_present,
-        } = self.acquire_surface_frame()?
-        else {
-            // A timeout or occlusion skips this tick but the current video frame
-            // remains valid; report it handled so the presenter does not clear it.
-            return Ok(true);
-        };
-        let (format, target_width, target_height, output) = {
-            let attached = self.surface.as_ref().expect("surface present");
-            (
-                attached.config.format,
-                attached.config.width,
-                attached.config.height,
-                attached.output,
-            )
-        };
-        self.ensure_video_pipeline(format);
-        if context.overlay.is_some_and(overlay_has_planes)
-            || danmaku.is_some_and(|plan| !plan.is_empty())
-        {
-            self.ensure_overlay_pipeline(format);
-        }
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let danmaku_draws = self.draw_current_video(
-            &view,
-            target_width,
-            target_height,
-            context.overlay,
-            danmaku,
-            output,
-        )?;
-        frame.present();
-        if reconfigure_after_present {
-            self.reconfigure_surface();
-        }
-        self.stats.rendered_frames += 1;
-        if output.extended_linear {
-            self.output_status.extended_linear_frames =
-                self.output_status.extended_linear_frames.saturating_add(1);
-        }
-        if danmaku_draws > 0 {
-            self.stats.danmaku_passes += 1;
-            self.stats.danmaku_items += danmaku_draws as u64;
-        }
-        Ok(true)
+        self.render_with_subtitles(context, None)
+    }
+
+    fn prefers_shared_overlay(&self) -> bool {
+        true
+    }
+
+    fn render_current_frame_shared(
+        &mut self,
+        context: RenderFrameContext<'_>,
+        owner: &std::sync::Arc<OverlayFrame>,
+    ) -> Result<bool> {
+        self.render_with_subtitles(context, Some(owner))
     }
 
     fn take_flutter_frame(&mut self) -> Option<crate::core::RendererFrameCapture> {
-        self.flutter_frame.take()
+        self.flutter_frame.as_mut()?.take()
+    }
+
+    fn copy_flutter_frame(
+        &mut self,
+        destination: &mut [std::mem::MaybeUninit<u8>],
+    ) -> Result<Option<(u32, u32)>> {
+        match self.flutter_frame.as_mut() {
+            Some(target) => target.copy_to(destination),
+            None => Ok(None),
+        }
     }
 
     fn validate_export_texture_size(&mut self, width: u32, height: u32) -> Result<()> {
@@ -5274,11 +4497,11 @@ impl RendererBackend for WgpuRenderer {
                     driver_uuid: [0; 16],
                 }
             };
-            self.ensure_video_pipeline(OFFSCREEN_FORMAT);
+            self.ensure_video_pipeline(OFFSCREEN_FORMAT)?;
             if context.overlay.is_some_and(overlay_has_planes)
                 || context.danmaku.is_some_and(|plan| !plan.is_empty())
             {
-                self.ensure_overlay_pipeline(OFFSCREEN_FORMAT);
+                self.ensure_overlay_pipeline(OFFSCREEN_FORMAT)?;
             }
             let danmaku = context.danmaku.filter(|plan| {
                 plan.generation == context.generation
@@ -5290,7 +4513,7 @@ impl RendererBackend for WgpuRenderer {
                 &view,
                 width,
                 height,
-                context.overlay,
+                context.overlay.map(subtitles::Input::borrowed),
                 danmaku,
                 OutputDescription::sdr(),
             )?;
@@ -5364,11 +4587,11 @@ impl RendererBackend for WgpuRenderer {
             .expect("pool was just made")
             .source();
 
-        self.ensure_video_pipeline(OFFSCREEN_FORMAT);
+        self.ensure_video_pipeline(OFFSCREEN_FORMAT)?;
         if context.overlay.is_some_and(overlay_has_planes)
             || context.danmaku.is_some_and(|plan| !plan.is_empty())
         {
-            self.ensure_overlay_pipeline(OFFSCREEN_FORMAT);
+            self.ensure_overlay_pipeline(OFFSCREEN_FORMAT)?;
         }
         let danmaku = context.danmaku.filter(|plan| {
             plan.generation == context.generation
@@ -5380,7 +4603,7 @@ impl RendererBackend for WgpuRenderer {
             &view,
             width,
             height,
-            context.overlay,
+            context.overlay.map(subtitles::Input::borrowed),
             danmaku,
             OutputDescription::sdr(),
         )?;
@@ -5457,6 +4680,10 @@ impl RendererBackend for WgpuRenderer {
         }))
     }
 
+    fn resource_stats(&self) -> crate::core::RendererResourceStats {
+        self.tracked_resources()
+    }
+
     fn runtime_stats(&self) -> RendererRuntimeStats {
         let stats = self.stats();
         let upscaler = self.upscaler.stats();
@@ -5469,8 +4696,8 @@ impl RendererBackend for WgpuRenderer {
             prepared_overlay_subtitle_planes: 0,
             danmaku_passes: stats.danmaku_passes,
             danmaku_draw_items: stats.danmaku_items,
-            overlay_alpha_atlas_uploads: 0,
-            overlay_alpha_atlas_reuses: 0,
+            overlay_alpha_atlas_uploads: self.subtitles.uploads,
+            overlay_alpha_atlas_reuses: self.subtitles.reuses,
             last_danmaku_atlas_duration: Default::default(),
             last_danmaku_vertex_build_duration: Default::default(),
             last_danmaku_vertex_copy_duration: Default::default(),
@@ -5499,14 +4726,15 @@ impl RendererBackend for WgpuRenderer {
             shared_handle_video_frames: stats.shared_handle_video_frames,
             cpu_video_frame_fallbacks: stats.cpu_video_frame_fallbacks,
             hdr_source_frames: stats.hdr_source_frames,
-            hdr10_output_frames: 0,
+            hdr10_output_frames: self.hdr10.frames,
             sdr_tonemap_frames: stats.sdr_tonemap_frames,
             tonemap_passes: stats.tonemap_passes,
             tonemap_cache_hits: stats.tonemap_cache_hits,
-            hdr10_metadata_updates: 0,
-            hdr10_metadata_failures: 0,
-            hdr10_output_failures: 0,
-            hdr10_output_active: false,
+            hdr10_metadata_updates: self.hdr10.metadata_updates,
+            hdr10_metadata_failures: self.hdr10.metadata_failures,
+            hdr10_output_failures: self.hdr10.failures,
+            hdr10_output_active: self.output_status.active_encoding
+                == ActiveOutputEncoding::Hdr10Pq,
         }
     }
 
@@ -5610,11 +4838,11 @@ impl RendererBackend for WgpuRenderer {
     fn supports_mediacodec_surface_frames(&self) -> bool {
         #[cfg(target_os = "android")]
         {
-            return self.android_vulkan.is_some();
+            return self.vulkan_video.is_some();
         }
         #[cfg(target_env = "ohos")]
         {
-            return (self.ohos_vulkan.is_some() && self.ohos_native_buffer_surface.is_some())
+            return (self.vulkan_video.is_some() && self.ohos_native_buffer_surface.is_some())
                 || self.ohos_gles.is_some();
         }
         #[cfg(not(any(target_os = "android", target_env = "ohos")))]
@@ -5907,6 +5135,9 @@ impl AndroidRecoveringWgpuRenderer {
             &mut self.retired_output_status,
             self.active.output_status(),
         );
+        let mut replacement = replacement;
+        replacement.subtitle_layout = self.active.subtitle_layout;
+        replacement.output_mode_switches = self.active.output_mode_switches;
         self.active = replacement;
         self.active
             .set_custom_upscaler_model(self.custom_upscaler_model.clone());
@@ -6060,6 +5291,10 @@ impl AndroidRecoveringWgpuRenderer {
 
 #[cfg(target_os = "android")]
 impl RendererBackend for AndroidRecoveringWgpuRenderer {
+    fn set_subtitle_layout(&mut self, layout: crate::core::SubtitleLayout) -> Result<()> {
+        self.active.set_subtitle_layout(layout)
+    }
+
     fn attach_surface(&mut self, surface: PlatformSurface) -> Result<()> {
         let PlatformSurface::Wgpu(handle) = surface else {
             return Err(PlayerError::Renderer(
@@ -6123,7 +5358,7 @@ impl RendererBackend for AndroidRecoveringWgpuRenderer {
             AndroidWgpuRecoveryPolicy::DeviceFailureOnly,
             |renderer| renderer.upload_player_frame(frame),
         )?;
-        self.current_frame = match retain_player_video_frame(frame) {
+        self.current_frame = match retain_player_video_frame(frame, None) {
             Ok(frame) => Some(frame),
             Err(error) => {
                 crate::trace::diagnostic(
@@ -6182,6 +5417,22 @@ impl RendererBackend for AndroidRecoveringWgpuRenderer {
         )
     }
 
+    fn prefers_shared_overlay(&self) -> bool {
+        true
+    }
+
+    fn render_current_frame_shared(
+        &mut self,
+        context: RenderFrameContext<'_>,
+        owner: &std::sync::Arc<OverlayFrame>,
+    ) -> Result<bool> {
+        self.execute_with_recovery(
+            "render_current_frame",
+            AndroidWgpuRecoveryPolicy::AnyRendererFailure,
+            |renderer| renderer.render_current_frame_shared(context, owner),
+        )
+    }
+
     fn capture_current_frame(
         &mut self,
         context: RenderFrameContext<'_>,
@@ -6193,6 +5444,10 @@ impl RendererBackend for AndroidRecoveringWgpuRenderer {
             AndroidWgpuRecoveryPolicy::AnyRendererFailure,
             |renderer| renderer.capture_current_frame(context, width, height),
         )
+    }
+
+    fn resource_stats(&self) -> crate::core::RendererResourceStats {
+        self.active.resource_stats()
     }
 
     fn runtime_stats(&self) -> RendererRuntimeStats {
@@ -6248,14 +5503,29 @@ impl RendererBackend for AndroidRecoveringWgpuRenderer {
     }
 }
 
-#[cfg(target_os = "android")]
-fn retain_player_video_frame(frame: &PlayerVideoFrame) -> Result<PlayerVideoFrame> {
+#[cfg(any(
+    target_os = "android",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+fn retain_player_video_frame(
+    frame: &PlayerVideoFrame,
+    downloaded: Option<&crate::ffmpeg::Frame>,
+) -> Result<PlayerVideoFrame> {
+    // Retain a CPU transfer instead of pinning the decoder surface after a
+    // hardware import fallback. On Android keep the prepared AHardwareBuffer.
+    let payload = match downloaded {
+        Some(cpu) => cpu
+            .try_clone_ref()
+            .map(crate::renderer::VideoFramePayload::Decoded),
+        None => frame.frame.try_clone_ref(),
+    }
+    .map_err(|error| {
+        PlayerError::Renderer(format!(
+            "failed to retain the current frame for GPU recovery: {error}"
+        ))
+    })?;
     Ok(PlayerVideoFrame {
-        frame: frame.frame.try_clone_ref().map_err(|error| {
-            PlayerError::Renderer(format!(
-                "failed to retain current frame for Android GPU recovery: {error}"
-            ))
-        })?,
+        frame: payload,
         decode_backend: frame.decode_backend,
         pts: frame.pts,
         media_time: frame.media_time,
@@ -6389,71 +5659,9 @@ fn add_retired_renderer_stats(target: &mut RendererRuntimeStats, retired: Render
         .saturating_add(retired.hdr10_output_failures);
 }
 
-/// Split a frame's bitmaps, given as `(width, height)`, into atlas pages: consecutive
-/// bitmaps whose widths add up to at most `max_dimension`, in their draw order, so the
-/// overlay keeps painting them in the order libass laid them out. An empty bitmap has
-/// nothing to draw; one wider or taller than a whole page is dropped — libass clips
-/// bitmaps to the frame, so that cannot happen in practice, and losing one line beats
-/// panicking the engine thread.
-fn alpha_atlas_pages(sizes: &[(usize, usize)], max_dimension: usize) -> Vec<Vec<usize>> {
-    let max_dimension = max_dimension.max(1);
-    let mut pages: Vec<Vec<usize>> = Vec::new();
-    let mut page: Vec<usize> = Vec::new();
-    let mut page_width = 0usize;
-    for (index, (width, height)) in sizes.iter().copied().enumerate() {
-        if width == 0 || height == 0 || width > max_dimension || height > max_dimension {
-            continue;
-        }
-        if !page.is_empty() && page_width + width > max_dimension {
-            pages.push(std::mem::take(&mut page));
-            page_width = 0;
-        }
-        page.push(index);
-        page_width += width;
-    }
-    if !page.is_empty() {
-        pages.push(page);
-    }
-    pages
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Pages keep libass order (it is the stacking order), skip empty bitmaps and
-    /// drop any bitmap that alone exceeds the limit in either dimension.
-    #[test]
-    fn alpha_atlas_pages_split_at_the_device_limit() {
-        // Three 6000-wide bitmaps under a 16384 limit: two share a page, the third
-        // starts the next one.
-        assert_eq!(
-            alpha_atlas_pages(&[(6000, 80), (6000, 80), (6000, 80)], 16_384),
-            vec![vec![0, 1], vec![2]]
-        );
-        // Everything that fits stays on one page.
-        assert_eq!(
-            alpha_atlas_pages(&[(1000, 80), (2000, 80)], 16_384),
-            vec![vec![0, 1]]
-        );
-        // Empty bitmaps take no space; oversized ones, wide or tall, are dropped.
-        assert_eq!(
-            alpha_atlas_pages(
-                &[
-                    (0, 80),
-                    (1000, 80),
-                    (20_000, 80),
-                    (500, 0),
-                    (500, 20_000),
-                    (2000, 80),
-                ],
-                16_384
-            ),
-            vec![vec![1, 5]]
-        );
-        // An empty frame has no pages.
-        assert!(alpha_atlas_pages(&[], 16_384).is_empty());
-    }
 
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     #[test]
@@ -6507,24 +5715,27 @@ mod tests {
         assert!(!gl.output.extended_linear);
     }
 
-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     #[test]
-    fn linux_hardware_requirement_rejects_cpu_and_warp_adapters() {
-        assert!(linux_adapter_is_hardware(
+    fn hardware_optimizations_exclude_cpu_and_software_adapters() {
+        assert!(adapter_is_hardware(
             wgpu::DeviceType::Other,
             "D3D12 (NVIDIA GeForce RTX 5070)"
         ));
-        assert!(!linux_adapter_is_hardware(
+        assert!(!adapter_is_hardware(
             wgpu::DeviceType::Cpu,
             "Software Device"
         ));
-        assert!(!linux_adapter_is_hardware(
+        assert!(!adapter_is_hardware(
             wgpu::DeviceType::Other,
             "D3D12 (Microsoft Basic Render Driver)"
         ));
-        assert!(!linux_adapter_is_hardware(
+        assert!(!adapter_is_hardware(
             wgpu::DeviceType::Other,
             "llvmpipe (LLVM 21)"
+        ));
+        assert!(!adapter_is_hardware(
+            wgpu::DeviceType::VirtualGpu,
+            "SwiftShader Device"
         ));
     }
 
@@ -6724,16 +5935,16 @@ mod tests {
         assert_eq!(current.tonemap_cache_hits, 6);
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     #[test]
-    fn android_renderer_drop_poll_is_bounded() {
-        match android_wgpu_drop_poll_type() {
+    fn mobile_renderer_drop_poll_is_bounded() {
+        match mobile_wgpu_drop_poll_type() {
             wgpu::PollType::Wait {
                 submission_index,
                 timeout,
             } => {
                 assert!(submission_index.is_none());
-                assert_eq!(timeout, Some(ANDROID_WGPU_DROP_POLL_TIMEOUT));
+                assert_eq!(timeout, Some(MOBILE_WGPU_DROP_POLL_TIMEOUT));
             }
             wgpu::PollType::Poll => panic!("renderer drop must perform one bounded wait"),
         }
@@ -6999,26 +6210,25 @@ mod tests {
         uniforms.source_transfer = 77;
         uniforms.nits = [1_000.0, 100.0, 203.0, 100.0];
 
-        let native = prepare_planar_upload(p010.clone(), uniforms, true);
+        let native = prepare_planar_upload((&p010).into(), uniforms, true);
         let mut expected_native_uniforms = uniforms;
         expected_native_uniforms.is_p010 = 1;
         assert_eq!(native.path, PlanarUploadPath::Native);
-        assert_eq!(native.frame, p010);
+        assert_eq!(native.frame, (&p010).into());
         assert_eq!(native.uniforms, expected_native_uniforms);
 
         let original_luma = p010.luma.as_ptr();
-        let fallback = prepare_planar_upload(p010.clone(), uniforms, false);
+        let fallback = prepare_planar_upload((&p010).into(), uniforms, false);
         let expected_fallback_uniforms = expected_native_uniforms.p010_byte_planes(true);
         assert_eq!(fallback.path, PlanarUploadPath::GpuP010Bytes);
-        assert_eq!(fallback.frame, p010);
+        assert_eq!(fallback.frame, (&p010).into());
         assert_eq!(fallback.uniforms, expected_fallback_uniforms);
-        let moved = prepare_planar_upload(p010, uniforms, false);
-        assert_eq!(moved.frame.luma.as_ptr(), original_luma);
+        assert_eq!(fallback.frame.luma.as_ptr(), original_luma);
 
-        let nv12 = fallback.frame.downconvert_p010_to_nv12().unwrap();
-        let native_nv12 = prepare_planar_upload(nv12.clone(), fallback.uniforms, false);
+        let nv12 = p010.downconvert_p010_to_nv12().unwrap();
+        let native_nv12 = prepare_planar_upload((&nv12).into(), expected_fallback_uniforms, false);
         assert_eq!(native_nv12.path, PlanarUploadPath::Native);
-        assert_eq!(native_nv12.frame, nv12);
+        assert_eq!(native_nv12.frame, (&nv12).into());
         assert_eq!(native_nv12.uniforms.is_p010, 0);
         assert!(!native_nv12.uniforms.has_p010_byte_planes());
     }
@@ -7268,12 +6478,36 @@ mod tests {
                 "danmaku", "black", "subtitle", "black", "black", "subtitle", "black", "danmaku",
             ]
         );
+        // A paused frame can change subtitle layout without another video upload
+        // or an atlas rebuild. Danmaku still paint above the subtitle layers.
+        renderer
+            .set_subtitle_layout(crate::core::SubtitleLayout::Output)
+            .unwrap();
+        let full = renderer
+            .render_current_offscreen_sized(8, 8, Some(&overlay), Some(&plan))
+            .unwrap()
+            .unwrap();
+        assert_eq!(full.pixel(4, 0), [0, 255, 0, 255]);
+        assert_eq!(full.pixel(4, 1), [255, 0, 0, 255]);
+        assert_eq!(full.pixel(4, 2), [0, 0, 0, 255]);
+        assert_eq!(full.pixel(4, 6), [255, 0, 0, 255]);
+        assert_eq!(full.pixel(4, 7), [0, 255, 0, 255]);
+        renderer
+            .set_subtitle_layout(crate::core::SubtitleLayout::Picture)
+            .unwrap();
+        let restored = renderer
+            .render_current_offscreen_sized(8, 8, Some(&overlay), Some(&plan))
+            .unwrap()
+            .unwrap();
+        assert_eq!(capture.rgba, restored.rgba);
+        assert_eq!(renderer.runtime_stats().overlay_alpha_atlas_uploads, 1);
+        assert_eq!(renderer.runtime_stats().overlay_alpha_atlas_reuses, 2);
     }
 
     #[test]
     fn wgpu_renderer_prepares_danmaku_glyph_atlas_draws_and_reuses_cache() {
         let mut renderer = WgpuRenderer::new().unwrap();
-        renderer.ensure_overlay_pipeline(OFFSCREEN_FORMAT);
+        renderer.ensure_overlay_pipeline(OFFSCREEN_FORMAT).unwrap();
         let atlas = DanmakuGlyphAtlas {
             width: 4,
             height: 4,
@@ -7365,7 +6599,16 @@ mod tests {
         // coordinate (libplacebo's `texel_scale`), or the zero-chroma texel at
         // the low end of the C axis crushes saturation.
         let source = include_str!("wgpu_video.wgsl");
-        assert!(source.contains("let lut_min = pq_code(uniforms.tone_map_extra.z);"));
+        let mut u = VideoUniforms::from_pipeline(&VideoRenderPipeline::sdr_default(), false, false);
+        u.gamut_lut_enabled = 1;
+        u.tone_map_extra[2] = 0.1;
+        shader_uniforms(&mut u);
+        assert_eq!(f32::from_bits(u._gamut_reserved0), pq_code_for_lut(0.1));
+        assert_eq!(
+            f32::from_bits(u._gamut_reserved1),
+            pq_code_for_lut(u.nits[1])
+        );
+        assert!(source.contains("let lut_min = uniforms.target_black_pq;"));
         assert!(source.contains("clamp((ipt.x - lut_min) / lut_range, 0.0, 1.0)"));
         assert!(source.contains("pos.y * (31.0 / 32.0) + 0.5 / 32.0"));
         assert!(source.contains("pos.x * (47.0 / 48.0) + 0.5 / 48.0"));
@@ -7573,7 +6816,7 @@ mod tests {
                 let imported = interop.import_wsl_copy(&frame).unwrap();
                 let [luma, chroma] = imported.planes.clone();
                 renderer.current_video = Some(UploadedVideoFrame {
-                    textures: UploadedVideoTextures::Planar { luma, chroma },
+                    textures: UploadedVideoTextures::imported_planes(luma, chroma),
                     width: frame.width(),
                     height: frame.height(),
                     uniforms,
@@ -7647,7 +6890,7 @@ mod tests {
             let (direct, producer) = interop.direct_fixture(p010);
             let [luma, chroma] = direct.planes.clone();
             renderer.current_video = Some(UploadedVideoFrame {
-                textures: UploadedVideoTextures::Planar { luma, chroma },
+                textures: UploadedVideoTextures::imported_planes(luma, chroma),
                 width: 16,
                 height: 8,
                 uniforms,
@@ -7676,7 +6919,7 @@ mod tests {
         let (direct, producer) = interop.direct_fixture(false);
         let [luma, chroma] = direct.planes.clone();
         renderer.current_video = Some(UploadedVideoFrame {
-            textures: UploadedVideoTextures::Planar { luma, chroma },
+            textures: UploadedVideoTextures::imported_planes(luma, chroma),
             width: 16,
             height: 8,
             uniforms: VideoUniforms::from_pipeline(
@@ -7884,7 +7127,7 @@ mod tests {
                     texture.size(),
                 );
                 renderer.current_video = Some(UploadedVideoFrame {
-                    textures: UploadedVideoTextures::Rgb { texture },
+                    textures: UploadedVideoTextures::rgb(texture),
                     width: 4,
                     height: 4,
                     uniforms: uniforms.rgb_texture_input(),
@@ -8094,9 +7337,9 @@ mod tests {
         let UploadedVideoTextures::Planar { luma, chroma } = &video.textures else {
             panic!()
         };
-        let original_textures = (luma.clone(), chroma.clone());
-        assert_eq!(luma.format(), wgpu::TextureFormat::Rg8Unorm);
-        assert_eq!(chroma.format(), wgpu::TextureFormat::Rgba8Unorm);
+        let original_views = (luma.clone(), chroma.clone());
+        assert_eq!(luma.texture().format(), wgpu::TextureFormat::Rg8Unorm);
+        assert_eq!(chroma.texture().format(), wgpu::TextureFormat::Rgba8Unorm);
         let readback = renderer.render_current_offscreen(None).unwrap().unwrap();
         for (i, code) in codes.iter().enumerate() {
             let expected = ((*code as f32 - 64.0) / 876.0 * 255.0).round() as u8;
@@ -8122,8 +7365,8 @@ mod tests {
         let UploadedVideoTextures::Planar { luma, chroma } = &video.textures else {
             panic!()
         };
-        assert_eq!(luma, &original_textures.0);
-        assert_eq!(chroma, &original_textures.1);
+        assert_eq!(luma, &original_views.0);
+        assert_eq!(chroma, &original_views.1);
         let next_readback = renderer.render_current_offscreen(None).unwrap().unwrap();
         assert!(next_readback.pixel(0, 0)[0] >= 254);
         assert_eq!(readback.pixel(0, 0)[0], 0);
@@ -8206,7 +7449,12 @@ mod tests {
                 );
                 let uniforms =
                     VideoUniforms::from_pipeline(&pipeline, true, false).packed_alpha_right(alpha);
-                renderer.supports_16bit_norm = true;
+                // Warm the same gamut mapping on both sides. Otherwise a
+                // shared LUT from an earlier test can be ready for just one
+                // draw, measuring the gamut transition instead of sampling.
+                if uniforms.gamut_lut_enabled != 0 {
+                    renderer.wait_for_gamut_lut(&uniforms);
+                }
                 renderer
                     .upload_planar_with_context(frame.clone(), uniforms, Some(source))
                     .unwrap();
@@ -8214,10 +7462,13 @@ mod tests {
                     .render_current_offscreen_sized(12, 12, None, None)
                     .unwrap()
                     .unwrap();
+                // Change only the uploaded planes. Restore the actual
+                // adapter feature before choosing the gamut texture format.
                 renderer.supports_16bit_norm = false;
                 renderer
                     .upload_planar_with_context(frame.clone(), uniforms, Some(source))
                     .unwrap();
+                renderer.supports_16bit_norm = true;
                 let actual = renderer
                     .render_current_offscreen_sized(12, 12, None, None)
                     .unwrap()

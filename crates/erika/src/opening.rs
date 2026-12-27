@@ -267,7 +267,7 @@ mod tests {
     const TEST_COOKIE_HEADER: &str = "session=opening-cookie";
 
     fn playback_fixture_path() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/playback/playback-fixture.mkv")
+        crate::test_manifest_dir().join("testdata/playback/playback-fixture.mkv")
     }
 
     fn read_http_head(stream: &TcpStream) -> Option<String> {

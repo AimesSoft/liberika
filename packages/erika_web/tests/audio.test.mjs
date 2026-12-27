@@ -110,6 +110,18 @@ test("web Player aligns mute/volume, subtitle delay and clearDanmaku", async t =
   const audio = new AudioSession({ context, gestures });
   const player = new Player({}, 0.6, audio);
 
+  await player.setRate(1.5);
+  assert.equal(player.rate, 1.5);
+  assert.deepEqual(posted, [], "setting the rate before open needs no seek");
+  player.info = { duration: 20 };
+  const generation = player.generation;
+  await player.setRate(1.5);
+  assert.deepEqual(posted, [], "reapplying the same rate preserves both decoders");
+  assert.equal(player.generation, generation);
+  await player.setRate(1);
+  assert.deepEqual(posted.splice(0).map((x) => x.type), ["setRate", "seek"]);
+  await assert.rejects(() => player.setRate(0));
+
   assert.deepEqual(player.getVolume(), { volume: 0.6, muted: false });
   assert.equal(player.gain.gain.value, 0.6);
   player.setMuted(true);
@@ -130,6 +142,11 @@ test("web Player aligns mute/volume, subtitle delay and clearDanmaku", async t =
   assert.equal(player.getSubtitleDelay(), 600);
   assert.throws(() => player.setSubtitleDelay(NaN));
   await player.configureSubtitles({ scale: 1.5, delay: 0.5 });
+  assert.equal(player.getSubtitleDelay(), 0.5);
+  await player.setSubtitleLayout("output");
+  assert.equal(posted.at(-1).type, "subtitleOptions");
+  assert.equal(posted.at(-1).layout, "output");
+  assert.throws(() => player.configureSubtitles({ layout: "unknown", delay: 3 }));
   assert.equal(player.getSubtitleDelay(), 0.5);
 
   await player.clearDanmaku();
@@ -254,4 +271,41 @@ test("chained underrun shifts audio anchor instead of drifting", async t => {
   player.scheduleAudio(block(1248));
   assert.equal(started[2].when, context.currentTime);
   await player.destroy();
+});
+
+test("video-only time follows frame availability between diagnostics, ignoring stale ticks", () => {
+  const player = Object.assign(Object.create(Player.prototype), {
+    context: { currentTime: 0 }, sources: new Set(), rate: 4, generation: 12,
+    playing: true, info: { duration: 60, audioTrack: null },
+  });
+  player.resetClock(10);
+  player.stats = { videoBufferedUntil: 10.1 };
+  player.context.currentTime = player.audioAnchor + 0.125;
+  assert.equal(player.currentTime, 10.1);
+  player.tickInFlight = true;
+  player.message({ type: "ticked", generation: 11, videoBufferedUntil: 50 });
+  assert.equal(player.tickInFlight, false);
+  assert.equal(player.currentTime, 10.1);
+  player.message({ type: "ticked", generation: 12, videoBufferedUntil: 10.25 });
+  assert.equal(player.currentTime, 10.25);
+  player.message({ type: "ticked", generation: 12, videoBufferedUntil: 10.9 });
+  assert.equal(player.currentTime, 10.5);
+  player.resetClock(0);
+  player.generation++;
+  player.context.currentTime = player.audioAnchor + 0.5;
+  assert.equal(player.currentTime, 0);
+});
+
+test("video-only playback interpolates the same output clock between device updates", () => {
+  const player = Object.assign(Object.create(Player.prototype), {
+    playing: true, info: { duration: 60, audioTrack: null },
+    mediaAnchor: 1, audioAnchor: 3, videoBufferedUntil: 2,
+    audioBufferedUntil: 1, stats: {}, rate: 1,
+    context: { currentTime: 3.8, getOutputTimestamp: () => ({
+      contextTime: 3.5, performanceTime: performance.now(),
+    }) },
+  });
+  assert.ok(Math.abs(player.currentTime - 1.5) < 0.02);
+  player.context.getOutputTimestamp = () => ({ contextTime: 0, performanceTime: 0 });
+  assert.ok(Math.abs(player.currentTime - 1.8) < 0.001);
 });
