@@ -11,6 +11,7 @@
 
 ### HTTP sources
 
+- Native players now fetch same-origin HTTP(S) HLS playlists, segments and AES-128 keys through Erika, including in network-disabled FFmpeg builds (#309).
 - An open can send its HTTP(S) requests through an `http://host:port` proxy
   (`ErikaOpenOptions.http_proxy`, the `httpProxy` JSON argument,
   `ErikaPlayer.open(httpProxy:)`, ArkTS `ErikaOpenOptions.httpProxy`). Loopback

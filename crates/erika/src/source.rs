@@ -71,6 +71,16 @@ pub trait MediaSource: Send {
     fn len(&mut self) -> Result<Option<u64>>;
     fn read_range(&mut self, range: ByteRange) -> Result<Vec<u8>>;
 
+    /// Opt in to opening HTTP resources referenced by an HLS playlist.
+    /// An arbitrary custom source should not implicitly gain network access.
+    fn hls_resource(
+        &mut self,
+        _url: &str,
+        _range: Option<std::ops::Range<u64>>,
+    ) -> Option<Box<dyn MediaSource>> {
+        None
+    }
+
     /// Release expendable read-ahead storage while keeping later reads valid.
     fn release_buffer(&mut self) {}
 
@@ -365,11 +375,16 @@ fn parse_owned_fd_value(value: &str, uri: &str) -> Result<i32> {
 }
 
 pub struct HttpRangeSource {
+    // EXT-X-BYTERANGE is a separate logical resource. Avoid starting
+    // an open-ended prefetch stream for each slice of the same file.
+    hls_range: Option<std::ops::Range<u64>>,
+    hls_client: Option<reqwest::Client>,
+    proxy: Option<HttpProxy>,
     uri: String,
     agent: HttpIo,
     http_headers: Vec<(String, String)>,
     content_length: Option<u64>,
-    /// Set once a completed probe answered `None` (chunked / connection-close
+    /// Set when HLS skips the probe or a completed probe answered `None` (chunked / connection-close
     /// origin). Without it every piece fetch re-issues the HEAD + range probe
     /// because `content_length` stays `None`.
     length_probed: bool,
@@ -554,9 +569,29 @@ impl HttpRangeSource {
         back_buffer: Option<u64>,
         proxy: Option<&HttpProxy>,
     ) -> Self {
-        let agent = HttpIo::with_proxy(proxy);
+        let mut source = Self::with_agent(
+            uri.into(),
+            http_headers,
+            read_ahead,
+            back_buffer,
+            HttpIo::with_proxy(proxy),
+        );
+        source.proxy = proxy.cloned();
+        source
+    }
+
+    fn with_agent(
+        uri: String,
+        http_headers: Vec<(String, String)>,
+        read_ahead: Option<u64>,
+        back_buffer: Option<u64>,
+        agent: HttpIo,
+    ) -> Self {
         Self {
-            uri: uri.into(),
+            hls_range: None,
+            hls_client: None,
+            proxy: None,
+            uri,
             agent,
             http_headers,
             content_length: None,
@@ -708,6 +743,13 @@ impl HttpRangeSource {
                 // the rest), which keeps "no request body exceeds the cap" an
                 // invariant instead of a property of today's callers.
                 let mut wanted = length.max(self.request_bytes).min(HTTP_REQUEST_MAX_BYTES);
+                if let Some(bounds) = &self.hls_range {
+                    return Ok(Some(if bounds.contains(&range.start) {
+                        wanted.min(bounds.end - range.start)
+                    } else {
+                        0
+                    }));
+                }
                 if let Some(total) = self.content_length.or_else(|| self.len().ok().flatten()) {
                     if range.start >= total {
                         return Ok(Some(0));
@@ -863,6 +905,9 @@ impl HttpRangeSource {
     /// stream covers the window without downloading any byte twice, handing
     /// stripes to the reader and pausing between stripes when the window fills.
     fn ensure_streams(&mut self) {
+        if self.hls_range.is_some() {
+            return;
+        }
         if self.entity_changed.load(Ordering::Acquire) {
             self.kill_streams();
             return;
@@ -3106,6 +3151,51 @@ impl MediaSource for HttpRangeSource {
         &self.uri
     }
 
+    fn hls_resource(
+        &mut self,
+        url: &str,
+        range: Option<std::ops::Range<u64>>,
+    ) -> Option<Box<dyn MediaSource>> {
+        // Keep caller credentials on the original origin. Do not let a
+        // playlist turn a network input into a local file read.
+        let root = reqwest::Url::parse(&self.uri).ok()?;
+        let child = reqwest::Url::parse(url).ok()?;
+        if !is_http_uri(url)
+            || root.origin() != child.origin()
+            || !child.username().is_empty()
+            || child.password().is_some()
+        {
+            return None;
+        }
+        let headers = self
+            .http_headers
+            .iter()
+            .filter(|(key, _)| {
+                !key.eq_ignore_ascii_case("range") && !key.eq_ignore_ascii_case("if-range")
+            })
+            .cloned()
+            .collect();
+        // A separate pool lets us constrain redirects without changing
+        // redirect behaviour for ordinary media or rebuilding per segment.
+        if self.hls_client.is_none() {
+            self.hls_client = Some(http::hls_client(self.proxy.as_ref()).ok()?);
+        }
+        let mut io = self.agent.child();
+        io.client = self.hls_client.as_ref()?.clone();
+        let mut child = Self::with_agent(
+            url.to_owned(),
+            headers,
+            Some(self.read_ahead_bytes),
+            Some(self.cache_retain_bytes),
+            io,
+        );
+        // Avoid a HEAD before each short segment or key. The first GET
+        // learns the resource size from Content-Range or Content-Length.
+        child.length_probed = true;
+        child.hls_range = range;
+        Some(Box::new(child))
+    }
+
     fn cancellation(&self) -> Option<SourceCancellation> {
         Some(self.agent.cancellation.clone())
     }
@@ -3160,6 +3250,18 @@ impl MediaSource for HttpRangeSource {
             return Err(SourceError::Cancelled);
         }
         self.check_entity()?;
+        let range = if let Some(bounds) = &self.hls_range {
+            if !bounds.contains(&range.start) {
+                return Ok(Vec::new());
+            }
+            let left = bounds.end - range.start;
+            ByteRange {
+                start: range.start,
+                length: Some(left.min(range.length.unwrap_or(left))),
+            }
+        } else {
+            range
+        };
         if self
             .streams
             .as_ref()
@@ -3260,6 +3362,10 @@ impl MediaSource for HttpRangeSource {
     }
 }
 
+pub(crate) fn is_http_uri(uri: &str) -> bool {
+    uri.starts_with("http://") || uri.starts_with("https://")
+}
+
 pub fn source_from_uri(uri: &str) -> Result<Box<dyn MediaSource>> {
     source_from_uri_with_hint(uri, MediaSourceHint::Auto)
 }
@@ -3336,7 +3442,7 @@ pub fn source_from_uri_with_proxy(
             proxy.as_ref(),
         ))
     };
-    let is_http = uri.starts_with("http://") || uri.starts_with("https://");
+    let is_http = is_http_uri(uri);
     match source_hint {
         MediaSourceHint::Auto => {
             if uri.starts_with("fd://") {
@@ -4538,6 +4644,95 @@ mod tests {
         )]);
         let result = open_stream_response(&HttpIo::new(), &uri, &[], 4, Some("\"v1\"".to_string()));
         assert!(matches!(result, Err(SourceError::HttpEntityChanged)));
+    }
+
+    #[test]
+    fn http_hls_opens_nested_playlists_and_bounded_segments_with_headers() {
+        // Minimal and custom FFmpeg builds can omit the HLS demuxer.
+        if unsafe { erika_ffmpeg_sys::av_find_input_format(c"hls".as_ptr()) }.is_null() {
+            return;
+        }
+        let master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=64000\nsub/list.m3u8\n";
+        // Eight silent AAC-LC frames per segment, stored in a single object.
+        let audio = [0xff, 0xf1, 0x50, 0x40, 0x01, 0x7f, 0xfc, 1, 0x18, 0x20, 7].repeat(8);
+        let playlist = b"#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:1\n\
+            #EXTINF:0.186,\n#EXT-X-BYTERANGE:88@0\naudio.aac\n\
+            #EXTINF:0.186,\n#EXT-X-BYTERANGE:88@88\naudio.aac\n#EXT-X-ENDLIST\n";
+        let (uri, requests) = spawn_mock_http_server(vec![
+            MockResponse::immediate(http_simple_response("200 OK", master)),
+            MockResponse::immediate(http_206_response(0, master.len() as u64, master)),
+            MockResponse::immediate(http_206_response(0, playlist.len() as u64, playlist)),
+            MockResponse::immediate(http_206_response(0, 176, &audio)),
+            MockResponse::immediate(http_206_response(88, 176, &audio)),
+        ]);
+        let source = HttpRangeSource::with_http_headers(
+            uri.replace("video.mkv", "master.m3u8"),
+            vec![("X-Playback".into(), "demo".into())],
+        );
+        let mut demux = crate::ffmpeg::Demuxer::open_source(Box::new(source)).unwrap();
+        let mut packets = 0;
+        while demux.read_packet().unwrap().is_some() {
+            packets += 1;
+        }
+        assert_eq!(packets, 16);
+        let heads = (0..5)
+            .map(|_| recv_request_head(&requests))
+            .collect::<Vec<_>>();
+        assert!(heads.iter().all(|r| r.contains("x-playback: demo\r\n")));
+        assert!(heads[2].starts_with("get /sub/list.m3u8 "));
+        assert!(heads[3].starts_with("get /sub/audio.aac "));
+        assert!(heads[3].contains("range: bytes=0-87\r\n"));
+        assert!(heads[4].contains("range: bytes=88-175\r\n"));
+    }
+
+    #[test]
+    fn hls_resources_are_origin_scoped_and_independently_cancelled() {
+        let mut root = HttpRangeSource::new("https://example.invalid/master.m3u8");
+        for forbidden in [
+            "file:///secret.ts",
+            "https://example.invalid:444/other.ts",
+            "http://example.invalid/clear.ts",
+            "https://name@example.invalid/user.ts",
+            "https://example.invalid.other/media.ts",
+        ] {
+            assert!(root.hls_resource(forbidden, None).is_none());
+        }
+        let url = "https://example.invalid:443/part.ts";
+        let child = root.hls_resource(url, None).unwrap();
+        let first = child.cancellation().unwrap();
+        let parent = root.cancellation().unwrap();
+        drop(child);
+        assert!(first.is_cancelled());
+        assert!(!parent.is_cancelled());
+        let second = root.hls_resource(url, None).unwrap();
+        let generation = parent.interrupt();
+        assert!(second.cancellation().unwrap().is_cancelled());
+        parent.resume(generation);
+        let third = root.hls_resource(url, None).unwrap();
+        assert!(!third.cancellation().unwrap().is_cancelled());
+    }
+
+    #[test]
+    fn hls_redirect_never_sends_application_headers_to_another_origin() {
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{}/segment.ts\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            other.local_addr().unwrap()
+        );
+        let (uri, _) = spawn_mock_http_server(vec![MockResponse::immediate(redirect.into_bytes())]);
+        let mut root =
+            HttpRangeSource::with_http_headers(&uri, vec![("X-Api-Key".into(), "demo".into())]);
+        let mut child = root.hls_resource(&uri, None).unwrap();
+        assert!(
+            child
+                .read_range(ByteRange {
+                    start: 0,
+                    length: Some(1)
+                })
+                .is_err()
+        );
+        assert!(matches!(other.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
 
     #[test]

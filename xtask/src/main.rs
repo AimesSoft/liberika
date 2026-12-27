@@ -31,6 +31,7 @@ const FFMPEG_PATCHSET_VERSION: &str = "erika-android-mediacodec-v4";
 const FFMPEG_PATCHES: &[&str] = &[
     "third_party/patches/ffmpeg-8.1.2/0001-erika-mediacodec-bounded-receive.patch",
     "third_party/patches/ffmpeg-8.1.2/0002-windows-msvc-awk-backslash.patch",
+    "third_party/patches/ffmpeg-8.1.2/0003-hls-custom-http.patch",
 ];
 
 const DAV1D_ARCHIVE: &str = "dav1d-1.5.1.tar.gz";
