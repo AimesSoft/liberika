@@ -33,12 +33,14 @@ use ::windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32G32_FLOAT, DXGI_SAMPLE_DESC,
 };
 use ::windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10,
-    DXGI_HDR_METADATA_TYPE_NONE, DXGI_PRESENT_DO_NOT_WAIT, DXGI_PRESENT_PARAMETERS,
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-    IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain3, IDXGISwapChain4,
+    CreateDXGIFactory1, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_HDR_METADATA_HDR10,
+    DXGI_HDR_METADATA_TYPE_HDR10, DXGI_HDR_METADATA_TYPE_NONE, DXGI_OUTPUT_DESC1,
+    DXGI_PRESENT_DO_NOT_WAIT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
+    IDXGIFactory2, IDXGIOutput6, IDXGISwapChain1, IDXGISwapChain3, IDXGISwapChain4,
 };
+use ::windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use ::windows::core::{BOOL, IUnknown, Interface, PCSTR};
 
 use crate::core::{
@@ -105,6 +107,7 @@ fn capabilities_for_vendor(
 
 const SDR_SWAPCHAIN_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const HDR10_SWAPCHAIN_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R10G10B10A2_UNORM;
+const DISPLAY_HDR_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 const SHADER_SOURCE: &[u8] = br#"
 struct VsIn {
     float2 position : POSITION;
@@ -1513,6 +1516,17 @@ impl D3d11DanmakuAtlasCache {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DisplayHdrProbeState {
+    probed_at: Instant,
+    hdr_active: bool,
+    monitor_known: bool,
+    color_space: i32,
+    bits_per_color: u32,
+    max_luminance: f32,
+    max_full_frame_luminance: f32,
+}
+
 pub struct D3d11Renderer {
     state: Option<D3d11DeviceState>,
     surface: Option<AttachedSurface>,
@@ -1544,6 +1558,8 @@ pub struct D3d11Renderer {
     scene_upscaler_status: LumaUpscalerBackendStatus,
     next_frame_token: u64,
     hdr10_output_unavailable: bool,
+    display_hdr_probe: Option<DisplayHdrProbeState>,
+    output_fallback_reason: OutputFallbackReason,
     /// Cached perceptual gamut LUT (3D RGBA16F SRV), keyed the same way as
     /// the wgpu/Metal caches: (source, target, target black PQ, target peak PQ).
     gamut_lut: Option<(u32, u32, u32, u32, ID3D11ShaderResourceView)>,
@@ -1619,6 +1635,8 @@ impl D3d11Renderer {
             scene_upscaler_status: LumaUpscalerBackendStatus::Off,
             next_frame_token: 0,
             hdr10_output_unavailable: false,
+            display_hdr_probe: None,
+            output_fallback_reason: OutputFallbackReason::None,
             gamut_lut: None,
             gamut_lut_job: None,
             composition_blended: false,
@@ -2128,17 +2146,21 @@ impl D3d11Renderer {
                 .as_ref()
                 .is_some_and(|surface| surface.flutter_texture)
         {
+            self.output_fallback_reason = OutputFallbackReason::None;
             self.set_output_mode(D3d11OutputMode::Sdr)?;
             if source_is_hdr {
                 self.stats.sdr_tonemap_frames += 1;
             }
             return Ok(D3d11OutputMode::Sdr);
         }
-        if matches!(source.transfer, TransferFunction::Pq)
-            && self.try_enable_hdr10_output(source)?
-        {
-            self.stats.hdr10_output_frames += 1;
-            return Ok(D3d11OutputMode::Hdr10);
+        if hdr10_requested_for_source(self.requested_output_mode, source) {
+            if self.try_enable_hdr10_output(source)? {
+                self.output_fallback_reason = OutputFallbackReason::None;
+                self.stats.hdr10_output_frames += 1;
+                return Ok(D3d11OutputMode::Hdr10);
+            }
+        } else {
+            self.output_fallback_reason = OutputFallbackReason::None;
         }
 
         self.set_output_mode(D3d11OutputMode::Sdr)?;
@@ -2148,17 +2170,69 @@ impl D3d11Renderer {
         Ok(D3d11OutputMode::Sdr)
     }
 
+    fn hdr10_display_active(&mut self) -> bool {
+        let hwnd = self
+            .surface
+            .as_ref()
+            .map_or(HWND::default(), |surface| surface.hwnd);
+        let now = Instant::now();
+        if let Some(cached) = self.display_hdr_probe
+            && now.duration_since(cached.probed_at) < DISPLAY_HDR_PROBE_INTERVAL
+        {
+            return cached.hdr_active;
+        }
+        let description = display_output_description(hwnd);
+        let hdr_active = display_hdr10_active(description.as_ref());
+        let next = DisplayHdrProbeState {
+            probed_at: now,
+            hdr_active,
+            monitor_known: description.is_some(),
+            color_space: description.map_or(-1, |desc| desc.ColorSpace.0),
+            bits_per_color: description.map_or(0, |desc| desc.BitsPerColor),
+            max_luminance: description.map_or(0.0, |desc| desc.MaxLuminance),
+            max_full_frame_luminance: description.map_or(0.0, |desc| desc.MaxFullFrameLuminance),
+        };
+        let changed = self.display_hdr_probe.is_none_or(|prev| {
+            prev.hdr_active != next.hdr_active
+                || prev.monitor_known != next.monitor_known
+                || prev.color_space != next.color_space
+                || prev.bits_per_color != next.bits_per_color
+        });
+        self.display_hdr_probe = Some(next);
+        if changed {
+            crate::trace::diagnostic(
+                serde_json::json!({
+                    "event": "d3d11_display_output",
+                    "hdrActive": next.hdr_active,
+                    "monitorKnown": next.monitor_known,
+                    "colorSpace": next.color_space,
+                    "bitsPerColor": next.bits_per_color,
+                    "reportedMaxNits": next.max_luminance,
+                    "reportedFullFrameNits": next.max_full_frame_luminance,
+                })
+                .to_string(),
+            );
+        }
+        hdr_active
+    }
+
     fn try_enable_hdr10_output(&mut self, source: SourceColorState) -> Result<bool> {
         if self.state.is_none() || self.surface.is_none() {
             return Ok(false);
         }
+        if !self.hdr10_display_active() {
+            self.output_fallback_reason = OutputFallbackReason::DisplayHdrUnsupported;
+            return Ok(false);
+        }
         if self.hdr10_output_unavailable {
+            self.output_fallback_reason = OutputFallbackReason::SurfaceConfigureFailed;
             return Ok(false);
         }
 
         if let Err(error) = self.set_output_mode(D3d11OutputMode::Hdr10) {
             self.stats.hdr10_output_failures += 1;
             self.hdr10_output_unavailable = true;
+            self.output_fallback_reason = OutputFallbackReason::SurfaceConfigureFailed;
             trace(&format!("hdr10 output unavailable: {error}"));
             self.set_output_mode(D3d11OutputMode::Sdr)?;
             return Ok(false);
@@ -2166,10 +2240,12 @@ impl D3d11Renderer {
         if let Err(error) = self.update_hdr10_metadata(source) {
             self.stats.hdr10_metadata_failures += 1;
             self.hdr10_output_unavailable = true;
+            self.output_fallback_reason = OutputFallbackReason::SurfaceConfigureFailed;
             trace(&format!("hdr10 metadata unavailable: {error}"));
             self.set_output_mode(D3d11OutputMode::Sdr)?;
             return Ok(false);
         }
+        self.output_fallback_reason = OutputFallbackReason::None;
         Ok(true)
     }
 
@@ -3540,6 +3616,8 @@ impl RendererBackend for D3d11Renderer {
             blended_has_frame: false,
         });
         self.hdr10_output_unavailable = false;
+        self.display_hdr_probe = None;
+        self.output_fallback_reason = OutputFallbackReason::None;
         self.presented_scene = None;
         self.stats.attached = true;
         self.recreate_surface_targets()?;
@@ -3562,6 +3640,8 @@ impl RendererBackend for D3d11Renderer {
         self.presented_scene = None;
         self.tone_map_cache = Default::default();
         self.surface = None;
+        self.display_hdr_probe = None;
+        self.output_fallback_reason = OutputFallbackReason::None;
         self.subtitle_alpha_cache = None;
         self.danmaku_atlas_cache = None;
         self.danmaku_picture_cache = None;
@@ -3583,6 +3663,8 @@ impl RendererBackend for D3d11Renderer {
         }
         surface.metrics = metrics;
         self.hdr10_output_unavailable = false;
+        self.display_hdr_probe = None;
+        self.output_fallback_reason = OutputFallbackReason::None;
         self.presented_scene = None;
         let flutter_texture = surface.flutter_texture;
         self.recreate_surface_targets()?;
@@ -3746,7 +3828,11 @@ impl RendererBackend for D3d11Renderer {
             active_headroom: if hdr10_active { 10_000.0 / 203.0 } else { 1.0 },
             active_headroom_known: self.stats.attached,
             extended_linear_active: false,
-            fallback_reason: OutputFallbackReason::None,
+            fallback_reason: if hdr10_active {
+                OutputFallbackReason::None
+            } else {
+                self.output_fallback_reason
+            },
             fallback_count: self.stats.hdr10_output_failures,
             data_space_failures: self.stats.hdr10_output_failures,
             headroom_updates: self.stats.hdr10_metadata_updates,
@@ -4399,6 +4485,71 @@ fn create_swapchain(
     };
     trace("create_swapchain: done");
     Ok(swapchain)
+}
+
+/// Returns whether the requested output mode allows promoting a PQ source to
+/// HDR10 (still subject to the presenting display actually running in HDR).
+///
+/// Matches `output::negotiate_output_mode`: `Sdr` never promotes, `Auto` defers
+/// to the presenting display regardless of whether the embedder set a headroom
+/// cap, and explicit `AppleEdr` / `ExtendedLinear` requests require headroom
+/// above SDR white.
+fn hdr10_requested_for_source(
+    requested: crate::renderer::output::OutputMode,
+    source: SourceColorState,
+) -> bool {
+    if !matches!(source.transfer, TransferFunction::Pq) {
+        return false;
+    }
+    match requested {
+        crate::renderer::output::OutputMode::Sdr => false,
+        crate::renderer::output::OutputMode::Auto { .. } => true,
+        crate::renderer::output::OutputMode::AppleEdr { headroom }
+        | crate::renderer::output::OutputMode::ExtendedLinear { headroom } => headroom > 1.0,
+    }
+}
+
+/// Windows presents HDR only when desktop advanced color is enabled on the
+/// output owning the window. `IDXGISwapChain3::CheckColorSpaceSupport`
+/// describes the swap chain rather than the display and still reports HDR10 as
+/// presentable on an SDR desktop.
+fn display_hdr10_active(description: Option<&DXGI_OUTPUT_DESC1>) -> bool {
+    description.is_some_and(|desc| {
+        desc.AttachedToDesktop.as_bool()
+            && desc.ColorSpace.0 == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020.0
+    })
+}
+
+/// Queries the DXGI output color description for the display containing
+/// `hwnd`. Returns `None` when the window or monitor cannot be resolved;
+/// callers must stay on the SDR path in that case.
+fn display_output_description(hwnd: HWND) -> Option<DXGI_OUTPUT_DESC1> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    // DXGI caches output color state on the factory; create a fresh factory so
+    // Windows HDR toggles and display reconfigurations are observed.
+    let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory1() }.ok()?;
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if monitor.0.is_null() {
+        return None;
+    }
+    let mut adapter_index = 0;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters(adapter_index) } {
+        let mut output_index = 0;
+        while let Ok(output) = unsafe { adapter.EnumOutputs(output_index) } {
+            if unsafe { output.GetDesc() }
+                .ok()
+                .is_some_and(|desc| desc.Monitor.0 == monitor.0)
+            {
+                let output6: IDXGIOutput6 = output.cast().ok()?;
+                return unsafe { output6.GetDesc1() }.ok();
+            }
+            output_index += 1;
+        }
+        adapter_index += 1;
+    }
+    None
 }
 
 fn configure_swapchain_color_space(
@@ -6188,5 +6339,71 @@ mod tests {
         assert_eq!(metadata.MinMasteringLuminance, 50);
         assert_eq!(metadata.MaxContentLightLevel, 4000);
         assert_eq!(metadata.MaxFrameAverageLightLevel, 450);
+    }
+
+    #[test]
+    fn hdr10_requires_an_active_hdr_desktop_output() {
+        let mut desc = DXGI_OUTPUT_DESC1::default();
+        desc.AttachedToDesktop = BOOL(1);
+        desc.ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        assert!(!display_hdr10_active(Some(&desc)));
+
+        desc.ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        assert!(display_hdr10_active(Some(&desc)));
+
+        desc.AttachedToDesktop = BOOL(0);
+        assert!(!display_hdr10_active(Some(&desc)));
+        assert!(!display_hdr10_active(None));
+    }
+
+    #[test]
+    fn pq_sources_promote_to_hdr10_only_when_output_mode_allows_hdr() {
+        use crate::renderer::output::OutputMode;
+
+        let pq = SourceColorState::new(ColorPrimaries::Bt2020, TransferFunction::Pq);
+        let sdr = SourceColorState::new(ColorPrimaries::Bt709, TransferFunction::Srgb);
+
+        assert!(hdr10_requested_for_source(
+            OutputMode::auto(10_000.0 / 203.0),
+            pq
+        ));
+        assert!(hdr10_requested_for_source(OutputMode::auto(1.0), pq));
+        assert!(hdr10_requested_for_source(OutputMode::apple_edr(4.0), pq));
+        assert!(hdr10_requested_for_source(
+            OutputMode::extended_linear(4.0),
+            pq
+        ));
+        assert!(!hdr10_requested_for_source(OutputMode::apple_edr(1.0), pq));
+        assert!(!hdr10_requested_for_source(
+            OutputMode::extended_linear(1.0),
+            pq
+        ));
+        assert!(!hdr10_requested_for_source(OutputMode::Sdr, pq));
+        assert!(!hdr10_requested_for_source(OutputMode::auto(4.0), sdr));
+    }
+
+    #[test]
+    fn output_status_reports_hdr_fallback_reason_until_hdr10_activates() {
+        let mut renderer = D3d11Renderer::with_config(MetalRendererConfig {
+            output_mode: crate::renderer::output::OutputMode::auto(10_000.0 / 203.0),
+            ..MetalRendererConfig::default()
+        })
+        .unwrap();
+        assert_eq!(
+            renderer.output_status().fallback_reason,
+            OutputFallbackReason::None
+        );
+
+        renderer.output_fallback_reason = OutputFallbackReason::DisplayHdrUnsupported;
+        assert_eq!(
+            renderer.output_status().fallback_reason,
+            OutputFallbackReason::DisplayHdrUnsupported
+        );
+
+        renderer.stats.hdr10_output_active = true;
+        assert_eq!(
+            renderer.output_status().fallback_reason,
+            OutputFallbackReason::None
+        );
     }
 }
