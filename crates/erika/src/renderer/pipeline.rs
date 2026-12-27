@@ -1793,7 +1793,7 @@ mod tests {
         let shaders = [
             include_str!("wgpu_video.wgsl"),
             include_str!("metal/apple.rs"),
-            include_str!("d3d11.rs"),
+            include_str!("d3d11/video.hlsl"),
         ];
         for shader in shaders {
             assert!(shader.contains("hlg_inverse_oetf"));
@@ -2549,7 +2549,7 @@ mod tests {
         let shaders = [
             include_str!("wgpu_video.wgsl"),
             include_str!("metal/apple.rs"),
-            include_str!("d3d11.rs"),
+            include_str!("d3d11/video.hlsl"),
         ];
         for shader in shaders {
             assert!(shader.contains("st2094_pick_knee"));
@@ -2629,7 +2629,7 @@ mod tests {
         let shaders = [
             include_str!("wgpu_video.wgsl"),
             include_str!("metal/apple.rs"),
-            include_str!("d3d11.rs"),
+            include_str!("d3d11/video.hlsl"),
         ];
         for shader in shaders {
             assert!(shader.contains("gamut_lut_enabled"));
@@ -2706,7 +2706,7 @@ mod tests {
         let shaders = [
             include_str!("wgpu_video.wgsl"),
             include_str!("metal/apple.rs"),
-            include_str!("d3d11.rs"),
+            include_str!("d3d11/video.hlsl"),
         ];
         for shader in shaders {
             assert!(shader.contains("gamut_compress"));
@@ -2718,16 +2718,18 @@ mod tests {
     #[test]
     fn overlay_shaders_handle_sdr_ui_for_hdr_targets() {
         let metal = include_str!("metal/apple.rs");
+        let overlay = include_str!("d3d11/overlay.hlsl");
+        let video = include_str!("d3d11/video.hlsl");
         let d3d11 = include_str!("d3d11.rs");
         assert!(metal.contains("float3 sdr_ui_color_to_target_output"));
         assert!(metal.contains("pq_inverse_eotf(nits.r / pq_absolute_peak_nits)"));
 
         // D3D11 composites into an FP16 reference-linear target, then applies
         // PQ once in a full-screen encode pass after alpha blending.
-        assert!(d3d11.contains("if (ui_nits.y > 0.0)"));
-        assert!(d3d11.contains("max(ui_nits.x, 1.0) / max(ui_nits.y, 1.0)"));
-        assert!(d3d11.contains("float4 encode_ps_main"));
-        assert!(d3d11.contains("if (scene_linear != 0u)"));
+        assert!(overlay.contains("if (ui_nits.y > 0.0)"));
+        assert!(overlay.contains("max(ui_nits.x, 1.0) / max(ui_nits.y, 1.0)"));
+        assert!(video.contains("float4 encode_ps_main"));
+        assert!(video.contains("if (scene_linear != 0u)"));
         assert!(d3d11.contains("PSSetShaderResources(0, Some(&[None]))"));
     }
 
@@ -3286,7 +3288,7 @@ mod tests {
         let shaders = [
             include_str!("wgpu_video.wgsl"),
             include_str!("metal/apple.rs"),
-            include_str!("d3d11.rs"),
+            include_str!("d3d11/video.hlsl"),
         ];
         for shader in shaders {
             assert!(shader.contains("dovi_flags"));

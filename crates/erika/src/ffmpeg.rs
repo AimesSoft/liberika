@@ -741,6 +741,8 @@ pub struct OwnedCodecParameters {
     ptr: *mut sys::AVCodecParameters,
     stream_index: i32,
     time_base: TimeBase,
+    // Retain the playback hint if a hardware decoder later falls back to software.
+    pub(crate) software_video_threads: Option<i32>,
 }
 
 unsafe impl Send for OwnedCodecParameters {}
@@ -766,6 +768,7 @@ impl OwnedCodecParameters {
             ptr,
             stream_index: parameters.stream_index,
             time_base: parameters.time_base,
+            software_video_threads: None,
         })
     }
 
@@ -1272,11 +1275,16 @@ impl Decoder {
         parameters: &OwnedCodecParameters,
         config: DecoderConfig,
     ) -> Result<Self> {
-        Self::open_raw(
+        let threads = parameters.software_video_threads.filter(|_| {
+            config.backend == DecoderBackend::Software
+                && std::env::var_os(VIDEO_DECODE_THREADS_ENV).is_none()
+        });
+        Self::open_raw_with_threads(
             parameters.ptr,
             parameters.stream_index,
             parameters.time_base,
             config,
+            threads,
         )
     }
 
@@ -1330,8 +1338,8 @@ impl Decoder {
         Self::open_raw_with_threads(parameters_ptr, stream_index, time_base, config, None)
     }
 
-    /// `threads`: the codec context's thread count; `None` keeps FFmpeg's
-    /// default of one.
+    /// With no hint, software video uses `software_video_decode_threads`.
+    /// Other decoders keep their defaults.
     fn open_raw_with_threads(
         parameters_ptr: *const sys::AVCodecParameters,
         stream_index: i32,
@@ -2122,7 +2130,8 @@ impl Decoder {
 /// thread count, or `0`/`auto` for FFmpeg's choice.
 pub const VIDEO_DECODE_THREADS_ENV: &str = "ERIKA_VIDEO_DECODE_THREADS";
 
-/// Thread count for software video decoders, playback included.
+/// Default thread count for software video decoders. HTTP playback can
+/// select a smaller queue for common H.264 streams without an override.
 ///
 /// FFmpeg's own default is one thread, which leaves a 4K stream that falls
 /// back to software short of real time. `0` lets libavcodec pick: frame plus
@@ -4168,7 +4177,13 @@ impl CustomAvio {
     }
 
     fn read_packet(&mut self, buffer: &mut [std::mem::MaybeUninit<u8>]) -> c_int {
-        let length = buffer.len();
+        // The MOV demuxer can grow AVIO to several MiB for interleaved
+        // tracks. Allow short HTTP reads without waiting for the whole buffer.
+        let length = if crate::source::is_http_uri(self.source.uri()) {
+            buffer.len().min(Self::BUFFER_SIZE)
+        } else {
+            buffer.len()
+        };
         match self.source.read_chunk(self.offset, length) {
             Ok(bytes) if bytes.is_empty() => {
                 // A source that answered is not the cause of any later failure:

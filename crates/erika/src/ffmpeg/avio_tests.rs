@@ -177,3 +177,36 @@ fn owned_range_fallback_limits_oversized_reads_and_preserves_data_on_failure() {
     assert_eq!(dst, saved);
     assert_eq!(io.last_read_failure.as_ref().unwrap().0, 4);
 }
+
+#[test]
+fn large_avio_buffers_read_http_incrementally_without_skipping_bytes() {
+    struct TestSource(&'static str);
+
+    impl MediaSource for TestSource {
+        fn uri(&self) -> &str {
+            self.0
+        }
+
+        fn len(&mut self) -> crate::source::Result<Option<u64>> {
+            Ok(None)
+        }
+
+        fn read_range(&mut self, range: ByteRange) -> crate::source::Result<Vec<u8>> {
+            let block = range.start / CustomAvio::BUFFER_SIZE as u64;
+            Ok(vec![block as u8; range.length.unwrap() as usize])
+        }
+    }
+
+    let chunk = CustomAvio::BUFFER_SIZE;
+    let mut buffer = vec![0xff; 2 * chunk];
+    let mut io = CustomAvio::new(Box::new(TestSource("https://example.invalid/av.mp4"))).unwrap();
+    for i in 0..2 {
+        let n = read(&mut io, &mut buffer);
+        assert_eq!(n as usize, chunk);
+        assert_eq!(buffer[0], i);
+        assert_eq!(buffer[chunk], 0xff);
+    }
+    let mut file = CustomAvio::new(Box::new(TestSource("file:///av.mp4"))).unwrap();
+    let n = read(&mut file, &mut buffer);
+    assert_eq!(n as usize, buffer.len());
+}
