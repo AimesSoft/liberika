@@ -111,7 +111,12 @@ fn score_subtitle_track(track: &TrackInfo, prefs: &[ParsedLanguage]) -> (bool, u
             // it beats embedded tracks while yielding to an external sidecar
             // that explicitly matches the user's top language (e.g. `ep01.sc.ass`).
             priority = prefs.len();
-            score += 12_500;
+            // Keep this between the embedded and sidecar match scores,
+            // accounting for the extra points a script or region can earn.
+            let variant = prefs
+                .first()
+                .is_some_and(|p| p.script.is_some() || p.region.is_some());
+            score += if variant { 12_500 } else { 11_000 };
         } else {
             // External sidecars with an explicit language tag beat embedded
             // tracks of the same language tier without overriding a much
@@ -230,11 +235,27 @@ fn analyze_track(track: &TrackInfo) -> TrackSignals {
         } else {
             let raw = track.title.as_deref().unwrap_or("");
             let stem = strip_subtitle_extension(raw);
-            if let Some((_, suffix)) = stem.rsplit_once('.') {
-                // A standalone ISO/BCP-47 suffix (e.g. .en.srt) is stronger
-                // evidence than a short word somewhere in a release title.
-                meta_lang = parse_language_tag(suffix);
-                Some(suffix)
+            if let Some((base, suffix)) = stem.rsplit_once('.') {
+                // In movie.en.hi.srt, "hi" marks hearing-impaired subtitles.
+                // In movie.hi.srt it is the language tag for Hindi.
+                let role = matches!(
+                    suffix.to_ascii_lowercase().as_str(),
+                    "hi" | "sdh" | "cc" | "forced"
+                );
+                if role
+                    && let Some((_, tag)) = base.rsplit_once('.')
+                    && let Some(lang) = parse_language_tag(tag)
+                {
+                    meta_lang = Some(lang);
+                    Some(suffix)
+                } else {
+                    meta_lang = parse_language_tag(suffix);
+                    Some(if suffix.eq_ignore_ascii_case("hi") {
+                        ""
+                    } else {
+                        suffix
+                    })
+                }
             } else if !raw.contains('[') && !raw.contains('(') && raw.len() <= 32 {
                 Some(stem)
             } else {
@@ -1150,6 +1171,35 @@ mod tests {
             select_preferred_subtitle_track(&tracks, &["en".into(), "zh-Hans".into()]),
             Some(1)
         );
+    }
+
+    #[test]
+    fn matching_sidecar_beats_neutral_then_embedded() {
+        let mut neutral = TrackInfo::external(2, TrackKind::Subtitle);
+        neutral.title = Some("movie.srt".into());
+        let mut tagged = TrackInfo::external(3, TrackKind::Subtitle);
+        tagged.title = Some("movie.en.srt".into());
+        let embedded = sub(1, Some("eng"), None, Some("ass"), true, false, false);
+        assert_eq!(
+            ranked_subtitle_tracks(&[neutral, embedded, tagged], &["en".into()]),
+            [3, 2, 1]
+        );
+    }
+
+    #[test]
+    fn sidecar_role_suffix_preserves_language() {
+        let mut track = TrackInfo::external(1, TrackKind::Subtitle);
+        track.title = Some("movie.en.HI.srt".into());
+        let chinese = sub(2, Some("zh-Hans"), None, Some("ass"), true, false, false);
+        assert_eq!(
+            ranked_subtitle_tracks(&[track.clone(), chinese], &["en".into(), "zh-Hans".into()]),
+            [1, 2]
+        );
+        assert!(analyze_track(&track).is_sdh);
+        track.title = Some("movie.hi.srt".into());
+        let hindi = analyze_track(&track);
+        assert_eq!(hindi.primary_langs[0].primary, "hi");
+        assert!(!hindi.is_sdh);
     }
 
     #[test]

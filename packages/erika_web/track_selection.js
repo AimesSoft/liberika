@@ -20,6 +20,7 @@ const ISO_MAP = {
   vi: "vi", vie: "vi",
   th: "th", tha: "th",
   id: "id", ind: "id",
+  hi: "hi", hin: "hi",
 };
 
 const HANS_TAGS = new Set(["hans", "chs", "cn", "sg", "sc"]);
@@ -249,7 +250,17 @@ function analyzeSubtitleTrack(track) {
       const dot = stem.lastIndexOf(".");
       if (dot > 0) {
         titleScope = stem.slice(dot + 1);
-        metaLang = parseLanguageTag(titleScope);
+        // A role following a language tag (movie.en.hi.srt) differs
+        // from a standalone Hindi language tag (movie.hi.srt).
+        const suffix = titleScope.toLowerCase();
+        const previous = stem.lastIndexOf(".", dot - 1);
+        if (previous > 0 && ["hi", "sdh", "cc", "forced"].includes(suffix)) {
+          metaLang = parseLanguageTag(stem.slice(previous + 1, dot));
+        }
+        if (!metaLang) {
+          metaLang = parseLanguageTag(titleScope);
+          if (suffix === "hi") titleScope = "";
+        }
       } else if (!rawTitle.includes("[") && !rawTitle.includes("(") && rawTitle.length <= 32) {
         titleScope = stem;
       } else {
@@ -342,7 +353,8 @@ export function rankSubtitleTracks(tracks, preferredLanguages = []) {
       if (track.external) {
         if (!sig.primaryLangs.length && dialogue) {
           priority = prefs.length;
-          score += 12500;
+          // Neutral sidecars sit between embedded and matching external tracks.
+          score += prefs[0]?.script || prefs[0]?.region ? 12500 : 11000;
         } else {
           score += 1500;
         }

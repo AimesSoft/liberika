@@ -36,6 +36,26 @@ test("sidecar language suffixes do not get the neutral filename bonus", () => {
   assert.equal(rankSubtitleTracks(tracks, ["en", "zh-Hans"])[0].id, 1);
 });
 
+test("matching sidecar beats neutral then embedded", () => {
+  const tracks = [
+    { id: 2, type: "subtitle", external: true, name: "movie.srt" },
+    { id: 1, type: "subtitle", language: "eng", codec: "ass", default: true },
+    { id: 3, type: "subtitle", external: true, name: "movie.en.srt" },
+  ];
+  assert.deepEqual(rankSubtitleTracks(tracks, ["en"]).map((t) => t.id), [3, 2, 1]);
+});
+
+test("a role suffix preserves the preceding language, while standalone hi means Hindi", () => {
+  const tracks = [
+    { id: 1, type: "subtitle", external: true, name: "movie.en.HI.srt" },
+    { id: 2, type: "subtitle", language: "zh-Hans", codec: "ass", default: true },
+    { id: 3, type: "subtitle", external: true, name: "movie.hi.srt" },
+  ];
+  assert.equal(rankSubtitleTracks(tracks, ["en", "zh-Hans"])[0].id, 1);
+  assert.equal(rankSubtitleTracks(tracks, ["zh-Hans", "en"])[0].id, 2);
+  assert.equal(rankSubtitleTracks(tracks, ["hi", "en"])[0].id, 3);
+});
+
 test("rankAudioTracks prefers Japanese over English default for non-English dual-audio anime", () => {
   const tracks = [
     { id: 1, type: "audio", language: "eng", name: "English", default: true },
