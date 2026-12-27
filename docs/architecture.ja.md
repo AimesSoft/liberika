@@ -33,6 +33,12 @@ Rust Player Core
 
 HTTP Range source は byte budget で先読みと巻き戻し cache を管理します。`http_read_ahead_bytes` の既定は 2 MiB（`ERIKA_HTTP_READAHEAD_BYTES` で指定可能）、`http_back_buffer_bytes` は 16 MiB です。C の `ErikaOpenOptions` と Dart `open()` で request ごとに指定できます。stop、再 open、close は旧 session の network task を cancel して resource を解放します。
 
+既定の先読み設定でファイルの先頭から少量を読み込む場合、最初の GET でファイルサイズを取得し、残りのレスポンスを先読みスレッドに引き渡せます。HTTP の AVIO は 1 回に最大 64 KiB を返します。シーク先から新しい GET を開始してその応答で先読みを続けるには、既知のファイルサイズと `If-Range` に使える強い ETag が必要です。呼び出し側が `Range` または `If-Range` を指定した場合、これらの GET 再利用の最適化は行いません。
+
+利用可能な論理 CPU が 4 個を超える環境では、1920×1080 以下かつ 30 fps 以下の H.264 `yuv420p` 動画を HTTP 経由でソフトウェアデコードする際、再生開始までの待ち時間を短縮するため、既定で 4 スレッドを使います。`ERIKA_VIDEO_DECODE_THREADS` の指定が優先されます。
+
+Windows では、動画のフレームレートと再生速度の積が 60 fps を超える場合、動画を再生中のワーカーはコマンドキューが空のときに高精度のスリープで次のポーリングを待ちます。プロセスのタイマー分解能は変更しません。
+
 HTTP(S) の HLS 再生では FFmpeg がプレイリストを解析し、Erika の `io_open` コールバックで子リソースを開きます。子プレイリスト、初期化セグメント、メディアセグメント、AES-128 鍵、子リクエストのリダイレクト先は、最初の URL とスキーム、ホスト、ポートが一致する必要があります。子リクエストはセッションのプロキシとヘッダーを引き継ぎ、バイト範囲とキャンセルを個別に管理します。HTTP クライアントが接続を再利用するため、FFmpeg の HTTP キープアライブを無効にしています。
 
 同梱版には HLS デマルチプレクサー（`full`、`common` または `slim,streaming`）と `third_party/patches/ffmpeg-8.1.2` のパッチが必要です。旧 SDK からの更新時はネイティブ依存ライブラリを再ビルドしてください。未修正のシステム版 FFmpeg は、対象の HTTP(S) プロトコルを認識できる場合にのみセグメントのコールバックを呼び出します。
@@ -191,6 +197,7 @@ Apple platform の主 renderer です。
 
 Windows のネイティブ renderer（`renderer/d3d11.rs`）：
 
+- Windows 上でのネイティブビルドでは、Windows SDK の `fxc.exe` で映像・字幕・弾幕の組み込みシェーダーを事前にコンパイルして埋め込みます。他の OS でビルドする場合や `fxc.exe` が見つからない場合は、同じ HLSL を実行時にコンパイルします。
 - ゼロコピー D3D11VA デコードテクスチャ相互運用：デコードされた `ID3D11Texture2D` surface を render device に共有し、CPU を経由しません。
 - YCbCr サンプリングと色空間変換（HLSL shader）、Metal と同じ pipeline model。
 - ゼロコピー D3D11VA luma plane 上で、生成した compute kernel によるニューラル / プラットフォームのスーパー解像度を実行します。計測によるバックエンド選択、RTX/Intel VSR、opt-in の Vulkan / D3D12 アクセラレータ sidecar を含みます（[スーパー解像度](#スーパー解像度) 参照）。アップスケール後の輝度は通常の 2x `R16_FLOAT` テクスチャで、decoded frame ごとにキャッシュされます。動かせないモードは理由付きで明示的に `Inactive` fallback を報告します。

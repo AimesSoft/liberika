@@ -844,6 +844,7 @@ impl PresenterRuntime {
 
     pub fn pause(&mut self) -> Result<()> {
         let result = self.player.pause();
+        self.take_scheduled_rate();
         if self.pending_playback_rate.is_some() {
             // A pending transition is measured against wall time while the
             // output is running. Pausing that output would otherwise leave the
@@ -916,6 +917,7 @@ impl PresenterRuntime {
         ) {
             return Ok(());
         }
+        self.take_scheduled_rate();
         let (snapshot, latency) = self.audio.rate(&self.player, next_rate, true);
         let bridge = audio_transition_bridge(snapshot, latency);
         if self.is_playing()
@@ -3689,7 +3691,17 @@ impl PresenterRuntime {
         self.audio.reset(&self.player);
     }
 
+    fn take_scheduled_rate(&mut self) {
+        if let Some(pending) = self.pending_playback_rate
+            && self.audio.take_rate(&self.player)
+        {
+            self.playback_rate = pending.rate;
+            self.pending_playback_rate = None;
+        }
+    }
+
     fn reset_audio_output_with_committed_rate(&mut self) {
+        self.take_scheduled_rate();
         self.pending_playback_rate = None;
         self.reset_audio_output();
         self.audio.rate(&self.player, self.playback_rate, false);
@@ -3706,6 +3718,7 @@ impl PresenterRuntime {
     }
 
     fn commit_pending_playback_rate_now(&mut self) -> Result<()> {
+        self.take_scheduled_rate();
         let Some(rate) = self.pending_playback_rate.map(|pending| pending.rate) else {
             return Ok(());
         };

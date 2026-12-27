@@ -37,6 +37,12 @@ Rust Player Core
 
 The HTTP Range source manages read-ahead and rewind caches with byte budgets. `http_read_ahead_bytes` defaults to 2 MiB (overridable with `ERIKA_HTTP_READAHEAD_BYTES`); `http_back_buffer_bytes` defaults to 16 MiB. C `ErikaOpenOptions` and Dart `open()` can override these per request. Stop, reopen, and close cancel the previous session's network tasks and release its resources.
 
+With default read-ahead, a small read at offset zero can learn the file size from the first GET and pass the remaining response to the prefetch worker. HTTP AVIO reads return up to 64 KiB at a time. After a seek, continuing a new GET from the seek offset requires a known size and a strong ETag for `If-Range`. Caller-supplied `Range` or `If-Range` headers disable these optimizations for GET reuse.
+
+On systems with more than four available logical CPUs, HTTP software playback of H.264 `yuv420p` up to 1920×1080 at 30 fps or less defaults to four decoder threads to reduce startup buffering. `ERIKA_VIDEO_DECODE_THREADS` takes precedence.
+
+On Windows, when the video frame rate multiplied by playback speed exceeds 60 fps, the active playback worker uses a high-resolution sleep between polls if the command queue is empty. The process timer resolution stays unchanged.
+
 For an HTTP(S) HLS input, FFmpeg parses the playlist and opens each child through Erika's `io_open` callback. Nested playlists, initialization sections, segments and AES-128 keys must share the entry URL's scheme, host and port. This restriction also applies to child redirects. Child requests use the session proxy and headers, with their own byte ranges and cancellation handles. FFmpeg's HTTP keepalive is off because the HTTP client pools these connections.
 
 Bundled builds need the HLS demuxer (`full`, `common` or `slim,streaming`) and the FFmpeg patch in `third_party/patches/ffmpeg-8.1.2`. Rebuild the native dependencies when updating from an older SDK. Unpatched system FFmpeg must recognize the requested HTTP(S) protocol before it will call the host for segments.
@@ -286,6 +292,7 @@ The primary renderer for Apple platforms:
 
 The native renderer for Windows (`renderer/d3d11.rs`):
 
+- Native Windows builds use the Windows SDK's `fxc.exe` to embed the built-in video, subtitle and danmaku shaders. Builds on other hosts or without `fxc.exe` compile the same HLSL at runtime.
 - Zero-copy D3D11VA decode-texture interop: decoded `ID3D11Texture2D` surfaces
   are shared into the render device, no CPU round-trip.
 - YCbCr sampling and color space conversion (HLSL shaders), same pipeline model

@@ -2202,6 +2202,16 @@ impl Player {
         self.send_playback_command(PlaybackCommand::SetPlaybackRate(rate))
     }
 
+    // The output thread must keep delivering PCM even if the decoder's
+    // bounded command queue is full. It can retry on the next audio cycle.
+    pub(crate) fn try_set_playback_rate(&self, rate: f64) -> bool {
+        self.optional_playback_commands().is_some_and(|commands| {
+            commands
+                .try_send(PlaybackCommand::SetPlaybackRate(rate))
+                .is_ok()
+        })
+    }
+
     pub fn add_external_subtitle(&self, uri: impl Into<String>) -> Result<SubtitleTrackConfig> {
         self.ensure_not_closed()?;
         let uri = uri.into();
@@ -2753,12 +2763,24 @@ fn run_playback_worker(
         loop_count = loop_count.saturating_add(1);
         let loop_started = std::time::Instant::now();
         let mut command_count = 0usize;
-        match commands.recv_timeout(playback_poll_interval(
+        let poll = playback_poll_interval(
             engine.state(),
             // A quiesced output cannot present the pending preview frame, so
             // fast polling for it would never terminate.
             engine.has_pending_paused_seek_frame() && !frame_output_quiesced,
-        )) {
+        );
+        // Windows can round a 2 ms channel timeout up to a 15.6 ms clock
+        // tick. That limits this worker to ~64 pictures/s. For faster video
+        // use Rust's high-resolution sleep only while the queue is empty.
+        #[cfg(target_os = "windows")]
+        let poll =
+            if !frame_output_quiesced && commands.is_empty() && engine.needs_precise_video_poll() {
+                thread::sleep(poll);
+                Duration::ZERO
+            } else {
+                poll
+            };
+        match commands.recv_timeout(poll) {
             Ok(command) => {
                 command_count += 1;
                 observe_audio_pump_command(engine.state(), &mut last_audio_observation, &command);
@@ -4460,6 +4482,24 @@ mod tests {
             worker: None,
         });
         receiver
+    }
+
+    #[test]
+    fn audio_rate_commit_retries_without_blocking_a_full_command_queue() {
+        let player = Player::new(PlayerConfig::default());
+        let commands = install_test_runtime(&player, 1);
+        assert!(player.try_set_playback_rate(1.5));
+        assert!(!player.try_set_playback_rate(2.0));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(PlaybackCommand::SetPlaybackRate(1.5))
+        ));
+        assert!(player.try_set_playback_rate(2.0));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(PlaybackCommand::SetPlaybackRate(2.0))
+        ));
+        assert!(commands.is_empty());
     }
 
     fn play_with_test_commit(

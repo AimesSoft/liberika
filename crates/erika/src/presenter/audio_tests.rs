@@ -131,6 +131,34 @@ fn wait_for_playback(
 
 #[test]
 #[ignore = "requires an active native audio output route"]
+fn muted_rate_change_survives_a_blocked_renderer() {
+    let mut p = PresenterRuntime::new(PresenterConfig::default()).unwrap();
+    p.renderer = Box::<VideoSink>::default();
+    p.set_muted(true);
+    let file = crate::test_manifest_dir().join("testdata/playback/playback-fixture.mkv");
+    p.open(MediaRequest::new(file.to_string_lossy())).unwrap();
+    p.play().unwrap();
+    let before = wait_for_playback(&mut p, |s| {
+        s.audio_output_read_frames >= 4_800 && s.audio_output_queued_frames >= 9_600
+    });
+    p.set_playback_rate(2.0).unwrap();
+    // No presenter ticks while the old-rate queue drains.
+    std::thread::sleep(Duration::from_millis(1600));
+    let after = p.runtime_snapshot();
+    assert_eq!(p.player.playback_snapshot().clock.rate(), 2.0);
+    assert!(after.audio_output_read_frames - before.audio_output_read_frames > 65_000);
+    assert_eq!(
+        after.audio_output_underflow_frames,
+        before.audio_output_underflow_frames
+    );
+    p.render_tick(0.0).unwrap();
+    assert!(p.pending_playback_rate.is_none());
+    assert_eq!(p.playback_rate, 2.0);
+    p.close().unwrap();
+}
+
+#[test]
+#[ignore = "requires an active native audio output route"]
 fn muted_file_survives_blocked_render_and_track_changes() {
     let mut p = PresenterRuntime::new(PresenterConfig::default()).unwrap();
     p.renderer = Box::<VideoSink>::default();

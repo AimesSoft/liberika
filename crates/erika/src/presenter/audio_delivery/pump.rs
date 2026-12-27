@@ -50,6 +50,7 @@ pub(super) struct Pump {
     pub current: Snapshot,
     settings: Settings,
     last_clock: ClockReport,
+    rate_deadline: Option<Instant>,
     input_closed: bool,
     tail: Tail,
 }
@@ -106,12 +107,16 @@ impl Pump {
             settings,
             current: Snapshot::default(),
             last_clock: ClockReport::default(),
+            rate_deadline: None,
             input_closed: false,
             tail: Tail::Receiving,
         }
     }
 
     pub fn control(&mut self, player: &Player, command: Command) -> Duration {
+        if command.parks() {
+            self.rate_deadline = None;
+        }
         let mut latency = Duration::ZERO;
         match command {
             Command::Pause => {
@@ -136,7 +141,13 @@ impl Pump {
                 self.settings.volume = volume;
                 self.output.set_volume(volume);
             }
+            Command::TakeRate => {
+                self.rate_deadline = None;
+                return Duration::ZERO;
+            }
             Command::Rate { rate, transition } => {
+                self.current.rate_committed = false;
+                self.rate_deadline = None;
                 player.invalidate_audio_clock();
                 self.settings.rate = rate;
                 self.settings.transition = transition;
@@ -149,6 +160,18 @@ impl Pump {
             Command::Park => {}
         }
         self.sample(player, false);
+        if matches!(
+            command,
+            Command::Rate {
+                transition: true,
+                ..
+            }
+        ) && self.current.started
+        {
+            self.rate_deadline =
+                crate::presenter::audio_transition_bridge(self.current.clock, latency)
+                    .map(|bridge| Instant::now() + bridge);
+        }
         latency
     }
 
@@ -160,6 +183,18 @@ impl Pump {
         status: AudioDeliveryStatus,
         publish: impl FnOnce(Snapshot),
     ) -> Wait {
+        // The device is already consuming new PCM at the requested rate.
+        // Once the old queue has played out, advance the decoder clock even
+        // if a blocked renderer has stopped delivering display ticks.
+        if self.rate_deadline.is_some_and(|at| Instant::now() >= at)
+            && player.try_set_playback_rate(self.settings.rate)
+        {
+            self.rate_deadline = None;
+            self.settings.transition = false;
+            self.current.rate_committed = true;
+            player.invalidate_audio_clock();
+            self.last_clock = ClockReport::default();
+        }
         let wait = self.deliver(player, input, gate, status.finishing);
         // Consumers can close the device as soon as they see Ended. Publish
         // the final counters before allowing the playback thread to do so.

@@ -5195,15 +5195,25 @@ mod tests {
                     .range(crate::renderer::pipeline::ColorRange::Full),
                 inner: Some(upload.textures),
             };
-            let rgba = renderer
-                .capture_video_frame_rgba(
-                    VideoRenderFrame::new(&frame),
-                    Some(OverlayRenderFrame::new(&overlay)),
-                    Some(DanmakuRenderFrame::new(&plan)),
-                    32,
-                    24,
-                )
-                .unwrap();
+            // One renderer can finish the shared gamut LUT while the other
+            // is starting up. Compare two SDR captures with the same LUT state.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let rgba = loop {
+                let rgba = renderer
+                    .capture_video_frame_rgba(
+                        VideoRenderFrame::new(&frame),
+                        Some(OverlayRenderFrame::new(&overlay)),
+                        Some(DanmakuRenderFrame::new(&plan)),
+                        32,
+                        24,
+                    )
+                    .unwrap();
+                if renderer.gamut_lut.ready().is_some() {
+                    break rgba;
+                }
+                assert!(std::time::Instant::now() < deadline, "gamut LUT timed out");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
             assert_eq!(renderer.active_output_mode(), mode);
             rgba
         };
