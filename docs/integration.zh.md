@@ -30,8 +30,8 @@ overlay 和呈现,宿主提供一个 surface 并每帧调一次 `render_tick`。
   bundled / system 四种包的选择。Rust `PresenterRuntime::export_frame_dmabuf(w, h, scale)`
   输出合成后的线性 RGBA8 dma-buf，通过一次同设备 GPU 拷贝生成；C API 不变。
   [纹理指南](external_textures.zh.md)说明 stride、offset 与缓冲槽复用约束。
-  Bilibili mode 7 支持定位、直线运动、时长和透明度渐变，尚不支持旋转、多行、mode 8 / 9。
-  直接构造普通 Rust `DanmakuItem` 时新增 `special: None`；XML / JSON 解析入口自动填充。
+  当前源码还支持 [mode 7](danmaku_architecture.md) 多行文字、Z 轴旋转、定时路径和透明度渐变。导入时跳过 mode 8 和 9。
+  直接构造普通 Rust `DanmakuItem` 时使用 `special: None`。XML 和 JSON 解析入口自动填充。
 
 ## 1. 选择 handle 族
 
@@ -59,7 +59,7 @@ create ──▶ attach surface ──▶ open ──▶ play ──▶ (render_
 
 ```c
 ErikaPresenterConfig cfg = {
-    .output_mode  = ErikaPresenterOutputMode_Sdr,   // AppleEdr 或 Android ExtendedLinear
+    .output_mode  = ErikaPresenterOutputMode_Sdr,   // AppleEdr 或 Android Auto / ExtendedLinear
     .edr_headroom = 1.0f,                            // 请求的内容 headroom 上限
     .video_alpha_mode = ErikaVideoAlphaMode_Opaque,
     .luma_upscaler = ErikaLumaUpscalerMode_Off,      // 或任意 ErikaLumaUpscalerMode，如 ArtCnnC4F16
@@ -209,9 +209,13 @@ C ABI 的 `ErikaPresenterConfig` 目前不提供渲染器选择；Rust 宿主可
 `wl_surface*` 与 `wl_display*`。这些句柄由宿主持有，detach 完成后再释放。
 构建依赖与示例在 [Linux 接入](linux.zh.md)。
 
+### Android Auto / HDR10
+
+Android 的 `Auto` 可为不透明 HDR 视频选择 10 位 BT.2020/PQ 交换链。仅在当前显示器报告支持 HDR10 时传入 `extended_linear = true`，直接合成的 `SurfaceView` 使用 `direct_composition = true`。呈现后检查 `active_encoding == ErikaActiveOutputEncoding_Hdr10Pq`。设备验收和回退码见[渲染指南](rendering.zh.md)。
+
 ### Android extended-linear scRGB
 
-Android `ExtendedLinear` 是 FP16 extended-linear scRGB，不是 HDR10/PQ。原生宿主必须从
+Android 的 `ExtendedLinear` 使用 FP16 线性 scRGB。原生宿主必须从
 直接合成的 `SurfaceView` 取得 `ANativeWindow`（Flutter 插件使用 Hybrid Composition），
 并把探测到的输出能力传入 attach：
 
@@ -337,6 +341,7 @@ iOS Flutter 插件将 `CADisplayLink.targetTimestamp` 经 tick mailbox 传入此
 - **轨道:** `erika_presenter_tracks`(计数数组惯用法)、`select_audio_track` /
   `select_subtitle_track`(id `-1` 关闭字幕)、`add_external_subtitle`、
   `remove_subtitle_track`、`set_subtitle_scale`。
+- `erika_presenter_set_subtitle_layout` 接受 `ErikaSubtitleLayout_Picture`（0，默认画面区域）或 `ErikaSubtitleLayout_Output`（1，包含黑边）。JSON 命令 `setSubtitleLayout` 接受 `{"layout":1}`。设置用于后续绘制、截图和纹理导出，无效参数会保留当前设置。
 - **字幕样式:** `set_subtitle_font(family, file_path)` 与
   `set_subtitle_style(ErikaSubtitleStyle)`（字体、颜色、度量、字形属性、描边、
   对齐与边距）。两者都是回退值——未置起对应的 `override_mask` 位时 ASS 脚本保留

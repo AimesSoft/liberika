@@ -125,6 +125,12 @@ struct VideoPage {
 status. For audio-only playback, use `audioOnlyTick()` instead of rendering a
 surface.
 
+## Subtitle placement
+
+Import `ErikaSubtitleLayout` from the same package. Call
+`player.setSubtitleLayout(ErikaSubtitleLayout.Output)` to include black bars.
+`ErikaSubtitleLayout.Picture` restores the default video-relative placement.
+
 ## HTTP options
 
 For HTTP(S) playback, `open` accepts per-request headers, a read-ahead window,

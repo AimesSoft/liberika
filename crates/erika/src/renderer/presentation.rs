@@ -62,6 +62,23 @@ impl PresentationLayout {
         }
     }
 
+    /// Keep the script raster dimensions independent of the destination.
+    #[cfg(any(target_vendor = "apple", test))]
+    pub(crate) fn for_subtitles(
+        self,
+        layout: crate::core::SubtitleLayout,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        Self {
+            target_rect: layout.select(
+                self.target_rect,
+                [0., 0., self.drawable_width, self.drawable_height],
+            ),
+            ..self.with_source_size(width, height)
+        }
+    }
+
     /// Map a different raster coordinate space into the same displayed video
     /// rectangle, including its letterboxing and any custom aspect ratio.
     #[cfg_attr(
@@ -159,12 +176,24 @@ mod tests {
     #[test]
     fn supersampled_subtitles_keep_their_displayed_size_and_position() {
         let video = PresentationLayout::aspect_fit(1920, 1080, 1000, 1000);
-        let subtitles = video.with_source_size(3840, 2160);
+        let subtitles = video.for_subtitles(crate::core::SubtitleLayout::Picture, 3840, 2160);
         assert_eq!(subtitles.target_rect, video.target_rect);
         assert_rect_close(
             subtitles.map_source_rect(1200.0, 1920.0, 1440.0, 120.0),
             video.map_source_rect(600.0, 960.0, 720.0, 60.0),
         );
+    }
+
+    #[test]
+    fn output_subtitles_use_the_entire_drawable_even_when_supersampled() {
+        let video = PresentationLayout::aspect_fit(1920, 1080, 1000, 1000);
+        let subtitles = video.for_subtitles(crate::core::SubtitleLayout::Output, 2000, 2000);
+        assert_rect_close(subtitles.target_rect, [0., 0., 1000., 1000.]);
+        assert_rect_close(
+            subtitles.map_source_rect(100., 1800., 1800., 100.),
+            [50., 900., 900., 50.],
+        );
+        assert!(video.target_rect[1] > 0.);
     }
 
     #[test]

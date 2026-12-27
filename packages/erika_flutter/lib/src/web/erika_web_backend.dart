@@ -110,6 +110,7 @@ abstract interface class ErikaWebPlayerHandle {
   Future<String> fetchText(String uri);
   Future<void> addSubtitle(String text);
   Future<void> setSubtitleDelay(double seconds);
+  Future<void> setSubtitleLayout(String layout);
   Future<void> configureSubtitles({double? scale});
   Future<int> addDanmaku(String text);
   Future<void> clearDanmaku();
@@ -890,6 +891,13 @@ class _Session {
           'volume': volume.volume,
           'muted': volume.muted,
         });
+      case 'setSubtitleLayout':
+        final layout = arguments['layout'];
+        if (layout is! int || (layout != 0 && layout != 1)) {
+          throw ArgumentError.value(layout, 'layout', 'expected 0 or 1');
+        }
+        await handle.setSubtitleLayout(layout == 0 ? 'picture' : 'output');
+        return ok();
       case 'setSubtitleDelay':
         await handle.setSubtitleDelay(
           (arguments['delayMicros'] as num).toDouble() / 1e6,
@@ -947,6 +955,7 @@ class _Session {
           'methods': <String>[
             'setMuted',
             'volume',
+            'setSubtitleLayout',
             'setSubtitleDelay',
             'subtitleDelay',
             'trackSelection',

@@ -19,6 +19,10 @@ use crate::renderer::VideoFramePayload;
 use crate::subtitle::{DecodedSubtitleFrame, SubtitleTrackConfig};
 use crate::trace;
 
+mod audio_drain;
+pub(crate) use audio_drain::AudioDeliveryStatus;
+use audio_drain::AudioDrain;
+
 static NEXT_PLAYER_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_EXTERNAL_SUBTITLE_TRACK_ID: AtomicU64 = AtomicU64::new(1);
 const EXTERNAL_SUBTITLE_TRACK_ID_BASE: i64 = 1_000_000;
@@ -26,7 +30,7 @@ const EXTERNAL_SUBTITLE_TRACK_ID_BASE: i64 = 1_000_000;
 // PCM playback duration rather than raw frame count so short-frame codecs
 // (such as 40-sample TrueHD) do not starve in the worker loop under timer
 // jitter or fast playback rates.
-const AUDIO_PREFILL_AFTER_VIDEO_DURATION_LIMIT: Duration = Duration::from_millis(160);
+const AUDIO_PREFILL_AFTER_VIDEO_DURATION_LIMIT: Duration = crate::audio::AUDIO_PREFILL_BURST;
 const AUDIO_PREFILL_PACKET_BUDGET: usize = 6;
 const AUDIO_PREFILL_TIME_BUDGET: Duration = Duration::from_millis(5);
 // Keep producer prefill aligned with the output queue high-water mark. This
@@ -35,7 +39,7 @@ const AUDIO_PREFILL_TIME_BUDGET: Duration = Duration::from_millis(5);
 const AUDIO_PREFILL_LOW_WATER: Duration = crate::audio::AUDIO_OUTPUT_QUEUE_HIGH_WATER;
 const AUDIO_CLOCK_SNAPSHOT_STALE_AFTER: Duration = Duration::from_millis(500);
 const PLAYBACK_STARVATION_GRACE: Duration = Duration::from_millis(500);
-const AUDIO_OUTPUT_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const AUDIO_OUTPUT_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(10);
 const POSITION_EVENT_INTERVAL: Duration = Duration::from_millis(100);
 const FRAME_OUTPUT_BARRIER_TIMEOUT: Duration = Duration::from_secs(2);
 const SUBTITLE_FRAME_HANDOFF_MIN_CAPACITY: usize = 1024;
@@ -113,7 +117,7 @@ impl Default for PlayerId {
     }
 }
 
-fn next_external_subtitle_track_id() -> i64 {
+pub(crate) fn next_external_subtitle_track_id() -> i64 {
     let offset = NEXT_EXTERNAL_SUBTITLE_TRACK_ID.fetch_add(1, Ordering::Relaxed);
     EXTERNAL_SUBTITLE_TRACK_ID_BASE.saturating_add(offset.min(i64::MAX as u64) as i64)
 }
@@ -163,6 +167,61 @@ pub enum MediaSourceHint {
     Http,
 }
 
+/// An external sidecar subtitle attached alongside a media request at open time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalSubtitleSource {
+    pub uri: String,
+    pub title: Option<String>,
+    pub language: Option<String>,
+    /// Explicitly chosen by the user for this media (e.g. restored manually
+    /// attached subtitle), taking precedence over language-ranked candidates.
+    pub preferred: bool,
+}
+
+impl ExternalSubtitleSource {
+    pub fn new(uri: impl Into<String>) -> Self {
+        Self {
+            uri: uri.into(),
+            title: None,
+            language: None,
+            preferred: false,
+        }
+    }
+
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        let title = title.into();
+        if !title.trim().is_empty() {
+            self.title = Some(title);
+        }
+        self
+    }
+
+    pub fn with_language(mut self, language: impl Into<String>) -> Self {
+        let language = language.into();
+        if !language.trim().is_empty() {
+            self.language = Some(language);
+        }
+        self
+    }
+
+    pub fn with_preferred(mut self, preferred: bool) -> Self {
+        self.preferred = preferred;
+        self
+    }
+}
+
+impl From<String> for ExternalSubtitleSource {
+    fn from(uri: String) -> Self {
+        Self::new(uri)
+    }
+}
+
+impl From<&str> for ExternalSubtitleSource {
+    fn from(uri: &str) -> Self {
+        Self::new(uri)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct MediaRequest {
     pub uri: String,
@@ -185,6 +244,15 @@ pub struct MediaRequest {
     /// so the first frame presented is the one at this position, not the
     /// media's first. `None` (or zero, or past the end) opens at the start.
     pub start_position: Option<Duration>,
+    /// Ordered BCP-47 / ISO-639 language preferences (e.g. `["ja", "zh-Hans"]`)
+    /// used to select the initial audio track when opening media.
+    pub preferred_audio_languages: Vec<String>,
+    /// Ordered BCP-47 / ISO-639 language preferences (e.g. `["zh-Hans", "zh"]`)
+    /// used to select the initial subtitle track when opening media.
+    pub preferred_subtitle_languages: Vec<String>,
+    /// External sidecar subtitles to open alongside the media so they take part
+    /// in initial subtitle ranking without flashing an embedded track first.
+    pub external_subtitles: Vec<ExternalSubtitleSource>,
 }
 
 /// Hand-written so that credentials carried by custom headers (`Authorization`,
@@ -206,6 +274,12 @@ impl std::fmt::Debug for MediaRequest {
             .field("http_read_ahead_bytes", &self.http_read_ahead_bytes)
             .field("http_back_buffer_bytes", &self.http_back_buffer_bytes)
             .field("http_proxy", &self.http_proxy.as_ref().map(|_| "REDACTED"))
+            .field("preferred_audio_languages", &self.preferred_audio_languages)
+            .field(
+                "preferred_subtitle_languages",
+                &self.preferred_subtitle_languages,
+            )
+            .field("external_subtitles", &self.external_subtitles)
             .finish()
     }
 }
@@ -220,10 +294,59 @@ impl MediaRequest {
             http_back_buffer_bytes: None,
             http_proxy: None,
             start_position: None,
+            preferred_audio_languages: Vec::new(),
+            preferred_subtitle_languages: Vec::new(),
+            external_subtitles: Vec::new(),
         }
     }
 
-    /// Opens at [position] instead of the start (see [`Self::start_position`]).
+    /// Sets ordered BCP-47 / ISO-639 language tags preferred for automatic
+    /// audio track selection on open.
+    pub fn with_preferred_audio_languages<I, S>(mut self, languages: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.preferred_audio_languages = languages
+            .into_iter()
+            .map(Into::into)
+            .map(|tag| tag.trim().to_string())
+            .filter(|tag| !tag.is_empty())
+            .collect();
+        self
+    }
+
+    /// Sets ordered BCP-47 / ISO-639 language tags preferred for automatic
+    /// subtitle track selection on open.
+    pub fn with_preferred_subtitle_languages<I, S>(mut self, languages: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.preferred_subtitle_languages = languages
+            .into_iter()
+            .map(Into::into)
+            .map(|tag| tag.trim().to_string())
+            .filter(|tag| !tag.is_empty())
+            .collect();
+        self
+    }
+
+    /// Attaches external sidecar subtitles to open alongside the media.
+    pub fn with_external_subtitles<I, S>(mut self, subtitles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<ExternalSubtitleSource>,
+    {
+        self.external_subtitles = subtitles
+            .into_iter()
+            .map(Into::into)
+            .filter(|source| !source.uri.trim().is_empty())
+            .collect();
+        self
+    }
+
+    /// Opens at `position` (see [`Self::start_position`]).
     /// Zero is treated as `None`.
     pub fn with_start_position(mut self, position: Option<Duration>) -> Self {
         self.start_position = position.filter(|position| !position.is_zero());
@@ -359,9 +482,15 @@ pub struct TrackInfo {
     /// The Dolby Vision profile the container signals for a video track
     /// (`dvcC`/`dvvC`), `None` when it signals none.
     pub dolby_vision_profile: Option<u8>,
+    pub is_default: bool,
+    pub is_forced: bool,
+    pub is_hearing_impaired: bool,
+    pub is_comment: bool,
+    pub is_dub: bool,
     pub selected: bool,
     pub source: TrackSource,
     pub can_remove: bool,
+    pub uri: Option<String>,
 }
 
 impl TrackInfo {
@@ -383,9 +512,15 @@ impl TrackInfo {
             bit_rate: None,
             frame_rate: None,
             dolby_vision_profile: None,
+            is_default: false,
+            is_forced: false,
+            is_hearing_impaired: false,
+            is_comment: false,
+            is_dub: false,
             selected: false,
             source: TrackSource::Embedded,
             can_remove: false,
+            uri: None,
         }
     }
 
@@ -588,6 +723,26 @@ pub struct PlayerSubtitleFrame {
     pub generation: u64,
 }
 
+/// Coordinate space for subtitles on playback surfaces, captures and exports.
+/// Video always keeps its aspect ratio. Danmaku always use the whole output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubtitleLayout {
+    /// Preserve the current picture-relative placement, including ASS signs.
+    #[default]
+    Picture,
+    /// Lay out subtitles on the output canvas, including any letterboxing.
+    Output,
+}
+
+impl SubtitleLayout {
+    pub(crate) fn select<T>(self, picture: T, output: T) -> T {
+        match self {
+            Self::Picture => picture,
+            Self::Output => output,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RenderFrameContext<'a> {
     pub media_time: Duration,
@@ -603,6 +758,49 @@ pub struct RendererFrameCapture {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+/// Write just the visible RGBA bytes. A C host can supply uninitialized
+/// memory. Never touch padding or a short destination, even on the first row.
+pub(crate) fn copy_flutter_pixels(
+    width: u32,
+    height: u32,
+    stride: usize,
+    source: &[u8],
+    destination: &mut [std::mem::MaybeUninit<u8>],
+) -> Result<(u32, u32)> {
+    let invalid = || PlayerError::Renderer("invalid Flutter readback layout".into());
+    let pitch = (width as usize).checked_mul(4).ok_or_else(invalid)?;
+    let rows = height as usize;
+    let bytes = pitch.checked_mul(rows).ok_or_else(invalid)?;
+    let span = rows
+        .checked_sub(1)
+        .and_then(|n| n.checked_mul(stride))
+        .and_then(|n| n.checked_add(pitch))
+        .ok_or_else(invalid)?;
+    if pitch == 0 || stride < pitch || source.len() < span {
+        return Err(invalid());
+    }
+    let dst = destination
+        .get_mut(..bytes)
+        .ok_or_else(|| PlayerError::Renderer("Flutter RGBA buffer too small".into()))?;
+    let copy = |src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>]| {
+        assert_eq!(src.len(), dst.len());
+        // SAFETY: u8 and MaybeUninit<u8> have identical layout. Both
+        // slices have the same length and the mutable borrow is exclusive.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast(), dst.len()) };
+    };
+    if stride == pitch {
+        copy(&source[..bytes], dst);
+    } else {
+        for (src, dst) in source[..span]
+            .chunks(stride)
+            .zip(dst.chunks_exact_mut(pitch))
+        {
+            copy(&src[..pitch], dst);
+        }
+    }
+    Ok((width, height))
 }
 
 const EXPORT_UNSUPPORTED: &str = "native texture export is unsupported by this renderer; select WgpuFallback on Linux/Vulkan or Apple/Metal";
@@ -936,18 +1134,20 @@ impl WgpuSurfaceHandle {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfaceOutputCapabilities {
-    /// The display/window host is eligible for an extended-linear signal.
+    /// Host eligibility for the requested signal. For Android Auto this
+    /// requires HDR_TYPE_HDR10 on the presenting display. In ExtendedLinear
+    /// mode it reports scRGB eligibility. The C field keeps its original name.
     pub extended_linear: bool,
     /// The native surface bypasses Flutter texture-layer composition.
     ///
-    /// Android: a SurfaceView hosted with Hybrid Composition (extended-linear HDR).
+    /// Android: a SurfaceView hosted with Hybrid Composition.
     /// Windows D3D11: create an `IDXGISwapChain1` with
     /// `CreateSwapChainForComposition` instead of `CreateSwapChainForHwnd`.
     /// Default `false` leaves the HWND swap-chain path unchanged.
     pub direct_composition: bool,
     /// Requested display headroom ratio relative to SDR reference white.
     pub desired_headroom: f32,
-    /// Host-side reason why extended-linear eligibility is unavailable. This
+    /// Host-side reason why the requested signal is unavailable. This
     /// keeps display/API failures queryable after the renderer falls back.
     pub fallback_reason: crate::renderer::output::OutputFallbackReason,
 }
@@ -1042,6 +1242,17 @@ pub trait RendererBackend {
     /// caller fall back to a test frame.
     fn render_current_frame(&mut self, context: RenderFrameContext<'_>) -> Result<bool>;
 
+    /// Applies to playback and offscreen targets. Custom backends that only
+    /// implement picture-relative positioning can use the default.
+    fn set_subtitle_layout(&mut self, layout: SubtitleLayout) -> Result<()> {
+        match layout {
+            SubtitleLayout::Picture => Ok(()),
+            SubtitleLayout::Output => Err(PlayerError::Renderer(
+                "full-output subtitles are unsupported by this renderer".into(),
+            )),
+        }
+    }
+
     /// Requests immutable overlay ownership when the backend can retain it
     /// without copying. The presenter allocates shared frames only on demand.
     fn prefers_shared_overlay(&self) -> bool {
@@ -1121,6 +1332,22 @@ pub trait RendererBackend {
     /// the GPU by render_current_frame. The caller owns the returned bytes.
     fn take_flutter_frame(&mut self) -> Option<RendererFrameCapture> {
         None
+    }
+
+    /// Consume the same pending Flutter frame as `take_flutter_frame`, writing
+    /// tightly packed RGBA straight to caller storage. On success the first
+    /// `width * height * 4` bytes have been initialized. A short buffer still
+    /// consumes the frame, matching the existing Linux C API.
+    fn copy_flutter_frame(
+        &mut self,
+        destination: &mut [std::mem::MaybeUninit<u8>],
+    ) -> Result<Option<(u32, u32)>> {
+        self.take_flutter_frame()
+            .map(|frame| {
+                let pitch = (frame.width as usize).saturating_mul(4);
+                copy_flutter_pixels(frame.width, frame.height, pitch, &frame.rgba, destination)
+            })
+            .transpose()
     }
 
     fn resource_stats(&self) -> RendererResourceStats {
@@ -1342,6 +1569,7 @@ struct PlayerInner {
     subscribers: Vec<Sender<PlayerEvent>>,
     video_frame_sender: Option<Sender<PlayerVideoFrame>>,
     audio_frame_sender: Option<Sender<PlayerAudioFrame>>,
+    audio_drain: Option<AudioDrain>,
     subtitle_frame_sender: Option<Sender<PlayerSubtitleFrame>>,
     subtitle_frame_backpressure_drops: u64,
 }
@@ -1535,6 +1763,7 @@ impl Player {
                 subscribers: Vec::new(),
                 video_frame_sender: None,
                 audio_frame_sender: None,
+                audio_drain: None,
                 subtitle_frame_sender: None,
                 subtitle_frame_backpressure_drops: 0,
             })),
@@ -1665,12 +1894,19 @@ impl Player {
     }
 
     pub fn subscribe_audio_frames(&self) -> Receiver<PlayerAudioFrame> {
+        self.subscribe_pcm(None)
+    }
+
+    pub(crate) fn subscribe_presenter_audio_frames(&self) -> Receiver<PlayerAudioFrame> {
+        self.subscribe_pcm(Some(AudioDrain::default()))
+    }
+
+    fn subscribe_pcm(&self, drain: Option<AudioDrain>) -> Receiver<PlayerAudioFrame> {
         let capacity = self.config.audio_frame_queue_capacity.max(1);
         let (sender, receiver) = bounded(capacity);
-        self.inner
-            .lock()
-            .expect("player mutex poisoned")
-            .audio_frame_sender = Some(sender);
+        let mut inner = self.inner.lock().expect("player mutex poisoned");
+        inner.audio_frame_sender = Some(sender);
+        inner.audio_drain = drain;
         receiver
     }
 
@@ -2583,7 +2819,17 @@ fn run_playback_worker(
         let last_audio_snapshot = audio_observation.map(|observation| observation.snapshot);
         let last_audio_snapshot_at = audio_observation.map(|observation| observation.captured_at);
 
-        engine.set_audio_output_active(audio_frame_output_is_active(&inner));
+        let (active, managed) = {
+            let inner = inner.lock().expect("player mutex poisoned");
+            (
+                inner.audio_frame_sender.is_some(),
+                inner.audio_drain.is_some(),
+            )
+        };
+        engine.set_audio_output_active(active);
+        if !frame_output_quiesced {
+            engine.update_audio_startup(managed, after_commands);
+        }
         if engine.state() != PlaybackRunState::Playing || frame_output_quiesced {
             audio_output_backpressure.reset();
         }
@@ -2600,7 +2846,9 @@ fn run_playback_worker(
 
         let mut produced_video_frame = false;
         if !frame_output_quiesced {
-            match engine.tick() {
+            match engine.tick_with_audio_drain(|| {
+                audio_drain::wait_for_output(&inner, playback_generation, Instant::now())
+            }) {
                 Ok(Some(frame)) => {
                     produced_video_frame = true;
                     let position = frame.pts.unwrap_or(frame.media_time);
@@ -3712,10 +3960,22 @@ fn sync_playback_clock_from_worker(
     last_executed_sequence: u64,
     last_worker_clock: &mut Option<(Duration, u64)>,
 ) {
-    let clock = engine.clock();
+    let mut clock = engine.clock();
     let now = Instant::now();
-    let media_time = clock.media_time_at(now);
     let mut inner = inner.lock().expect("player mutex poisoned");
+    // Cap only the public reading. A late device can still move the engine
+    // clock back to its actual playhead during a long final drain.
+    if let Some(end) = inner.duration
+        && clock.media_time_at(now) >= end
+        && inner
+            .audio_drain
+            .as_ref()
+            .is_some_and(|d| d.waiting(playback_generation, last_executed_sequence))
+    {
+        clock.seek(end, now);
+        clock.pause(now);
+    }
+    let media_time = clock.media_time_at(now);
     let shared_before = inner.playback_clock.media_time_at(now);
     let generation = playback_generation.max(1);
     let shared_generation = inner.playback_generation.max(1);
@@ -3988,14 +4248,6 @@ fn emit_video_frame_from_worker(inner: &Arc<Mutex<PlayerInner>>, frame: PlayerVi
     }
 }
 
-fn audio_frame_output_is_active(inner: &Arc<Mutex<PlayerInner>>) -> bool {
-    inner
-        .lock()
-        .expect("player mutex poisoned")
-        .audio_frame_sender
-        .is_some()
-}
-
 fn audio_frame_channel_metrics(inner: &Arc<Mutex<PlayerInner>>) -> (usize, usize) {
     let inner = inner.lock().expect("player mutex poisoned");
     let Some(sender) = inner.audio_frame_sender.as_ref() else {
@@ -4015,6 +4267,7 @@ fn try_emit_audio_frame_from_worker(
     frame: PlayerAudioFrame,
 ) -> AudioFrameEmitResult {
     let mut inner = inner.lock().expect("player mutex poisoned");
+    let generation = frame.generation;
     let result = {
         let Some(sender) = inner.audio_frame_sender.as_ref() else {
             return AudioFrameEmitResult::Disconnected(frame.frame);
@@ -4022,10 +4275,16 @@ fn try_emit_audio_frame_from_worker(
         sender.try_send(frame)
     };
     match result {
-        Ok(()) => AudioFrameEmitResult::Sent,
+        Ok(()) => {
+            if let Some(drain) = &mut inner.audio_drain {
+                drain.sent(generation);
+            }
+            AudioFrameEmitResult::Sent
+        }
         Err(TrySendError::Full(frame)) => AudioFrameEmitResult::Full(frame.frame),
         Err(TrySendError::Disconnected(frame)) => {
             inner.audio_frame_sender = None;
+            inner.audio_drain = None;
             AudioFrameEmitResult::Disconnected(frame.frame)
         }
     }
@@ -4079,6 +4338,7 @@ fn emit_subtitle_frame_from_worker(inner: &Arc<Mutex<PlayerInner>>, frame: Playe
 
 #[cfg(test)]
 mod tests {
+    mod drain;
     use super::*;
 
     #[test]
@@ -4257,8 +4517,7 @@ mod tests {
             false,
         );
 
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("testdata/playback/playback-fixture.mkv");
+        let path = crate::test_manifest_dir().join("testdata/playback/playback-fixture.mkv");
         let mut engine = VideoPlaybackEngine::open(
             &MediaRequest::new(path.to_string_lossy().as_ref()),
             PlaybackSessionConfig::default(),
@@ -5218,6 +5477,9 @@ mod tests {
             http_back_buffer_bytes: None,
             http_proxy: None,
             start_position: None,
+            preferred_audio_languages: Vec::new(),
+            preferred_subtitle_languages: Vec::new(),
+            external_subtitles: Vec::new(),
         };
         let mut engine = VideoPlaybackEngine::open(
             &request,
@@ -6088,7 +6350,7 @@ mod tests {
 
     #[test]
     fn invalid_external_subtitle_is_nonfatal_and_allows_replacement() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/playback");
+        let root = crate::test_manifest_dir().join("testdata/playback");
         let player = Player::new(PlayerConfig::default());
         player
             .open(MediaRequest::new(
@@ -6101,7 +6363,11 @@ mod tests {
         // Plain source text is readable but cannot be opened as a subtitle.
         assert!(
             player
-                .add_external_subtitle(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+                .add_external_subtitle(
+                    crate::test_manifest_dir()
+                        .join("Cargo.toml")
+                        .to_string_lossy()
+                )
                 .is_err()
         );
         assert_eq!(player.state(), PlayerState::Ready);
@@ -6162,7 +6428,7 @@ mod tests {
 
     #[test]
     fn container_chapters_reach_player_and_clear_on_reopen_or_failure() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+        let root = crate::test_manifest_dir().join("testdata");
         let chapter_file = root.join("chapters/chapters.mkv");
         let player = Player::new(PlayerConfig::default());
         player

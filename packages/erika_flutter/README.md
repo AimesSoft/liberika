@@ -55,6 +55,11 @@ await player.loadDanmakuFile('https://example.com/ep1.xml');
 await player.sendDanmaku('Hello');
 ```
 
+Subtitles use the video picture by default. To include black bars, call
+`await player.setSubtitleLayout(ErikaSubtitleLayout.output)`. Use
+`ErikaSubtitleLayout.picture` to restore picture-relative ASS positions.
+The method returns `false` if the native runtime lacks this command.
+
 Embedded ASS subtitles, including attached fonts, are rendered by the engine.
 
 ## Network media
@@ -87,9 +92,11 @@ Windows.
 
 ## HDR
 
-Apple platforms switch between SDR and EDR on their own. To request a mode,
-pass `outputMode` (`ErikaOutputMode.sdr`, `appleEdr`, or `extendedLinear` on
-Android):
+On Android, SDR is the default. For opaque video, `ErikaOutputMode.auto`
+uses a directly composed `SurfaceView` and selects HDR10 for HDR sources
+when the display, Vulkan swapchain and native window support BT.2020/PQ.
+SDR sources stay SDR. The FP16 scRGB path uses `ErikaOutputMode.extendedLinear`.
+Apple platforms can switch between SDR and EDR automatically.
 
 ```dart
 final player = ErikaPlayer(

@@ -4,12 +4,11 @@ use std::{
     fs::OpenOptions,
     io::Write,
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex},
-    thread,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Receiver;
 
 #[cfg(target_os = "android")]
 use crate::android::aaudio::{AAudioOutput, AAudioOutputConfig};
@@ -30,17 +29,16 @@ use crate::audio::{
     AudioClockSnapshot, AudioOutputBackend, AudioOutputRuntimeStats, AudioRingBufferConfig,
 };
 use crate::core::{
-    AudioOutputEvent, MediaRequest, PlatformSurface, PlaybackSnapshot, Player, PlayerAudioFrame,
-    PlayerConfig, PlayerSubtitleFrame, PlayerVideoFrame, RenderFrameContext, RendererBackend,
-    RendererBackendPreference, RendererRuntimeStats, SurfaceMetrics, TrackInfo, TrackSelection,
-    VideoDecoderEvent, VideoFrameImportFailure, pcm_audio_frame_playback_duration,
+    MediaRequest, PlatformSurface, PlaybackSnapshot, Player, PlayerAudioFrame, PlayerConfig,
+    PlayerSubtitleFrame, PlayerVideoFrame, RenderFrameContext, RendererBackend,
+    RendererBackendPreference, RendererRuntimeStats, SubtitleLayout, SurfaceMetrics, TrackInfo,
+    TrackSelection, VideoDecoderEvent, VideoFrameImportFailure,
 };
 use crate::danmaku::{
     DANMAKU_DEBUG_BUCKETS, DanmakuColor, DanmakuConfigChange, DanmakuDebugBucket,
     DanmakuFontSelection, DanmakuFrameLayout, DanmakuItem, DanmakuLayoutConfig, DanmakuMode,
-    DanmakuPreparedStats, DanmakuRenderPlan, DanmakuSession, DanmakuTextRasterizer,
-    DanmakuTimeline, DanmakuTrackInfo, DanmakuTrackSource, DanmakuViewport, DfmLayoutEngine,
-    DfmPreparedLayout, scroll_duration_for_viewport,
+    DanmakuPreparedStats, DanmakuPresentation, DanmakuRenderPlan, DanmakuSession, DanmakuTimeline,
+    DanmakuTrackInfo, DanmakuTrackSource, DanmakuViewport, DfmLayoutEngine, DfmPreparedLayout,
 };
 use crate::debug_hud::{DebugHud, DebugHudSnapshot};
 use crate::ffmpeg::DecoderBackend;
@@ -55,24 +53,17 @@ use crate::playback::VideoDecodePreference;
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 use crate::renderer::metal::MetalRenderer;
 use crate::renderer::metal::MetalRendererConfig;
-#[cfg(feature = "libass")]
 use crate::subtitle::{
-    AssTrackResources, LibassRenderConfig, LibassSubtitleRenderer, SubtitleBitmapSet,
-    SubtitleError, SubtitleRenderOutput, SubtitleRenderRequest, SubtitleRenderer,
-    decoded_subtitle_frames_to_ass_script_with_style,
-};
-use crate::subtitle::{
-    DecodedSubtitleFrame, MAX_MEMORY_SUBTITLE_FONT_BYTES, MAX_MEMORY_SUBTITLE_FONT_TOTAL_BYTES,
-    SubtitleAssStyle, SubtitleFontAttachment, SubtitleRendererCore, SubtitleStyleConfig,
-    SubtitleTrackConfig, SubtitleViewport, decoded_subtitle_frames_to_timeline,
+    MAX_MEMORY_SUBTITLE_FONT_BYTES, MAX_MEMORY_SUBTITLE_FONT_TOTAL_BYTES, SubtitleFontAttachment,
+    SubtitleStyleConfig, SubtitleTrackConfig,
 };
 use crate::trace;
 #[cfg(target_os = "windows")]
 use crate::windows::wasapi::{WasapiAudioOutput, WasapiAudioOutputConfig};
 use crate::{PlayerError, Result};
 
-const AUDIO_START_BUFFER: Duration = Duration::from_millis(250);
-// Bound each display tick by decoded PCM playback duration rather than raw
+const AUDIO_START_BUFFER: Duration = crate::audio::AUDIO_OUTPUT_QUEUE_HIGH_WATER;
+// Bound each delivery pass by decoded PCM playback duration rather than raw
 // frame count so short-frame codecs (such as 40-sample TrueHD) match the burst
 // headroom of 1024-sample AAC (~341 ms for 16 frames) and can refill the start
 // buffer, SoundTouch warmup, or buffering recovery in one tick while keeping
@@ -93,8 +84,6 @@ const DANMAKU_PREPARE_REFRESH_MARGIN: Duration = Duration::from_secs(4);
 const DANMAKU_FONT_SIZE_SETTLE: Duration = Duration::from_millis(120);
 const DANMAKU_FONT_SIZE_MAX_WAIT: Duration = Duration::from_millis(500);
 const DANMAKU_RESIZE_SETTLE: Duration = Duration::from_millis(100);
-const DANMAKU_PLAN_LOOKAHEAD: Duration = Duration::from_secs(8);
-const DANMAKU_PLAN_LOOKBACK_PADDING: Duration = Duration::from_secs(2);
 const DANMAKU_MOTION_TRACE_INTERVAL: Duration = Duration::from_millis(500);
 const DANMAKU_MOTION_BACKSTEP_EPSILON: f32 = 0.5;
 const DEFAULT_SUBTITLE_FONT_SCALE: f64 = 1.0;
@@ -136,6 +125,7 @@ struct SubtitleMemoryFonts {
     next_id: u64,
     registered: HashMap<u64, SubtitleMemoryFontEntry>,
     selected_ids: Vec<u64>,
+    selected: Arc<[SubtitleFontAttachment]>,
     generation: u64,
     selection_generation: u64,
 }
@@ -239,6 +229,8 @@ pub struct PresenterStats {
     pub rendered_test_frames: u64,
     pub pushed_audio_frames: u64,
     pub decoded_subtitle_frames: u64,
+    /// Non-empty playback overlays prepared after a video or subtitle update.
+    /// Multiple uploads consumed by a single clock sample count once.
     pub overlay_frames: u64,
     pub danmaku_frames: u64,
     pub danmaku_items: u64,
@@ -292,44 +284,16 @@ pub struct PresenterRuntimeSnapshot {
     pub last_render_test_duration: Duration,
 }
 
+mod audio_delivery;
+use audio_delivery::AudioDelivery;
+mod danmaku_planner;
+use danmaku_planner::{
+    AsyncDanmakuPlanResult, AsyncDanmakuPlanner, DanmakuPlanKey, danmaku_plan_window,
+};
 mod subtitle_resolution;
 use subtitle_resolution::SubtitleResolution;
-
-// Only renderers that use immutable ownership pay for an Arc allocation.
-// Public overlay/context APIs keep their borrowed Vec-based representation.
-#[derive(Debug)]
-enum CurrentOverlay {
-    Owned(OverlayFrame),
-    Shared(Arc<OverlayFrame>),
-}
-
-impl CurrentOverlay {
-    fn new(frame: OverlayFrame, share: bool) -> Self {
-        if share && frame.subtitle_planes.is_empty() && !frame.subtitle_alpha_planes.is_empty() {
-            Self::Shared(Arc::new(frame))
-        } else {
-            Self::Owned(frame)
-        }
-    }
-
-    fn shared_owner(&self) -> Option<&Arc<OverlayFrame>> {
-        match self {
-            Self::Shared(owner) => Some(owner),
-            Self::Owned(_) => None,
-        }
-    }
-}
-
-impl std::ops::Deref for CurrentOverlay {
-    type Target = OverlayFrame;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Owned(frame) => frame,
-            Self::Shared(owner) => owner,
-        }
-    }
-}
+mod subtitles;
+use subtitles::{CurrentOverlay, SubtitleFrameState};
 
 pub struct PresenterRuntime {
     player: Player,
@@ -338,11 +302,7 @@ pub struct PresenterRuntime {
     audio_frames: Receiver<PlayerAudioFrame>,
     subtitle_frames: Receiver<PlayerSubtitleFrame>,
     player_events: Receiver<crate::core::PlayerEvent>,
-    audio_output: Box<dyn AudioOutputBackend>,
-    audio_configured: bool,
-    audio_started: bool,
-    last_audio_clock_report: Option<AudioClockReportState>,
-    last_audio_runtime_stats: AudioOutputRuntimeStats,
+    audio: AudioDelivery,
     playback_rate: f64,
     pending_playback_rate: Option<PendingPlaybackRate>,
     audio_only_tick_active: bool,
@@ -350,8 +310,9 @@ pub struct PresenterRuntime {
     video_decode_resume_attempts: u32,
     latest_video_decoder: Option<VideoDecoderEvent>,
     current_overlay: Option<CurrentOverlay>,
+    overlay_input_pending: bool,
     debug_hud: DebugHud,
-    current_danmaku: Option<DanmakuRenderPlan>,
+    danmaku_presentation: DanmakuPresentation,
     /// Display and texture export only. Captures have their own opt-in flag.
     danmaku_composited: bool,
     current_danmaku_prepared: Option<CurrentDanmakuPrepared>,
@@ -380,6 +341,7 @@ pub struct PresenterRuntime {
     muted: bool,
     subtitle_resolution: SubtitleResolution,
     subtitle_style: SubtitleStyleConfig,
+    subtitle_layout: SubtitleLayout,
     subtitle_memory_fonts: SubtitleMemoryFonts,
     subtitles: SubtitleFrameState,
     overlay: OverlayTimeline,
@@ -458,68 +420,17 @@ fn should_report_video_frame_backpressure(drop_count: u64) -> bool {
     drop_count == 1 || drop_count.is_power_of_two()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AudioClockReportState {
-    media_time: Duration,
-    queued_frames: usize,
-    read_frames: u64,
-    underflow_frames: u64,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct PendingPlaybackRate {
     rate: f64,
     commit_at: Instant,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct DanmakuPlanKey {
-    media_time: Duration,
-    viewport: DanmakuViewport,
-    generation: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct AsyncDanmakuPlanRequest {
-    key: DanmakuPlanKey,
-}
-
-#[derive(Debug)]
-struct AsyncDanmakuPlanResult {
-    request: AsyncDanmakuPlanRequest,
-    prepared: DfmPreparedLayout,
-    rasterizer: DanmakuTextRasterizer,
-    window_start: Duration,
-    window_end: Duration,
-    elapsed: Duration,
-}
-
-#[derive(Debug)]
-struct AsyncDanmakuPlannerState {
-    revision: u64,
-    config_revision: u64,
-    timeline: DanmakuTimeline,
-    config: DanmakuLayoutConfig,
-    rasterizer: DanmakuTextRasterizer,
-    latest_request: Option<AsyncDanmakuPlanRequest>,
-    invalidate_placement_history: bool,
-    shutdown: bool,
-}
-
-struct AsyncDanmakuPlanner {
-    shared: Arc<(Mutex<AsyncDanmakuPlannerState>, Condvar)>,
-    results: Receiver<AsyncDanmakuPlanResult>,
-    last_requested: Option<DanmakuPlanKey>,
-    #[cfg(target_os = "windows")]
-    worker: Option<thread::JoinHandle<()>>,
-}
-
 #[derive(Debug, Clone)]
 struct CurrentDanmakuPrepared {
-    request: AsyncDanmakuPlanRequest,
+    key: DanmakuPlanKey,
     // Paint edits only copy the window when another reader holds a snapshot.
     prepared: Arc<DfmPreparedLayout>,
-    rasterizer: DanmakuTextRasterizer,
     window_start: Duration,
     window_end: Duration,
 }
@@ -548,151 +459,6 @@ impl DanmakuFontSizeUpdate {
 
     fn ready(self, now: Instant) -> bool {
         now >= self.settle_at || now >= self.deadline
-    }
-}
-
-impl AsyncDanmakuPlanner {
-    fn new(
-        engine: DfmLayoutEngine,
-        timeline: DanmakuTimeline,
-        config: DanmakuLayoutConfig,
-    ) -> Self {
-        let rasterizer = engine.rasterizer_clone();
-        let state = AsyncDanmakuPlannerState {
-            revision: 0,
-            config_revision: 1,
-            timeline,
-            config,
-            rasterizer,
-            latest_request: None,
-            invalidate_placement_history: false,
-            shutdown: false,
-        };
-        let shared = Arc::new((Mutex::new(state), Condvar::new()));
-        let (result_tx, results) = crossbeam_channel::unbounded();
-        let worker_shared = Arc::clone(&shared);
-        let _worker = thread::Builder::new()
-            .name("erika-danmaku".to_string())
-            .spawn(move || run_async_danmaku_planner(worker_shared, result_tx, engine))
-            .expect("spawn erika danmaku planner");
-        Self {
-            shared,
-            results,
-            last_requested: None,
-            #[cfg(target_os = "windows")]
-            worker: Some(_worker),
-        }
-    }
-
-    fn set_timeline(&mut self, timeline: DanmakuTimeline) {
-        self.update_configuration(Some(timeline), None);
-    }
-
-    fn clear_timeline(&mut self) {
-        self.update_configuration(Some(DanmakuTimeline::default()), None);
-    }
-
-    fn set_config(&mut self, config: DanmakuLayoutConfig, rasterizer: DanmakuTextRasterizer) {
-        self.last_requested = None;
-        let (lock, cvar) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.config = config;
-        state.rasterizer = rasterizer;
-        state.latest_request = None;
-        state.config_revision = state.config_revision.saturating_add(1);
-        state.revision = state.revision.saturating_add(1);
-        cvar.notify_one();
-    }
-
-    fn set_paint_config(&mut self, config: DanmakuLayoutConfig) {
-        let (lock, _) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.config.opacity = config.opacity;
-        state.config.shadow_offset = config.shadow_offset;
-        state.config.shadow_style = config.shadow_style;
-        state.config.enabled = config.enabled;
-        // Do not leak a pending font-size preview into background preparation.
-        // Do not wake or invalidate an in-flight layout for a renderer-only
-        // change. The worker will adopt this revision before its next request.
-        state.config_revision = state.config_revision.saturating_add(1);
-    }
-
-    fn set_font_selection(&mut self, font_selection: DanmakuFontSelection) {
-        self.last_requested = None;
-        let (lock, cvar) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.rasterizer =
-            DanmakuTextRasterizer::for_config_and_selection(&state.config, &font_selection);
-        state.latest_request = None;
-        state.config_revision = state.config_revision.saturating_add(1);
-        state.revision = state.revision.saturating_add(1);
-        cvar.notify_one();
-    }
-
-    fn invalidate_requests(&mut self) {
-        self.last_requested = None;
-        let (lock, _) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.latest_request = None;
-    }
-
-    fn request_plan(&mut self, key: DanmakuPlanKey) {
-        if self.last_requested == Some(key) {
-            return;
-        }
-        self.last_requested = Some(key);
-        let request = AsyncDanmakuPlanRequest { key };
-        let (lock, cvar) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.latest_request = Some(request);
-        state.revision = state.revision.saturating_add(1);
-        cvar.notify_one();
-    }
-
-    fn try_recv(&self) -> Option<AsyncDanmakuPlanResult> {
-        self.results.try_recv().ok()
-    }
-
-    fn update_configuration(
-        &mut self,
-        timeline: Option<DanmakuTimeline>,
-        config: Option<DanmakuLayoutConfig>,
-    ) {
-        self.last_requested = None;
-        let (lock, cvar) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(timeline) = timeline {
-            if state.timeline != timeline {
-                state.timeline = timeline;
-                state.invalidate_placement_history = true;
-            }
-        }
-        if let Some(config) = config {
-            state.config = config;
-        }
-        state.latest_request = None;
-        state.config_revision = state.config_revision.saturating_add(1);
-        state.revision = state.revision.saturating_add(1);
-        cvar.notify_one();
-    }
-}
-
-impl Drop for AsyncDanmakuPlanner {
-    fn drop(&mut self) {
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.shutdown = true;
-            state.revision = state.revision.saturating_add(1);
-            cvar.notify_one();
-        }
-        // The Windows plugin unloads the native DLL after the last presenter.
-        // A shutdown notification alone leaves the worker executing (or even
-        // starting) in unmapped code. Release the state lock before joining.
-        #[cfg(target_os = "windows")]
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
@@ -829,18 +595,15 @@ impl PresenterRuntime {
         #[cfg(not(target_env = "ohos"))]
         let player = Player::new(config.player);
         let video_frames = player.subscribe_video_frames();
-        let audio_frames = player.subscribe_audio_frames();
+        let audio_frames = player.subscribe_presenter_audio_frames();
         let subtitle_frames = player.subscribe_subtitle_frames();
         let player_events = player.subscribe();
-        let mut danmaku_session = config
+        let danmaku_session = config
             .danmaku
             .map(DanmakuSession::from_timeline)
             .unwrap_or_default();
-        let danmaku_timeline = danmaku_session.active_timeline_clone();
-        let danmaku_config = config.danmaku_config;
-        let danmaku = DfmLayoutEngine::new(danmaku_timeline.clone(), danmaku_config.clone());
-        let danmaku_planner =
-            AsyncDanmakuPlanner::new(danmaku.clone(), danmaku_timeline, danmaku_config);
+        let danmaku = DfmLayoutEngine::new(DanmakuTimeline::default(), config.danmaku_config);
+        let danmaku_planner = AsyncDanmakuPlanner::new(&danmaku, danmaku_session.layout_source());
         Ok(Self {
             player,
             renderer,
@@ -848,11 +611,7 @@ impl PresenterRuntime {
             audio_frames,
             subtitle_frames,
             player_events,
-            audio_output: build_audio_output(config.audio),
-            audio_configured: false,
-            audio_started: false,
-            last_audio_clock_report: None,
-            last_audio_runtime_stats: AudioOutputRuntimeStats::default(),
+            audio: AudioDelivery::new(config.audio),
             playback_rate: 1.0,
             pending_playback_rate: None,
             audio_only_tick_active: false,
@@ -860,8 +619,9 @@ impl PresenterRuntime {
             video_decode_resume_attempts: 0,
             latest_video_decoder: None,
             current_overlay: None,
+            overlay_input_pending: false,
             debug_hud: DebugHud::new(),
-            current_danmaku: None,
+            danmaku_presentation: DanmakuPresentation::default(),
             danmaku_composited: true,
             current_danmaku_prepared: None,
             capture_danmaku: None,
@@ -882,6 +642,7 @@ impl PresenterRuntime {
             muted: false,
             subtitle_resolution: SubtitleResolution::default(),
             subtitle_style: SubtitleStyleConfig::default(),
+            subtitle_layout: SubtitleLayout::default(),
             subtitle_memory_fonts: SubtitleMemoryFonts::default(),
             subtitles: SubtitleFrameState::default(),
             overlay: config.overlay,
@@ -980,6 +741,11 @@ impl PresenterRuntime {
         }
         self.renderer.resize_surface(metrics)?;
         self.current_surface_metrics = Some(metrics);
+        if self.subtitle_layout == SubtitleLayout::Output
+            && previous_metrics.map(SurfaceMetrics::physical_size) != Some(metrics.physical_size())
+        {
+            self.refresh_current_overlay();
+        }
         let next_viewport = surface_metrics_to_viewport(metrics);
         let requires_relayout = self.move_danmaku_viewport(next_viewport);
         if self.danmaku_trace.enabled {
@@ -1005,7 +771,6 @@ impl PresenterRuntime {
                 self.danmaku_trace.last_surface_resize_log_at = Some(now);
             }
         }
-        self.last_audio_clock_report = None;
         Ok(())
     }
 
@@ -1022,15 +787,13 @@ impl PresenterRuntime {
             // only after the animation settles (also when playback is paused).
             self.danmaku_planner.invalidate_requests();
             self.danmaku_plan_replacement_pending =
-                self.current_danmaku_prepared.is_some() || self.current_danmaku.is_some();
+                self.current_danmaku_prepared.is_some() || self.danmaku_presentation.plan.is_some();
             self.danmaku_resize_settle_at = self
                 .danmaku_plan_replacement_pending
                 .then(|| Instant::now() + DANMAKU_RESIZE_SETTLE);
         }
         self.current_danmaku_viewport = Some(next_viewport);
-        if let Some(plan) = self.current_danmaku.as_mut() {
-            plan.retarget(next_viewport);
-        }
+        self.danmaku_presentation.retarget(next_viewport);
         self.request_current_danmaku_plan_for_current_time();
         requires_relayout
     }
@@ -1091,15 +854,7 @@ impl PresenterRuntime {
             let rate_result = self.commit_pending_playback_rate_now();
             return result.and(rate_result);
         }
-        if let Err(error) = self.audio_output.pause() {
-            self.stats.audio_failures += 1;
-            trace::diagnostic_at(
-                trace::LogLevel::Warn,
-                format!("Erika presenter audio pause failed: {error}"),
-            );
-        }
-        self.audio_started = false;
-        self.last_audio_clock_report = None;
+        self.audio.pause(&self.player);
         result
     }
 
@@ -1134,6 +889,7 @@ impl PresenterRuntime {
         self.clear_playback_visual_state(Duration::ZERO, TransitionFramePolicy::Clear);
         self.drain_pending_player_frames();
         self.latest_video_decoder = None;
+        self.stats = self.audio.shutdown(self.stats);
         let result = self.player.close();
         // Shutdown is joined at this point; no producer can refill a receiver.
         self.drain_pending_player_frames();
@@ -1160,14 +916,8 @@ impl PresenterRuntime {
         ) {
             return Ok(());
         }
-        self.player.invalidate_audio_clock();
-        self.audio_output.set_playback_rate(next_rate);
-        self.last_audio_clock_report = None;
-
-        let bridge = audio_transition_bridge(
-            self.audio_output.clock_snapshot(),
-            self.audio_output.queued_output_duration(),
-        );
+        let (snapshot, latency) = self.audio.rate(&self.player, next_rate, true);
+        let bridge = audio_transition_bridge(snapshot, latency);
         if self.is_playing()
             && let Some(bridge) = bridge
         {
@@ -1185,11 +935,12 @@ impl PresenterRuntime {
             self.reset_audio_output();
         }
         if let Err(error) = self.player.set_playback_rate(next_rate) {
-            self.audio_output.set_playback_rate(self.playback_rate);
+            self.audio.rate(&self.player, self.playback_rate, false);
             return Err(error);
         }
         self.playback_rate = next_rate;
         self.pending_playback_rate = None;
+        self.audio.rate(&self.player, next_rate, false);
         Ok(())
     }
 
@@ -1216,8 +967,8 @@ impl PresenterRuntime {
     }
 
     fn apply_volume(&mut self) {
-        self.audio_output
-            .set_volume(if self.muted { 0.0 } else { self.volume });
+        self.audio
+            .set_volume(&self.player, if self.muted { 0.0 } else { self.volume });
     }
 
     pub fn set_debug_hud_enabled(&mut self, enabled: bool) {
@@ -1226,6 +977,22 @@ impl PresenterRuntime {
 
     pub fn debug_hud_enabled(&self) -> bool {
         self.debug_hud.enabled()
+    }
+
+    /// Switch subtitle placement without seeking or changing the video fit.
+    /// A paused frame is re-rasterized for the new coordinate space.
+    pub fn set_subtitle_layout(&mut self, layout: SubtitleLayout) -> Result<()> {
+        if self.subtitle_layout != layout {
+            self.renderer.set_subtitle_layout(layout)?;
+            self.subtitle_layout = layout;
+            self.subtitle_resolution.reset_budget();
+            self.refresh_current_overlay();
+        }
+        Ok(())
+    }
+
+    pub fn subtitle_layout(&self) -> SubtitleLayout {
+        self.subtitle_layout
     }
 
     pub fn set_subtitle_scale(&mut self, scale: f64) {
@@ -1431,29 +1198,30 @@ impl PresenterRuntime {
             .subtitle_memory_fonts
             .selection_generation
             .saturating_add(1);
+        let fonts = &mut self.subtitle_memory_fonts;
+        fonts.selected = fonts
+            .selected_ids
+            .iter()
+            .filter_map(|id| {
+                fonts
+                    .registered
+                    .get(id)
+                    .map(|entry| entry.attachment.clone())
+            })
+            .collect();
         let selection = self.danmaku_font_selection();
-        self.danmaku.set_font_selection(selection.clone());
-        self.danmaku_planner.set_font_selection(selection);
+        if self.danmaku.set_font_selection(selection) {
+            self.danmaku_planner.set_config(&self.danmaku);
+        }
         self.clear_current_danmaku_state();
         self.bump_danmaku_generation();
         self.refresh_current_overlay();
     }
 
     fn danmaku_font_selection(&self) -> DanmakuFontSelection {
-        let fonts = self
-            .subtitle_memory_fonts
-            .selected_ids
-            .iter()
-            .filter_map(|id| {
-                self.subtitle_memory_fonts
-                    .registered
-                    .get(id)
-                    .map(|font| font.attachment.clone())
-            })
-            .collect::<Vec<_>>();
         DanmakuFontSelection::new(
             self.subtitle_memory_fonts.selection_generation,
-            Arc::from(fonts),
+            self.subtitle_memory_fonts.selected.clone(),
         )
     }
 
@@ -1540,18 +1308,20 @@ impl PresenterRuntime {
     }
 
     pub fn set_danmaku_track_enabled(&mut self, track_id: u64, enabled: bool) -> bool {
+        let version = self.danmaku_session.version();
         let updated = self.danmaku_session.set_track_enabled(track_id, enabled);
-        if updated {
+        if self.danmaku_session.version() != version {
             self.sync_danmaku_engine_timeline();
         }
         updated
     }
 
     pub fn set_danmaku_track_offset(&mut self, track_id: u64, offset_micros: i64) -> bool {
+        let version = self.danmaku_session.version();
         let updated = self
             .danmaku_session
             .set_track_offset(track_id, offset_micros);
-        if updated {
+        if self.danmaku_session.version() != version {
             self.sync_danmaku_engine_timeline();
         }
         updated
@@ -1600,7 +1370,8 @@ impl PresenterRuntime {
         match self.danmaku.apply_config(config.clone()) {
             DanmakuConfigChange::Unchanged => {}
             DanmakuConfigChange::PaintOnly => {
-                self.danmaku_planner.set_paint_config(config);
+                // Apply paint on the display thread, including to incoming
+                // plans. A pending font-size preview stays out of the worker.
                 if let Some(prepared) = &mut self.current_danmaku_prepared {
                     Arc::make_mut(&mut prepared.prepared).apply_paint_config(self.danmaku.config());
                 }
@@ -1611,7 +1382,7 @@ impl PresenterRuntime {
                     // complete after this call. Stop requesting more work and
                     // make every subsequent refresh keep the surface empty.
                     self.danmaku_planner.invalidate_requests();
-                    self.current_danmaku = None;
+                    self.danmaku_presentation = DanmakuPresentation::default();
                     self.danmaku_plan_replacement_pending = false;
                 }
             }
@@ -1632,8 +1403,7 @@ impl PresenterRuntime {
                     Arc::make_mut(&mut prepared.prepared).apply_paint_config(&config);
                 }
                 self.danmaku_font_size_update = None;
-                self.danmaku_planner
-                    .set_config(config, self.danmaku.rasterizer_clone());
+                self.danmaku_planner.set_config(&self.danmaku);
                 self.bump_danmaku_generation_for_config_change();
                 self.refresh_current_danmaku_plan_from_prepared();
                 // A paused player may not produce another video frame. Keep the
@@ -1675,10 +1445,7 @@ impl PresenterRuntime {
     /// Old snapshots are immutable, even across seeks or paint-only changes.
     pub fn danmaku_prepared(&self) -> Option<(Arc<DfmPreparedLayout>, u64)> {
         let current = self.active_danmaku_window()?;
-        Some((
-            Arc::clone(&current.prepared),
-            current.request.key.generation,
-        ))
+        Some((Arc::clone(&current.prepared), current.key.generation))
     }
 
     /// Queries placements in the prepared viewport, including letterbox bars.
@@ -1686,7 +1453,7 @@ impl PresenterRuntime {
     /// outside its bounds. This does not advance playback or prepare a window.
     pub fn danmaku_frame_layout(&self, media_time: Duration) -> Option<DanmakuFrameLayout> {
         let window = self.active_danmaku_window()?;
-        let key = window.request.key;
+        let key = window.key;
         if media_time < window.window_start || media_time > window.window_end {
             return Some(DanmakuFrameLayout::empty(
                 media_time,
@@ -1885,10 +1652,19 @@ impl PresenterRuntime {
         self.trace_current_danmaku_motion(time_seconds);
         self.last_danmaku_plan_duration = plan_started.elapsed();
         self.last_pump_duration = pump_started.elapsed();
-        let plan_time = self.current_danmaku.as_ref().map(|plan| plan.media_time);
-        let plan_generation = self.current_danmaku.as_ref().map(|plan| plan.generation);
+        let plan_time = self
+            .danmaku_presentation
+            .plan
+            .as_ref()
+            .map(|plan| plan.media_time);
+        let plan_generation = self
+            .danmaku_presentation
+            .plan
+            .as_ref()
+            .map(|plan| plan.generation);
         let plan_items = self
-            .current_danmaku
+            .danmaku_presentation
+            .plan
             .as_ref()
             .map_or(0, |plan| plan.items.len());
         self.trace_danmaku_time(
@@ -1954,7 +1730,8 @@ impl PresenterRuntime {
             None
         };
         let danmaku = self
-            .current_danmaku
+            .danmaku_presentation
+            .plan
             .as_ref()
             .filter(|_| self.danmaku_composited);
         let context = RenderFrameContext::new(self.current_media_time, self.current_generation)
@@ -1971,7 +1748,7 @@ impl PresenterRuntime {
             self.last_render_current_duration = Duration::ZERO;
             self.last_render_test_duration = Duration::ZERO;
             self.last_tick_duration = tick_started.elapsed();
-            return Ok(self.stats);
+            return Ok(self.stats());
         }
         let render_started = Instant::now();
         let render_result = if let Some(owner) = overlay_owner {
@@ -1984,13 +1761,7 @@ impl PresenterRuntime {
         self.last_render_test_duration = Duration::ZERO;
         match render_result {
             Ok(true) => {
-                self.stats.rendered_video_frames += 1;
-                self.presentation.on_render(
-                    frame_time,
-                    true,
-                    self.is_playing(),
-                    self.playback_rate,
-                );
+                self.record_video_presentation(frame_time);
             }
             Ok(false) => {
                 if self.render_test_pattern_when_idle {
@@ -2010,6 +1781,7 @@ impl PresenterRuntime {
         self.last_tick_duration = tick_started.elapsed();
         if trace::enabled() {
             let renderer = self.renderer.runtime_stats();
+            let audio = self.audio.snapshot();
             trace::log(format!(
                 "[erika-presenter-trace] stage=render_tick media={} player={} gen={} playing={} tick_ms={:.3} pump_ms={:.3} audio_ms={:.3} subtitle_ms={:.3} video_ms={:.3} clock_ms={:.3} plan_ms={:.3} render_ms={:.3} render_current_ms={:.3} render_test_ms={:.3} stats_video={} stats_audio={} stats_subtitle={} stats_overlay={} renderer_rendered={} renderer_offscreen={} renderer_gpu_ms={:.3} audio_queued={} audio_queued_ms={} audio_underflow={} output={}x{} danmaku_items={}",
                 duration_label(Some(self.current_media_time)),
@@ -2027,35 +1799,36 @@ impl PresenterRuntime {
                 self.last_render_current_duration.as_secs_f64() * 1000.0,
                 self.last_render_test_duration.as_secs_f64() * 1000.0,
                 self.stats.decoded_video_frames,
-                self.stats.pushed_audio_frames,
+                audio.combine(self.stats).pushed_audio_frames,
                 self.stats.decoded_subtitle_frames,
                 self.stats.overlay_frames,
                 renderer.rendered_frames,
                 renderer.offscreen_frames,
                 renderer.last_gpu_duration.as_secs_f64() * 1000.0,
-                self.audio_output
-                    .clock_snapshot()
+                audio
+                    .clock
                     .map(|snapshot| snapshot.queued_frames)
                     .unwrap_or(0),
-                self.audio_output
-                    .clock_snapshot()
+                audio
+                    .clock
                     .and_then(|snapshot| snapshot.queued_duration)
                     .map(|duration| duration.as_secs_f64() * 1000.0)
                     .unwrap_or(0.0),
-                self.audio_output
-                    .clock_snapshot()
+                audio
+                    .clock
                     .map(|snapshot| snapshot.underflow_frames)
                     .unwrap_or(0),
                 self.current_surface_metrics
                     .map_or(0, |metrics| metrics.physical_extent.width),
                 self.current_surface_metrics
                     .map_or(0, |metrics| metrics.physical_extent.height),
-                self.current_danmaku
+                self.danmaku_presentation
+                    .plan
                     .as_ref()
                     .map_or(0, |plan| plan.items.len()),
             ));
         }
-        Ok(self.stats)
+        Ok(self.stats())
     }
 
     /// Pumps subtitles, video and audio, then applies one clock sample. Plain
@@ -2076,11 +1849,7 @@ impl PresenterRuntime {
         self.last_video_pump_duration = video_started.elapsed();
 
         let audio_started = Instant::now();
-        // Publish a callback-observed disconnection before clock/push recovery
-        // advances the backend to recovering or stable during this tick.
-        self.report_audio_output_runtime_stats();
         self.pump_audio();
-        self.report_audio_output_runtime_stats();
         self.last_audio_pump_duration = audio_started.elapsed();
 
         let sync_started = Instant::now();
@@ -2096,6 +1865,9 @@ impl PresenterRuntime {
         self.last_clock_sync_duration = sync_started.elapsed();
     }
 
+    /// Drive background playback and suspend video decode. Continue ticking
+    /// through play, seek and rate transitions. The native output owner
+    /// services PCM and clock feedback while the display is unavailable.
     pub fn audio_only_tick(&mut self) -> Result<PresenterStats> {
         let tick_started = Instant::now();
         self.commit_pending_playback_rate()?;
@@ -2112,10 +1884,8 @@ impl PresenterRuntime {
         let pump_started = Instant::now();
         self.last_subtitle_pump_duration = Duration::ZERO;
         self.last_video_pump_duration = Duration::ZERO;
-        self.report_audio_output_runtime_stats();
         let audio_started = Instant::now();
         self.pump_audio();
-        self.report_audio_output_runtime_stats();
         self.last_audio_pump_duration = audio_started.elapsed();
         let sync_started = Instant::now();
         self.sync_media_time_from_player();
@@ -2126,7 +1896,7 @@ impl PresenterRuntime {
         self.last_render_test_duration = Duration::ZERO;
         self.last_pump_duration = pump_started.elapsed();
         self.last_tick_duration = tick_started.elapsed();
-        Ok(self.stats)
+        Ok(self.stats())
     }
 
     fn discard_pending_video_frames(&self) {
@@ -2243,9 +2013,10 @@ impl PresenterRuntime {
             .audio
             .and_then(|selected| tracks.iter().find(|track| track.id == selected));
         let renderer = self.renderer.runtime_stats();
-        let clock = self.audio_output.clock_snapshot();
+        let audio = self.audio.snapshot();
+        let clock = audio.clock;
         let output = self.renderer.output_status();
-        let audio_runtime = self.audio_output.runtime_stats();
+        let audio_runtime = audio.runtime;
         let surface = self.current_surface_metrics;
         let decoder = self.latest_video_decoder.as_ref();
         DebugHudSnapshot {
@@ -2307,7 +2078,8 @@ impl PresenterRuntime {
             output_headroom: output.active_headroom,
             output_fallback: output.fallback_reason.label().to_string(),
             danmaku_items: self
-                .current_danmaku
+                .danmaku_presentation
+                .plan
                 .as_ref()
                 .map_or(0, |plan| plan.items.len()),
             gpu_adapter: self.renderer.gpu_adapter_label(),
@@ -2344,7 +2116,8 @@ impl PresenterRuntime {
     /// Danmaku uses the current playback time and the requested pixel viewport
     /// (scale factor 1), independently of any display surface or render ticks.
     /// Layout is prepared synchronously in cached timeline windows. The debug
-    /// HUD is excluded. Audio output still needs the regular render ticks.
+    /// HUD is excluded. Capture does not start the audio device or drive
+    /// playback transitions. Use render or audio-only ticks for those.
     /// See [`Self::capture_frame_rgba`] for pixel layout and return semantics.
     pub fn capture_frame_rgba_with_danmaku(
         &mut self,
@@ -2413,10 +2186,7 @@ impl PresenterRuntime {
         let config_change = if capture.engine.config() == self.danmaku.config() {
             DanmakuConfigChange::Unchanged
         } else {
-            capture.engine.set_config_with_rasterizer(
-                self.danmaku.config().clone(),
-                self.danmaku.rasterizer_clone(),
-            )
+            capture.engine.sync_settings(self.danmaku.settings())
         };
         let needs_prepare = config_change == DanmakuConfigChange::Layout
             || capture
@@ -2426,13 +2196,12 @@ impl PresenterRuntime {
             || capture.window_end.saturating_sub(media_time) <= DANMAKU_PREPARE_REFRESH_MARGIN;
         if needs_prepare {
             let (window, window_start, window_end) = danmaku_plan_window(
-                self.danmaku_session.active_timeline(),
+                &self.danmaku_session.layout_source(),
                 media_time,
                 self.danmaku.config(),
                 viewport,
             );
             capture.engine.sync_timeline(&window);
-            capture.engine.recycle_raster_caches_if_needed();
             capture.engine.prepare(viewport, generation);
             capture.viewport = Some(viewport);
             capture.window_start = window_start;
@@ -2503,7 +2272,8 @@ impl PresenterRuntime {
         let overlay = self.capture_overlay(width, height);
         let retargeted;
         let danmaku = match self
-            .current_danmaku
+            .danmaku_presentation
+            .plan
             .as_ref()
             .filter(|_| self.danmaku_composited)
         {
@@ -2529,13 +2299,7 @@ impl PresenterRuntime {
         self.last_tick_duration = tick_started.elapsed();
         let frame = result.inspect_err(|_| self.stats.render_failures += 1)?;
         if frame.is_some() {
-            self.stats.rendered_video_frames += 1;
-            self.presentation.on_render(
-                Instant::now(),
-                true,
-                self.is_playing(),
-                self.playback_rate,
-            );
+            self.record_video_presentation(Instant::now());
         }
         Ok(frame)
     }
@@ -2598,7 +2362,8 @@ impl PresenterRuntime {
         let overlay = self.capture_overlay(width, height);
         let retargeted;
         let danmaku = match self
-            .current_danmaku
+            .danmaku_presentation
+            .plan
             .as_ref()
             .filter(|_| self.danmaku_composited)
         {
@@ -2624,19 +2389,21 @@ impl PresenterRuntime {
         self.last_tick_duration = tick_started.elapsed();
         let frame = result.inspect_err(|_| self.stats.render_failures += 1)?;
         if frame.is_some() {
-            self.stats.rendered_video_frames += 1;
-            self.presentation.on_render(
-                Instant::now(),
-                true,
-                self.is_playing(),
-                self.playback_rate,
-            );
+            self.record_video_presentation(Instant::now());
         }
         Ok(frame)
     }
 
     pub fn take_flutter_frame(&mut self) -> Option<crate::core::RendererFrameCapture> {
         self.renderer.take_flutter_frame()
+    }
+
+    /// Consume the pending Flutter frame into caller-owned RGBA storage.
+    pub fn copy_flutter_frame(
+        &mut self,
+        destination: &mut [std::mem::MaybeUninit<u8>],
+    ) -> Result<Option<(u32, u32)>> {
+        self.renderer.copy_flutter_frame(destination)
     }
 
     /// Selects the external Flutter texture written by the next render tick.
@@ -2659,20 +2426,8 @@ impl PresenterRuntime {
             .set_flutter_texture_buffer(raw_texture, width, height)
     }
 
-    fn capture_overlay(&mut self, width: u32, height: u32) -> OverlayFrame {
-        let capture_overlay_viewport = OverlayViewport::new(width, height);
-        let mut capture_overlay = self
-            .overlay
-            .render(self.current_media_time, capture_overlay_viewport);
-        let subtitle_style = self.subtitle_ass_style(capture_overlay.viewport);
-        let subtitle_time = self.subtitle_time(self.current_media_time);
-        self.subtitles
-            .append_to_overlay(subtitle_time, &mut capture_overlay, &subtitle_style);
-        capture_overlay
-    }
-
     pub fn stats(&self) -> PresenterStats {
-        self.stats
+        self.audio.snapshot().combine(self.stats)
     }
 
     pub fn runtime_snapshot(&self) -> PresenterRuntimeSnapshot {
@@ -2680,21 +2435,26 @@ impl PresenterRuntime {
         let resources = self.renderer.resource_stats();
         let output = self.renderer.output_status();
         let (current_danmaku_items, current_danmaku_atlas_version, current_danmaku_atlas_bytes) =
-            self.current_danmaku.as_ref().map_or((0, 0, 0), |plan| {
-                let atlas = plan.atlas.as_ref();
-                (
-                    plan.items.len(),
-                    atlas.map_or(0, |atlas| atlas.version),
-                    atlas.map_or(0, |atlas| atlas.required_len().saturating_mul(2)),
-                )
-            });
+            self.danmaku_presentation
+                .plan
+                .as_ref()
+                .map_or((0, 0, 0), |plan| {
+                    let atlas = plan.atlas.as_ref();
+                    (
+                        plan.items.len(),
+                        atlas.map_or(0, |atlas| atlas.version),
+                        atlas.map_or(0, |atlas| atlas.required_len().saturating_mul(2)),
+                    )
+                });
         let frame_stats = self
-            .current_danmaku
+            .danmaku_presentation
+            .plan
             .as_ref()
             .map_or(Default::default(), |plan| plan.frame_stats);
-        let audio_snapshot = self.audio_output.clock_snapshot();
+        let audio = self.audio.snapshot();
+        let audio_snapshot = audio.clock;
         PresenterRuntimeSnapshot {
-            stats: self.stats,
+            stats: audio.combine(self.stats),
             renderer,
             resources,
             output,
@@ -2706,7 +2466,7 @@ impl PresenterRuntime {
                 .map_or(0, |snapshot| snapshot.written_frames),
             audio_output_underflow_frames: audio_snapshot
                 .map_or(0, |snapshot| snapshot.underflow_frames),
-            audio_output_runtime_stats: self.audio_output.runtime_stats(),
+            audio_output_runtime_stats: audio.runtime,
             media_time: self.current_media_time,
             generation: self.current_generation,
             playing: self.is_playing(),
@@ -2796,7 +2556,8 @@ impl PresenterRuntime {
             json!({ "trackId": track.id, "codec": track.codec, "language": track.language })
         });
         let timing = self.player.timing_counters();
-        let audio_ring = self.audio_output.stats();
+        let audio = self.audio.snapshot();
+        let audio_ring = audio.ring;
         let audio_runtime = snapshot.audio_output_runtime_stats;
         let queues = timing.queues_json();
         let channel = |queued: usize, capacity: Option<usize>| json!({ "queued": queued, "capacity": capacity });
@@ -2865,10 +2626,10 @@ impl PresenterRuntime {
             "resources": diag::resources_json(&snapshot.resources, snapshot.current_danmaku_atlas_bytes),
             "upscaler": diag::upscaler_json(renderer, self.renderer.upscaler_status_detail()),
             "audio": {
-                "outputState": format!("{:?}", self.audio_output.state()).to_lowercase(),
-                "configured": self.audio_configured,
-                "started": self.audio_started,
-                "volume": self.audio_output.volume(),
+                "outputState": format!("{:?}", audio.state).to_lowercase(),
+                "configured": audio.configured,
+                "started": audio.started,
+                "volume": self.audio.volume(),
                 "pushedFrames": snapshot.stats.pushed_audio_frames,
                 "failures": snapshot.stats.audio_failures,
                 "queuedFrames": snapshot.audio_output_queued_frames,
@@ -2946,18 +2707,25 @@ impl PresenterRuntime {
                             self.current_media_time = pts;
                             self.current_generation =
                                 generation_after_upload(self.current_generation, frame.generation);
-                            self.update_overlay(
+                            self.stage_video_overlay(
                                 pts,
                                 self.current_generation,
                                 frame.frame.width() as usize,
                                 frame.frame.height() as usize,
                             );
-                            let plan_time =
-                                self.current_danmaku.as_ref().map(|plan| plan.media_time);
-                            let plan_generation =
-                                self.current_danmaku.as_ref().map(|plan| plan.generation);
+                            let plan_time = self
+                                .danmaku_presentation
+                                .plan
+                                .as_ref()
+                                .map(|plan| plan.media_time);
+                            let plan_generation = self
+                                .danmaku_presentation
+                                .plan
+                                .as_ref()
+                                .map(|plan| plan.generation);
                             let plan_items = self
-                                .current_danmaku
+                                .danmaku_presentation
+                                .plan
                                 .as_ref()
                                 .map_or(0, |plan| plan.items.len());
                             self.trace_danmaku_time(
@@ -3085,35 +2853,13 @@ impl PresenterRuntime {
             .and_then(|track| track.codec)
     }
 
-    fn update_overlay(&mut self, pts: Duration, generation: u64, width: usize, height: usize) {
+    fn stage_video_overlay(&mut self, pts: Duration, generation: u64, width: usize, height: usize) {
         let viewport = DanmakuViewport::new(
             width.min(u32::MAX as usize) as u32,
             height.min(u32::MAX as usize) as u32,
         );
         let source = OverlayViewport::new(viewport.width, viewport.height);
-        self.subtitle_resolution.source = Some(source);
-        // Export-only hosts rasterize through capture_overlay at the export
-        // size. Keep the source size for a later surface attachment, but do
-        // not render an unused playback overlay or disturb libass's viewport.
-        if self.current_surface_metrics.is_some() {
-            let overlay = self.render_playback_overlay(pts, source);
-            if subtitle_diag_enabled() {
-                eprintln!(
-                    "[erika-subtitle-diag] stage=update_overlay pts={} gen={} video={}x{} overlay={}",
-                    duration_label(Some(pts)),
-                    generation,
-                    viewport.width,
-                    viewport.height,
-                    overlay_debug_summary(&overlay),
-                );
-            }
-            if !overlay.is_empty() {
-                self.stats.overlay_frames += 1;
-            }
-            self.current_overlay = Some(self.retain_overlay(overlay));
-        } else {
-            self.current_overlay = None;
-        }
+        self.stage_subtitle_viewport(source);
         let generation = generation.max(self.danmaku_generation).max(1);
         let candidate_viewport = self
             .current_surface_metrics
@@ -3129,11 +2875,11 @@ impl PresenterRuntime {
     }
 
     fn record_current_danmaku_stats(&mut self) {
-        if let Some(plan) = &self.current_danmaku {
-            if !plan.is_empty() {
-                self.stats.danmaku_frames += 1;
-                self.stats.danmaku_items += plan.items.len() as u64;
-            }
+        if let Some(plan) = &self.danmaku_presentation.plan
+            && !plan.is_empty()
+        {
+            self.stats.danmaku_frames += 1;
+            self.stats.danmaku_items += plan.items.len() as u64;
         }
     }
 
@@ -3144,7 +2890,7 @@ impl PresenterRuntime {
     }
 
     fn apply_ready_danmaku_plans(&mut self) {
-        while let Some(mut result) = self.danmaku_planner.try_recv() {
+        if let Some(mut result) = self.danmaku_planner.try_recv() {
             let accepted = self.danmaku_plan_result_is_current(&result);
             let prepared_items = result.prepared.items().len();
             if accepted {
@@ -3153,9 +2899,8 @@ impl PresenterRuntime {
                     result.prepared.font_size() != self.danmaku.config().font_size;
                 self.danmaku_resize_settle_at = None;
                 self.current_danmaku_prepared = Some(CurrentDanmakuPrepared {
-                    request: result.request,
+                    key: result.key,
                     prepared: Arc::new(result.prepared),
-                    rasterizer: result.rasterizer,
                     window_start: result.window_start,
                     window_end: result.window_end,
                 });
@@ -3172,8 +2917,8 @@ impl PresenterRuntime {
                     self.current_generation,
                     None,
                     None,
-                    Some(result.request.key.media_time),
-                    Some(result.request.key.generation),
+                    Some(result.key.media_time),
+                    Some(result.key.generation),
                     prepared_items,
                 );
             }
@@ -3182,32 +2927,27 @@ impl PresenterRuntime {
 
     fn refresh_current_danmaku_plan_from_prepared(&mut self) {
         if !self.danmaku.config().enabled {
-            self.current_danmaku = None;
+            self.danmaku_presentation = DanmakuPresentation::default();
             self.danmaku_plan_replacement_pending = false;
             return;
         }
         let Some(prepared) = &self.current_danmaku_prepared else {
             if !self.danmaku_plan_replacement_pending {
-                self.current_danmaku = None;
+                self.danmaku_presentation = DanmakuPresentation::default();
             }
             return;
         };
         if !self.danmaku_prepared_time_is_current(prepared) {
-            self.current_danmaku = None;
+            self.danmaku_presentation = DanmakuPresentation::default();
             return;
         }
-        let layout = prepared
-            .prepared
-            .frame_layout(self.current_media_time, self.current_generation);
-        let scale = self.danmaku.config().font_size / prepared.prepared.font_size();
-        let mut plan =
-            prepared
-                .rasterizer
-                .render_plan_scaled(&layout, scale, prepared.prepared.atlas());
-        if let Some(viewport) = self.current_danmaku_viewport {
-            plan.retarget(viewport);
-        }
-        self.current_danmaku = Some(plan);
+        self.danmaku_presentation.refresh(
+            &prepared.prepared,
+            self.current_media_time,
+            self.current_generation,
+            self.danmaku.config().font_size,
+            self.current_danmaku_viewport,
+        );
         self.record_current_danmaku_stats();
     }
 
@@ -3242,10 +2982,7 @@ impl PresenterRuntime {
             .is_some_and(|pending| !pending.ready(Instant::now()));
         if self.danmaku_font_size_update.is_some() && !size_waiting {
             self.danmaku_font_size_update = None;
-            self.danmaku_planner.set_config(
-                self.danmaku.config().clone(),
-                self.danmaku.rasterizer_clone(),
-            );
+            self.danmaku_planner.set_config(&self.danmaku);
             self.danmaku_plan_replacement_pending = true;
         }
         if (!self.danmaku_plan_replacement_pending || size_waiting)
@@ -3269,7 +3006,7 @@ impl PresenterRuntime {
     }
 
     fn danmaku_plan_result_is_current(&self, result: &AsyncDanmakuPlanResult) -> bool {
-        let key = result.request.key;
+        let key = result.key;
         self.danmaku.config().enabled
             && key.generation == self.current_generation
             && Some(key.viewport) == self.current_danmaku_viewport
@@ -3279,12 +3016,12 @@ impl PresenterRuntime {
 
     fn danmaku_prepared_covers_current_time(&self, prepared: &CurrentDanmakuPrepared) -> bool {
         self.current_danmaku_viewport.is_some_and(|viewport| {
-            !danmaku_viewport_requires_relayout(prepared.request.key.viewport, viewport)
+            !danmaku_viewport_requires_relayout(prepared.key.viewport, viewport)
         }) && self.danmaku_prepared_time_is_current(prepared)
     }
 
     fn danmaku_prepared_time_is_current(&self, prepared: &CurrentDanmakuPrepared) -> bool {
-        prepared.request.key.generation == self.current_generation
+        prepared.key.generation == self.current_generation
             && prepared.window_start <= self.current_media_time
             && self.current_media_time <= prepared.window_end
     }
@@ -3316,27 +3053,9 @@ impl PresenterRuntime {
             .max(snapshot.generation)
             .max(self.danmaku_generation)
             .max(1);
-        if player_time != self.current_media_time {
-            self.current_media_time = player_time;
-            if self.current_surface_metrics.is_some()
-                && let Some(source) = self.subtitle_resolution.source
-            {
-                // Release the superseded overlay before allocating its replacement.
-                self.current_overlay = None;
-                let overlay = self.render_playback_overlay(player_time, source);
-                if subtitle_diag_enabled() {
-                    eprintln!(
-                        "[erika-subtitle-diag] stage=clock_overlay player={} gen={} overlay_viewport={}x{} overlay={}",
-                        duration_label(Some(player_time)),
-                        self.current_generation,
-                        overlay.viewport.width,
-                        overlay.viewport.height,
-                        overlay_debug_summary(&overlay),
-                    );
-                }
-                self.current_overlay = Some(self.retain_overlay(overlay));
-            }
-        }
+        let time_changed = player_time != self.current_media_time;
+        self.current_media_time = player_time;
+        self.sync_playback_overlay(time_changed);
         self.trace_danmaku_time(
             "player_clock",
             player_time,
@@ -3347,71 +3066,6 @@ impl PresenterRuntime {
             None,
             0,
         );
-    }
-
-    fn refresh_current_overlay(&mut self) {
-        if self.current_surface_metrics.is_none() {
-            self.current_overlay = None;
-            return;
-        }
-        let Some(source) = self.subtitle_resolution.source else {
-            return;
-        };
-        let overlay = self.render_playback_overlay(self.current_media_time, source);
-        self.current_overlay = Some(self.retain_overlay(overlay));
-    }
-
-    fn retain_overlay(&self, overlay: OverlayFrame) -> CurrentOverlay {
-        CurrentOverlay::new(overlay, self.renderer.prefers_shared_overlay())
-    }
-
-    fn render_playback_overlay(&mut self, pts: Duration, source: OverlayViewport) -> OverlayFrame {
-        let viewport = self.subtitle_resolution.viewport(source);
-        let started = Instant::now();
-        let mut overlay = self.overlay.render(pts, viewport);
-        // Script coordinates and user font sizes stay in the original video
-        // space. Only libass's raster canvas has a higher resolution.
-        let subtitle_style = self.subtitle_ass_style(source);
-        let subtitle_time = self.subtitle_time(pts);
-        self.subtitles
-            .append_to_overlay(subtitle_time, &mut overlay, &subtitle_style);
-        if viewport != source
-            && !overlay.subtitle_alpha_planes.is_empty()
-            && self.subtitle_resolution.record(started.elapsed())
-        {
-            trace::diagnostic(
-                serde_json::json!({
-                    "event": "subtitle_resolution",
-                    "stage": "budget_fallback",
-                    "width": source.width,
-                    "height": source.height,
-                })
-                .to_string(),
-            );
-        }
-        overlay
-    }
-
-    fn subtitle_ass_style(&self, viewport: OverlayViewport) -> SubtitleAssStyle {
-        let memory_fonts = self
-            .subtitle_memory_fonts
-            .selected_ids
-            .iter()
-            .filter_map(|id| {
-                self.subtitle_memory_fonts
-                    .registered
-                    .get(id)
-                    .map(|font| font.attachment.clone())
-            })
-            .collect::<Vec<_>>();
-        SubtitleAssStyle {
-            font_scale: self.subtitle_font_scale,
-            play_res_width: viewport.width,
-            play_res_height: viewport.height,
-            style: self.subtitle_style.clone(),
-            memory_fonts: Arc::from(memory_fonts),
-            memory_font_revision: self.subtitle_memory_fonts.selection_generation,
-        }
     }
 
     fn trace_danmaku_time(
@@ -3527,13 +3181,13 @@ impl PresenterRuntime {
         let prepared_key = self
             .current_danmaku_prepared
             .as_ref()
-            .map(|prepared| prepared.request.key);
+            .map(|prepared| prepared.key);
         let prepared_window = self
             .current_danmaku_prepared
             .as_ref()
             .map(|prepared| (prepared.window_start, prepared.window_end));
 
-        let Some(plan) = self.current_danmaku.as_ref() else {
+        let Some(plan) = self.danmaku_presentation.plan.as_ref() else {
             let plan_disappeared = self.danmaku_trace.last_motion_had_plan;
             if periodic_sample_due || plan_disappeared {
                 let line = format!(
@@ -3740,7 +3394,7 @@ impl PresenterRuntime {
         let previous = self.current_generation;
         bump_generation(&mut self.current_generation, &mut self.danmaku_generation);
         #[cfg(target_os = "windows")]
-        if self.current_danmaku.is_none() {
+        if self.danmaku_presentation.plan.is_none() {
             self.renderer
                 .advance_empty_danmaku_scene(previous, self.current_generation);
         }
@@ -3756,7 +3410,7 @@ impl PresenterRuntime {
         // Retagging both the prepared layout and its current render plan lets
         // renderers accept this short-lived fallback for the new generation.
         self.danmaku_plan_replacement_pending = retain_danmaku_state_for_config_change(
-            &mut self.current_danmaku,
+            &mut self.danmaku_presentation.plan,
             &mut self.current_danmaku_prepared,
             self.danmaku.config().enabled,
             self.current_generation,
@@ -3765,12 +3419,9 @@ impl PresenterRuntime {
 
     fn invalidate_current_danmaku_plan(&mut self) {
         if self.danmaku_font_size_update.take().is_some() {
-            self.danmaku_planner.set_config(
-                self.danmaku.config().clone(),
-                self.danmaku.rasterizer_clone(),
-            );
+            self.danmaku_planner.set_config(&self.danmaku);
         }
-        self.current_danmaku = None;
+        self.danmaku_presentation = DanmakuPresentation::default();
         self.current_danmaku_prepared = None;
         self.danmaku_plan_replacement_pending = false;
         self.danmaku_resize_settle_at = None;
@@ -3789,11 +3440,11 @@ impl PresenterRuntime {
     ) {
         self.rejected_video_import_route = None;
         self.current_overlay = None;
+        self.overlay_input_pending = false;
         self.subtitle_resolution.source = None;
         self.subtitles.clear();
         self.clear_current_danmaku_state();
         self.current_media_time = media_time;
-        self.last_audio_clock_report = None;
         match frame_policy {
             TransitionFramePolicy::Clear => self.release_current_video_frame(),
             TransitionFramePolicy::PreserveRendererSnapshot => {
@@ -3859,6 +3510,9 @@ impl PresenterRuntime {
         );
         match self.player.set_frame_output_quiesced(true) {
             Ok(active) => {
+                // No decoder or output consumer may race the channel drains
+                // during seek, reopen, close, or track replacement.
+                self.audio.park(&self.player);
                 trace::diagnostic(
                     serde_json::json!({
                         "event": "player_frame_output_transition",
@@ -4002,210 +3656,43 @@ impl PresenterRuntime {
     }
 
     fn sync_danmaku_engine_timeline(&mut self) {
-        let timeline = self.danmaku_session.active_timeline_clone();
-        self.danmaku.sync_timeline(&timeline);
-        self.danmaku_planner.set_timeline(timeline);
+        self.danmaku_planner
+            .set_timeline(self.danmaku_session.layout_source());
         self.invalidate_current_danmaku_plan();
         self.advance_danmaku_layout_generation();
         // The planner forgets placement history for a new timeline; so does capture.
         self.capture_danmaku = None;
     }
 
-    fn pump_subtitles(&mut self) {
-        loop {
-            match self.subtitle_frames.try_recv() {
-                Ok(frame) => {
-                    if frame.generation != self.player.playback_generation() {
-                        continue;
-                    }
-                    if subtitle_diag_enabled() {
-                        eprintln!(
-                            "[erika-subtitle-diag] stage=pump_subtitle gen={} track={} start={} end={} text_segments={} bitmap_planes={} empty={}",
-                            frame.generation,
-                            frame.frame.track_id,
-                            duration_label(frame.frame.start),
-                            duration_label(frame.frame.end),
-                            frame.frame.text.len(),
-                            frame.frame.bitmap.planes.len(),
-                            frame.frame.is_empty(),
-                        );
-                    }
-                    self.stats.decoded_subtitle_frames += 1;
-                    self.subtitles.push(frame);
-                }
-                Err(crossbeam_channel::TryRecvError::Empty) => break,
-                Err(crossbeam_channel::TryRecvError::Disconnected) => break,
-            }
+    fn record_video_presentation(&mut self, at: Instant) {
+        self.stats.rendered_video_frames += 1;
+        let previous = self.presentation.displayed_generation();
+        self.presentation
+            .on_render(at, true, self.is_playing(), self.playback_rate);
+        if self.presentation.displayed_generation() != previous {
+            // Release the first-frame gate immediately, including texture and
+            // DMA-BUF exports. The host may not schedule another tick soon.
+            self.pump_audio();
         }
     }
 
     fn pump_audio(&mut self) {
-        let started = Instant::now();
-        let mut pumped_duration = Duration::ZERO;
-        let rate = self
-            .pending_playback_rate
-            .map_or(self.playback_rate, |pending| pending.rate);
-        loop {
-            if pumped_duration >= AUDIO_PUMP_DURATION_LIMIT
-                || started.elapsed() >= AUDIO_PUMP_TIME_BUDGET
-            {
-                break;
-            }
-            if !self.audio_output.can_accept_audio_frame() {
-                break;
-            }
-            match self.audio_frames.try_recv() {
-                Ok(frame) => {
-                    if frame.generation != self.player.playback_generation() {
-                        continue;
-                    }
-                    let frame_duration = pcm_audio_frame_playback_duration(&frame.frame, rate);
-                    self.push_audio(frame);
-                    pumped_duration = pumped_duration.saturating_add(frame_duration);
-                }
-                Err(crossbeam_channel::TryRecvError::Empty) => break,
-                Err(crossbeam_channel::TryRecvError::Disconnected) => break,
-            }
-        }
-        self.ensure_audio_started();
-        if self.audio_started {
-            self.report_audio_clock_snapshot();
-        }
-    }
-
-    fn report_audio_clock_snapshot(&mut self) {
-        // During a rate transition the audio ring already uses the requested
-        // rate while the player clock still uses the old one. Do not enqueue a
-        // mixed-rate clock sample; the first sample after commit is coherent.
-        if self.pending_playback_rate.is_some() {
-            return;
-        }
-        // configure/start/push can recover the device during this pump. Publish
-        // its new epoch before sampling, not only after feedback is enqueued.
-        self.report_audio_output_runtime_stats();
-        let Some(observation) = self
-            .player
-            .capture_audio_clock(|| self.audio_output.clock_snapshot())
-        else {
-            return;
-        };
-        let snapshot = observation.snapshot();
-        // Report queue/underflow movement even when the engine later rejects the clock for sync.
-        if !self.should_report_audio_clock(snapshot) {
-            return;
-        }
-        trace::log(format!(
-            "[erika-clock-trace] stage=presenter_audio_snapshot media={} queued={} queued_frames={} read={} written={} underflow={}",
-            trace::duration_label(snapshot.media_time),
-            trace::duration_label(snapshot.queued_duration),
-            snapshot.queued_frames,
-            snapshot.read_frames,
-            snapshot.written_frames,
-            snapshot.underflow_frames,
-        ));
-        let _ = self.player.update_audio_clock_observation(observation);
-    }
-
-    fn should_report_audio_clock(&mut self, snapshot: AudioClockSnapshot) -> bool {
-        let Some(media_time) = snapshot.media_time else {
-            return false;
-        };
-        let next = AudioClockReportState {
-            media_time,
-            queued_frames: snapshot.queued_frames,
-            read_frames: snapshot.read_frames,
-            underflow_frames: snapshot.underflow_frames,
-        };
-        let should_report = self.last_audio_clock_report.is_none_or(|previous| {
-            snapshot.read_frames > previous.read_frames
-                || snapshot.underflow_frames > previous.underflow_frames
-                || snapshot.queued_frames != previous.queued_frames
-                || media_time > previous.media_time
-        });
-        if should_report {
-            self.last_audio_clock_report = Some(next);
-        }
-        should_report
-    }
-
-    fn push_audio(&mut self, frame: PlayerAudioFrame) {
-        if !self.audio_configured {
-            self.player.invalidate_audio_clock();
-            if let Err(error) = self.audio_output.configure(frame.frame.format) {
-                self.stats.audio_failures += 1;
-                trace::diagnostic_at(
-                    trace::LogLevel::Warn,
-                    format!("Erika presenter audio configure failed: {error}"),
-                );
-                return;
-            }
-            self.audio_configured = true;
-            self.last_audio_clock_report = None;
-        }
-        match self.audio_output.push(frame.frame) {
-            Ok(_) => self.stats.pushed_audio_frames += 1,
-            Err(error) => {
-                self.stats.audio_failures += 1;
-                trace::diagnostic_at(
-                    trace::LogLevel::Warn,
-                    format!("Erika presenter audio push failed: {error}"),
-                );
-                return;
-            }
-        }
-
-        self.ensure_audio_started();
-    }
-
-    fn ensure_audio_started(&mut self) {
-        if !self.is_playing()
-            || self.audio_started
-            || !self.audio_output_ready_to_start()
-            || !self.audio_start_allowed()
-        {
-            return;
-        }
-        if let Err(error) = self.audio_output.start() {
-            self.stats.audio_failures += 1;
-            trace::diagnostic_at(
-                trace::LogLevel::Warn,
-                format!("Erika presenter audio start failed: {error}"),
-            );
-            return;
-        }
-        self.audio_started = true;
-        self.last_audio_clock_report = None;
-    }
-
-    fn audio_output_ready_to_start(&self) -> bool {
-        self.audio_output
-            .clock_snapshot()
-            .and_then(|snapshot| snapshot.queued_duration)
-            .is_some_and(|queued| queued >= AUDIO_START_BUFFER)
-    }
-
-    fn audio_start_allowed(&self) -> bool {
-        self.player.track_selection().video.is_none() || self.stats.rendered_video_frames > 0
+        self.audio.pump(
+            &self.player,
+            &self.audio_frames,
+            self.audio_only_tick_active,
+            self.presentation.displayed_generation(),
+        );
     }
 
     fn reset_audio_output(&mut self) {
-        self.player.invalidate_audio_clock();
-        if let Err(error) = self.audio_output.stop() {
-            self.stats.audio_failures += 1;
-            trace::diagnostic_at(
-                trace::LogLevel::Warn,
-                format!("Erika presenter audio reset failed: {error}"),
-            );
-        }
-        self.audio_configured = false;
-        self.audio_started = false;
-        self.last_audio_clock_report = None;
+        self.audio.reset(&self.player);
     }
 
     fn reset_audio_output_with_committed_rate(&mut self) {
         self.pending_playback_rate = None;
         self.reset_audio_output();
-        self.audio_output.set_playback_rate(self.playback_rate);
+        self.audio.rate(&self.player, self.playback_rate, false);
     }
 
     fn commit_pending_playback_rate(&mut self) -> Result<()> {
@@ -4228,22 +3715,8 @@ impl PresenterRuntime {
         }
         self.playback_rate = rate;
         self.pending_playback_rate = None;
-        self.player.invalidate_audio_clock();
-        self.last_audio_clock_report = None;
+        self.audio.rate(&self.player, rate, false);
         Ok(())
-    }
-
-    fn report_audio_output_runtime_stats(&mut self) {
-        let stats = self.audio_output.runtime_stats();
-        if stats.transition_sequence == self.last_audio_runtime_stats.transition_sequence {
-            return;
-        }
-        self.player.invalidate_audio_clock();
-        self.last_audio_clock_report = None;
-        self.last_audio_runtime_stats = stats;
-        let event = AudioOutputEvent { stats };
-        trace::diagnostic(event.structured_message());
-        self.player.report_audio_output_event(event);
     }
 
     fn drain_pending_player_frames(&mut self) {
@@ -4300,108 +3773,6 @@ fn refresh_danmaku_plan(
         return;
     };
     *current_plan = Some(engine.render_plan(media_time, viewport, generation));
-}
-
-fn run_async_danmaku_planner(
-    shared: Arc<(Mutex<AsyncDanmakuPlannerState>, Condvar)>,
-    results: Sender<AsyncDanmakuPlanResult>,
-    mut engine: DfmLayoutEngine,
-) {
-    let (mut timeline, mut config, mut applied_config_revision) = {
-        let (lock, _) = &*shared;
-        let state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        (
-            state.timeline.clone(),
-            state.config.clone(),
-            state.config_revision,
-        )
-    };
-    let mut seen_revision = 0u64;
-
-    loop {
-        let (request, config_update) = {
-            let (lock, cvar) = &*shared;
-            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            while !state.shutdown && state.revision == seen_revision {
-                state = cvar
-                    .wait(state)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-            }
-            if state.shutdown {
-                return;
-            }
-            seen_revision = state.revision;
-            let config_update = (state.config_revision != applied_config_revision).then(|| {
-                let invalidate_placement_history = state.invalidate_placement_history;
-                state.invalidate_placement_history = false;
-                (
-                    state.config_revision,
-                    state.timeline.clone(),
-                    state.config.clone(),
-                    state.rasterizer.clone(),
-                    invalidate_placement_history,
-                )
-            });
-            (state.latest_request, config_update)
-        };
-
-        if let Some((
-            revision,
-            next_timeline,
-            next_config,
-            next_rasterizer,
-            invalidate_placement_history,
-        )) = config_update
-        {
-            timeline = next_timeline;
-            config = next_config;
-            if invalidate_placement_history {
-                engine.invalidate_placement_history();
-            }
-            engine.set_config_with_rasterizer(config.clone(), next_rasterizer);
-            applied_config_revision = revision;
-        }
-
-        if let Some(request) = request {
-            let started = Instant::now();
-            let (window, window_start, window_end) = danmaku_plan_window(
-                &timeline,
-                request.key.media_time,
-                &config,
-                request.key.viewport,
-            );
-            engine.sync_timeline(&window);
-            engine.recycle_raster_caches_if_needed();
-            let prepared = engine.prepare(request.key.viewport, request.key.generation);
-            let rasterizer = engine.rasterizer_clone();
-            let elapsed = started.elapsed();
-            if results
-                .send(AsyncDanmakuPlanResult {
-                    request,
-                    prepared,
-                    rasterizer,
-                    window_start,
-                    window_end,
-                    elapsed,
-                })
-                .is_err()
-            {
-                return;
-            }
-        }
-    }
-}
-
-fn danmaku_plan_window(
-    timeline: &DanmakuTimeline,
-    media_time: Duration,
-    config: &DanmakuLayoutConfig,
-    viewport: DanmakuViewport,
-) -> (DanmakuTimeline, Duration, Duration) {
-    let lookback = scroll_duration_for_viewport(config, viewport) + DANMAKU_PLAN_LOOKBACK_PADDING;
-    let start = media_time.checked_sub(lookback).unwrap_or(Duration::ZERO);
-    let end = media_time + DANMAKU_PLAN_LOOKAHEAD;
-    (timeline.window(start, end), start, end)
 }
 
 fn surface_metrics_to_viewport(metrics: SurfaceMetrics) -> DanmakuViewport {
@@ -4482,7 +3853,7 @@ fn retain_danmaku_state_for_config_change(
         plan.generation = generation;
     }
     if let Some(prepared) = prepared.as_mut() {
-        prepared.request.key.generation = generation;
+        prepared.key.generation = generation;
     }
     current.is_some() || prepared.is_some()
 }
@@ -4506,60 +3877,6 @@ fn duration_label(value: Option<Duration>) -> String {
     value
         .map(|duration| format!("{:.3}", duration.as_secs_f64()))
         .unwrap_or_else(|| "-".to_string())
-}
-
-fn subtitle_diag_enabled() -> bool {
-    trace::env_flag("ERIKA_SUBTITLE_DIAG")
-}
-
-fn overlay_debug_summary(overlay: &OverlayFrame) -> String {
-    let first_plane = overlay
-        .subtitle_planes
-        .first()
-        .map(|plane| {
-            let max_alpha = plane
-                .rgba
-                .chunks_exact(4)
-                .map(|pixel| pixel[3])
-                .max()
-                .unwrap_or(0);
-            format!(
-                "first_rgba=x:{} y:{} w:{} h:{} max_a:{} bytes:{}",
-                plane.x,
-                plane.y,
-                plane.width,
-                plane.height,
-                max_alpha,
-                plane.rgba.len(),
-            )
-        })
-        .unwrap_or_else(|| "first_rgba=none".to_string());
-    let first_alpha = overlay
-        .subtitle_alpha_planes
-        .first()
-        .map(|plane| {
-            let max_alpha = plane.alpha.iter().copied().max().unwrap_or(0);
-            format!(
-                "first_alpha=x:{} y:{} w:{} h:{} max_a:{} bytes:{}",
-                plane.placement.x,
-                plane.placement.y,
-                plane.placement.width,
-                plane.placement.height,
-                max_alpha,
-                plane.alpha.len(),
-            )
-        })
-        .unwrap_or_else(|| "first_alpha=none".to_string());
-    format!(
-        "viewport={}x{} rgba_planes={} alpha_planes={} changed={} {} {}",
-        overlay.viewport.width,
-        overlay.viewport.height,
-        overlay.subtitle_planes.len(),
-        overlay.subtitle_alpha_planes.len(),
-        overlay.subtitle_changed,
-        first_plane,
-        first_alpha,
-    )
 }
 
 impl Drop for PresenterRuntime {
@@ -4727,23 +4044,6 @@ fn build_wgpu_renderer(_config: MetalRendererConfig) -> Result<Box<dyn RendererB
     ))
 }
 
-fn subtitle_is_active(frame: &PlayerSubtitleFrame, pts: Duration) -> bool {
-    if frame.frame.is_empty() {
-        return false;
-    }
-    if subtitle_start(frame).is_some_and(|start| pts < start) {
-        return false;
-    }
-    if frame.frame.end.is_some_and(|end| pts >= end) {
-        return false;
-    }
-    true
-}
-
-fn subtitle_start(frame: &PlayerSubtitleFrame) -> Option<Duration> {
-    frame.frame.start.or(frame.pts)
-}
-
 /// Longest subtitle delay either way: ten minutes.
 const MAX_SUBTITLE_DELAY_MICROS: i64 = 600_000_000;
 
@@ -4756,433 +4056,11 @@ pub struct SubtitleTextNow {
     pub text: String,
 }
 
-#[derive(Debug, Default)]
-struct SubtitleFrameState {
-    frames: Vec<PlayerSubtitleFrame>,
-    /// The words of the text frames still current (ASS dialogue included,
-    /// which the libass track takes out of [frames]).
-    spoken: Vec<SubtitleTextNow>,
-    /// A positive subtitle delay: frames are kept that much past their end.
-    lead: Duration,
-    #[cfg(feature = "libass")]
-    ass_renderer: CachedAssTrackRenderer,
-    #[cfg(feature = "libass")]
-    text_renderer: CachedLibassTextRenderer,
-}
-
-impl SubtitleFrameState {
-    fn clear(&mut self) {
-        self.frames.clear();
-        self.spoken.clear();
-        #[cfg(feature = "libass")]
-        {
-            self.ass_renderer.clear();
-            self.text_renderer.clear();
-        }
-    }
-
-    fn push(&mut self, mut frame: PlayerSubtitleFrame) {
-        let start = subtitle_start(&frame).unwrap_or(frame.media_time);
-        self.retain_at(start.saturating_sub(self.lead));
-        self.remember_words(&frame, start);
-        if frame.frame.is_empty() {
-            #[cfg(feature = "libass")]
-            {
-                self.ass_renderer.clear_track(frame.frame.track_id);
-                self.text_renderer.clear();
-            }
-            self.frames
-                .retain(|current| current.frame.track_id != frame.frame.track_id);
-            return;
-        }
-
-        #[cfg(feature = "libass")]
-        match self
-            .ass_renderer
-            .process_frame(&frame.frame, frame.generation)
-        {
-            Ok(true) => frame
-                .frame
-                .text
-                .retain(|segment| segment.format != crate::subtitle::SubtitleTextFormat::Ass),
-            Ok(false) => {}
-            Err(error) => crate::trace::diagnostic(
-                serde_json::json!({
-                    "event": "subtitle_ass_track",
-                    "stage": "chunk_rejected",
-                    "trackId": frame.frame.track_id,
-                    "generation": frame.generation,
-                    "reason": error.to_string(),
-                })
-                .to_string(),
-            ),
-        }
-
-        if frame.frame.is_empty() {
-            return;
-        }
-        if frame.frame.end.is_none() {
-            self.frames
-                .retain(|current| current.frame.track_id != frame.frame.track_id);
-        }
-        self.frames.push(frame);
-        self.frames
-            .sort_by_key(|frame| subtitle_start(frame).unwrap_or(frame.media_time));
-    }
-
-    fn retain_at(&mut self, pts: Duration) {
-        self.frames
-            .retain(|frame| !frame.frame.is_empty() && frame.frame.end.is_none_or(|end| pts < end));
-        self.spoken
-            .retain(|cue| cue.end.is_none_or(|end| pts < end));
-    }
-
-    /// Keeps what [frame] says for `subtitleText`; an empty frame or an
-    /// open-ended one ends what its track said before.
-    fn remember_words(&mut self, frame: &PlayerSubtitleFrame, start: Duration) {
-        let track_id = frame.frame.track_id;
-        if frame.frame.is_empty() || frame.frame.end.is_none() {
-            self.spoken.retain(|cue| cue.track_id != track_id);
-        }
-        let text = frame
-            .frame
-            .text
-            .iter()
-            .map(|segment| segment.display_text())
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if text.is_empty() {
-            return;
-        }
-        self.spoken.push(SubtitleTextNow {
-            track_id,
-            start,
-            end: frame.frame.end,
-            text,
-        });
-        self.spoken.sort_by_key(|cue| cue.start);
-        // Bounded: a track that never ends its cues cannot grow this.
-        if self.spoken.len() > 64 {
-            let excess = self.spoken.len() - 64;
-            self.spoken.drain(..excess);
-        }
-    }
-
-    fn spoken_at(&self, pts: Duration) -> Vec<SubtitleTextNow> {
-        self.spoken
-            .iter()
-            .filter(|cue| cue.start <= pts && cue.end.is_none_or(|end| pts < end))
-            .cloned()
-            .collect()
-    }
-
-    fn append_to_overlay(
-        &mut self,
-        pts: Duration,
-        overlay: &mut OverlayFrame,
-        style: &SubtitleAssStyle,
-    ) {
-        self.retain_at(pts);
-        let mut subtitle_changed = false;
-
-        #[cfg(feature = "libass")]
-        match self.ass_renderer.render(pts, overlay.viewport, style) {
-            Ok(Some(bitmaps)) => {
-                subtitle_changed |= bitmaps.changed;
-                overlay.subtitle_alpha_planes.extend(bitmaps.parts);
-            }
-            Ok(None) => {}
-            Err(error) => crate::trace::diagnostic(
-                serde_json::json!({
-                    "event": "subtitle_ass_track",
-                    "stage": "render_failed",
-                    "reason": error.to_string(),
-                })
-                .to_string(),
-            ),
-        }
-
-        let active = self
-            .frames
-            .iter()
-            .filter(|frame| subtitle_is_active(frame, pts))
-            .collect::<Vec<_>>();
-        for frame in &active {
-            if !frame.frame.bitmap.planes.is_empty() {
-                overlay
-                    .subtitle_planes
-                    .extend(frame.frame.bitmap.planes.iter().cloned().map(|plane| {
-                        if plane.canvas_width == 0 || plane.canvas_height == 0 {
-                            plane.with_canvas(style.play_res_width, style.play_res_height)
-                        } else {
-                            plane
-                        }
-                    }));
-                subtitle_changed = true;
-            }
-        }
-
-        let text_frames = active
-            .iter()
-            .filter(|frame| frame.frame.has_text())
-            .map(|frame| frame.frame.clone())
-            .collect::<Vec<_>>();
-        if !text_frames.is_empty() {
-            subtitle_changed |= self.append_text_subtitles(pts, overlay, &text_frames, style);
-        }
-
-        overlay.subtitle_changed |= subtitle_changed;
-    }
-
-    #[cfg(feature = "libass")]
-    fn append_text_subtitles(
-        &mut self,
-        pts: Duration,
-        overlay: &mut OverlayFrame,
-        frames: &[DecodedSubtitleFrame],
-        style: &SubtitleAssStyle,
-    ) -> bool {
-        match self
-            .text_renderer
-            .render(pts, overlay.viewport, frames, style)
-        {
-            Ok(Some(bitmaps)) => {
-                let changed = bitmaps.changed;
-                overlay.subtitle_alpha_planes.extend(bitmaps.parts);
-                changed
-            }
-            Ok(None) => false,
-            Err(error) => {
-                crate::trace::diagnostic(
-                    serde_json::json!({
-                        "event": "subtitle_text",
-                        "stage": "render_failed",
-                        "reason": error.to_string(),
-                    })
-                    .to_string(),
-                );
-                append_text_subtitles_debug(pts, overlay, frames);
-                true
-            }
-        }
-    }
-
-    #[cfg(not(feature = "libass"))]
-    fn append_text_subtitles(
-        &mut self,
-        pts: Duration,
-        overlay: &mut OverlayFrame,
-        frames: &[DecodedSubtitleFrame],
-        _style: &SubtitleAssStyle,
-    ) -> bool {
-        append_text_subtitles_debug(pts, overlay, frames);
-        true
-    }
-}
-
-#[cfg(feature = "libass")]
-#[derive(Debug, Default)]
-struct CachedAssTrackRenderer {
-    generation: u64,
-    track_id: Option<i64>,
-    resources: Option<Arc<AssTrackResources>>,
-    renderer: Option<LibassSubtitleRenderer>,
-    style: SubtitleStyleConfig,
-    memory_font_revision: u64,
-}
-
-#[cfg(feature = "libass")]
-impl CachedAssTrackRenderer {
-    fn clear(&mut self) {
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.flush_events();
-        }
-        self.generation = 0;
-        self.track_id = None;
-        self.resources = None;
-        self.renderer = None;
-        self.memory_font_revision = 0;
-    }
-
-    fn clear_track(&mut self, track_id: i64) {
-        if self.track_id == Some(track_id) {
-            self.clear();
-        }
-    }
-
-    fn process_frame(
-        &mut self,
-        frame: &DecodedSubtitleFrame,
-        generation: u64,
-    ) -> crate::subtitle::Result<bool> {
-        if !frame.has_ass_chunks() {
-            return Ok(false);
-        }
-        let resources = frame.ass_track.as_ref().ok_or_else(|| {
-            SubtitleError::Libass("decoded ASS event has no track resources".to_string())
-        })?;
-        let resources_changed = self
-            .resources
-            .as_ref()
-            .is_none_or(|current| !Arc::ptr_eq(current, resources));
-        if self.generation != generation
-            || self.track_id != Some(frame.track_id)
-            || resources_changed
-        {
-            self.clear();
-            self.renderer = Some(LibassSubtitleRenderer::from_ass_track_with_style(
-                frame.track_id,
-                resources,
-                LibassRenderConfig::default(),
-                &self.style,
-            )?);
-            self.generation = generation;
-            self.track_id = Some(frame.track_id);
-            self.resources = Some(resources.clone());
-        }
-
-        let renderer = self.renderer.as_mut().ok_or_else(|| {
-            SubtitleError::Libass("ASS track renderer is unavailable".to_string())
-        })?;
-        let start = frame.start.unwrap_or(Duration::ZERO);
-        for segment in frame
-            .text
-            .iter()
-            .filter(|segment| segment.format == crate::subtitle::SubtitleTextFormat::Ass)
-        {
-            renderer.process_chunk(&segment.text, start, frame.end)?;
-        }
-        Ok(true)
-    }
-
-    fn render(
-        &mut self,
-        pts: Duration,
-        viewport: OverlayViewport,
-        style: &SubtitleAssStyle,
-    ) -> crate::subtitle::Result<Option<SubtitleBitmapSet>> {
-        if self.memory_font_revision != style.memory_font_revision {
-            if let (Some(track_id), Some(resources)) = (self.track_id, self.resources.as_ref()) {
-                let mut renderer = LibassSubtitleRenderer::from_ass_track_with_style_and_fonts(
-                    track_id,
-                    resources,
-                    LibassRenderConfig::default(),
-                    &style.style,
-                    style.memory_fonts.clone(),
-                )?;
-                if let Some(current) = self.renderer.as_mut() {
-                    current.transfer_chunks_to(&mut renderer)?;
-                }
-                self.renderer = Some(renderer);
-            }
-            self.memory_font_revision = style.memory_font_revision;
-        }
-        if self.style != style.style {
-            self.style = style.style.clone();
-        }
-        let Some(renderer) = self.renderer.as_mut() else {
-            return Ok(None);
-        };
-        renderer.set_play_res_height(style.play_res_height);
-        renderer.set_style(&style.style);
-        renderer.set_font_scale(style.font_scale);
-        match renderer.render(SubtitleRenderRequest::new(
-            pts,
-            viewport.width,
-            viewport.height,
-        ))? {
-            SubtitleRenderOutput::Alpha(bitmaps) => Ok(Some(bitmaps)),
-            SubtitleRenderOutput::Rgba(_) => Err(SubtitleError::Libass(
-                "libass renderer returned RGBA output".to_string(),
-            )),
-        }
-    }
-}
-
-#[cfg(feature = "libass")]
-#[derive(Debug, Default)]
-struct CachedLibassTextRenderer {
-    script: Option<String>,
-    renderer: Option<LibassSubtitleRenderer>,
-    memory_font_revision: u64,
-}
-
-#[cfg(feature = "libass")]
-impl CachedLibassTextRenderer {
-    fn clear(&mut self) {
-        self.script = None;
-        self.renderer = None;
-    }
-
-    fn render(
-        &mut self,
-        pts: Duration,
-        viewport: OverlayViewport,
-        frames: &[DecodedSubtitleFrame],
-        style: &SubtitleAssStyle,
-    ) -> crate::subtitle::Result<Option<SubtitleBitmapSet>> {
-        let fallback_end = pts.saturating_add(Duration::from_secs(24 * 60 * 60));
-        let Some(script) =
-            decoded_subtitle_frames_to_ass_script_with_style(frames.iter(), fallback_end, style)
-        else {
-            self.script = None;
-            self.renderer = None;
-            return Ok(None);
-        };
-        if self.script.as_ref() != Some(&script)
-            || self.memory_font_revision != style.memory_font_revision
-        {
-            self.renderer = Some(
-                LibassSubtitleRenderer::from_ass_script_with_style_and_fonts(
-                    script.as_bytes(),
-                    LibassRenderConfig::default(),
-                    &style.style,
-                    style.memory_fonts.clone(),
-                )?,
-            );
-            self.script = Some(script);
-            self.memory_font_revision = style.memory_font_revision;
-        }
-
-        let Some(renderer) = self.renderer.as_mut() else {
-            return Ok(None);
-        };
-        renderer.set_override_font_scale(style.font_scale);
-        renderer.set_play_res_height(style.play_res_height);
-        renderer.set_style(&style.style);
-        match renderer.render(SubtitleRenderRequest::new(
-            pts,
-            viewport.width,
-            viewport.height,
-        ))? {
-            SubtitleRenderOutput::Alpha(bitmaps) => Ok(Some(bitmaps)),
-            SubtitleRenderOutput::Rgba(_) => Err(SubtitleError::Libass(
-                "libass renderer returned RGBA output".to_string(),
-            )),
-        }
-    }
-}
-
-fn append_text_subtitles_debug(
-    pts: Duration,
-    overlay: &mut OverlayFrame,
-    frames: &[DecodedSubtitleFrame],
-) {
-    let fallback_end = pts.saturating_add(Duration::from_secs(24 * 60 * 60));
-    let timeline = decoded_subtitle_frames_to_timeline(frames.iter(), fallback_end);
-    let frame = SubtitleRendererCore::new_debug(timeline)
-        .render(
-            pts,
-            SubtitleViewport::new(overlay.viewport.width, overlay.viewport.height),
-        )
-        .frame;
-    overlay.subtitle_planes.extend(frame.planes);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{sync::Mutex, thread};
+
     #[test]
     fn sent_danmaku_uses_the_source_size_of_an_ordinary_comment() {
         let mut presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
@@ -5335,12 +4213,12 @@ mod tests {
                 state: PlayerState::Playing,
             });
             let pump_interval = Arc::new(Mutex::new(None));
-            p.audio_output = Box::new(ClockReanchoringAudioProbe {
+            p.audio.install(Box::new(ClockReanchoringAudioProbe {
                 output: crate::audio::BufferedAudioOutput::new(AudioRingBufferConfig::default()),
                 player: p.player.clone(),
                 origin,
                 pump_interval: pump_interval.clone(),
-            });
+            }));
             let entered = Instant::now();
             let target = entered + Duration::from_secs(1);
             if timed {
@@ -5361,10 +4239,17 @@ mod tests {
                 assert!(sampled < pump_ended);
             }
             assert_eq!(
-                p.current_danmaku.as_ref().unwrap().media_time,
+                p.danmaku_presentation.plan.as_ref().unwrap().media_time,
                 p.current_media_time
             );
-            assert!(!p.current_danmaku.as_ref().unwrap().items.is_empty());
+            assert!(
+                !p.danmaku_presentation
+                    .plan
+                    .as_ref()
+                    .unwrap()
+                    .items
+                    .is_empty()
+            );
         }
     }
 
@@ -5453,7 +4338,8 @@ mod tests {
         height: u32,
     }
 
-    struct CaptureCompositionProbe {
+    #[derive(Default)]
+    pub(super) struct CaptureCompositionProbe {
         captured: Arc<Mutex<Option<CapturedComposition>>>,
     }
 
@@ -5566,11 +4452,9 @@ mod tests {
         assert_eq!(reported, vec![1, 2, 4, 8]);
     }
     use crate::danmaku::{DanmakuColor, DanmakuItem, DanmakuMode};
-    use crate::subtitle::{
-        DecodedSubtitleFrame, SubtitleBitmapPlane, SubtitleTextFormat, SubtitleTextSegment,
-    };
+    use crate::subtitle::{DecodedSubtitleFrame, SubtitleBitmapPlane};
 
-    fn subtitle_frame(start: Duration, end: Option<Duration>) -> PlayerSubtitleFrame {
+    pub(super) fn subtitle_frame(start: Duration, end: Option<Duration>) -> PlayerSubtitleFrame {
         let mut frame = DecodedSubtitleFrame::new(2, Some(start), end);
         frame.push_bitmap_plane(
             SubtitleBitmapPlane::new(0, 0, 1, 1, vec![255, 255, 255, 255]),
@@ -5585,78 +4469,7 @@ mod tests {
         }
     }
 
-    fn text_subtitle_frame(
-        track_id: i64,
-        start: Duration,
-        end: Option<Duration>,
-        text: &str,
-    ) -> PlayerSubtitleFrame {
-        let mut frame = DecodedSubtitleFrame::new(track_id, Some(start), end);
-        frame.push_text(SubtitleTextSegment::new(
-            SubtitleTextFormat::PlainText,
-            text,
-        ));
-        PlayerSubtitleFrame {
-            frame,
-            pts: Some(start),
-            media_time: start,
-            late_by: None,
-            generation: 1,
-        }
-    }
-
-    #[cfg(feature = "libass")]
-    fn ass_subtitle_frame(
-        track_id: i64,
-        generation: u64,
-        start: Duration,
-        end: Duration,
-        read_order: u64,
-        resources: Arc<AssTrackResources>,
-    ) -> PlayerSubtitleFrame {
-        let mut frame = DecodedSubtitleFrame::new(track_id, Some(start), Some(end));
-        frame.push_text(SubtitleTextSegment::new(
-            SubtitleTextFormat::Ass,
-            format!("{read_order},0,Default,,0,0,0,,{{\\pos(100,80)\\fad(50,50)}}streamed"),
-        ));
-        frame.ass_track = Some(resources);
-        PlayerSubtitleFrame {
-            frame,
-            pts: Some(start),
-            media_time: start,
-            late_by: None,
-            generation,
-        }
-    }
-
-    #[cfg(feature = "libass")]
-    fn ass_test_header() -> String {
-        r#"[Script Info]
-ScriptType: v4.00+
-PlayResX: 640
-PlayResY: 360
-
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,32,&H00FFFFFF,&H000000FF,&H80000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0,2,20,20,24,1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"#
-        .to_string()
-    }
-
-    fn empty_overlay() -> OverlayFrame {
-        OverlayFrame {
-            pts: Duration::ZERO,
-            viewport: OverlayViewport::new(640, 360),
-            subtitle_planes: Vec::new(),
-            subtitle_alpha_planes: Vec::new(),
-            subtitle_changed: false,
-        }
-    }
-
-    fn danmaku_item(id: u64, time: f64, text: &str) -> DanmakuItem {
+    pub(super) fn danmaku_item(id: u64, time: f64, text: &str) -> DanmakuItem {
         DanmakuItem {
             id,
             pts: Duration::from_secs_f64(time),
@@ -5670,7 +4483,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         }
     }
 
-    fn danmaku_engine(text: &str) -> DfmLayoutEngine {
+    pub(super) fn danmaku_engine(text: &str) -> DfmLayoutEngine {
         let timeline = DanmakuTimeline::new(vec![danmaku_item(1, 1.0, text)]).unwrap();
         DfmLayoutEngine::new(timeline, DanmakuLayoutConfig::default())
     }
@@ -5755,640 +4568,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     }
 
     #[test]
-    fn subtitle_active_window_respects_start_end_and_empty_frames() {
-        let active = subtitle_frame(Duration::from_secs(1), Some(Duration::from_secs(3)));
-
-        assert!(!subtitle_is_active(&active, Duration::from_millis(999)));
-        assert!(subtitle_is_active(&active, Duration::from_secs(1)));
-        assert!(subtitle_is_active(&active, Duration::from_millis(2999)));
-        assert!(!subtitle_is_active(&active, Duration::from_secs(3)));
-
-        let empty = PlayerSubtitleFrame {
-            frame: DecodedSubtitleFrame::new(2, Some(Duration::ZERO), None),
-            pts: Some(Duration::ZERO),
-            media_time: Duration::ZERO,
-            late_by: None,
-            generation: 1,
-        };
-        assert!(!subtitle_is_active(&empty, Duration::ZERO));
-    }
-
-    #[test]
-    fn subtitle_state_keeps_overlapping_bitmap_frames() {
-        let mut state = SubtitleFrameState::default();
-        state.push(subtitle_frame(
-            Duration::from_secs(1),
-            Some(Duration::from_secs(4)),
-        ));
-        state.push(subtitle_frame(
-            Duration::from_secs(2),
-            Some(Duration::from_secs(5)),
-        ));
-        let mut overlay = empty_overlay();
-
-        state.append_to_overlay(
-            Duration::from_secs(3),
-            &mut overlay,
-            &SubtitleAssStyle::default(),
-        );
-
-        assert_eq!(overlay.subtitle_planes.len(), 2);
-        assert!(overlay.subtitle_changed);
-    }
-
-    #[test]
-    fn subtitle_supersampling_keeps_bitmap_pixels_and_supplies_missing_canvas() {
-        let mut state = SubtitleFrameState::default();
-        state.push(subtitle_frame(Duration::ZERO, Some(Duration::from_secs(3))));
-        let mut overlay = empty_overlay();
-        overlay.viewport = OverlayViewport::new(1280, 720);
-        let style = SubtitleAssStyle {
-            play_res_width: 640,
-            play_res_height: 360,
-            ..SubtitleAssStyle::default()
-        };
-        state.append_to_overlay(Duration::from_secs(1), &mut overlay, &style);
-        let plane = &overlay.subtitle_planes[0];
-        assert_eq!(plane.rgba.len(), 4);
-        assert_eq!(plane.scaled_rect(1280, 720), (0, 0, 2, 2));
-    }
-
-    #[test]
-    fn subtitle_state_says_what_the_text_cues_say_now() {
-        let mut state = SubtitleFrameState::default();
-        state.push(text_subtitle_frame(
-            3,
-            Duration::from_secs(1),
-            Some(Duration::from_secs(3)),
-            "  first line  ",
-        ));
-        let mut ass = DecodedSubtitleFrame::new(
-            4,
-            Some(Duration::from_secs(2)),
-            Some(Duration::from_secs(4)),
-        );
-        ass.push_text(SubtitleTextSegment::new(
-            SubtitleTextFormat::Ass,
-            "7,0,Default,,0,0,0,,{\\pos(100,80)}second\\Nline",
-        ));
-        state.push(PlayerSubtitleFrame {
-            frame: ass,
-            pts: Some(Duration::from_secs(2)),
-            media_time: Duration::from_secs(2),
-            late_by: None,
-            generation: 1,
-        });
-
-        let words = |at: u64| -> Vec<String> {
-            state
-                .spoken_at(Duration::from_millis(at))
-                .into_iter()
-                .map(|cue| cue.text)
-                .collect()
-        };
-        assert_eq!(words(500), Vec::<String>::new());
-        assert_eq!(words(1500), vec!["first line".to_string()]);
-        assert_eq!(
-            words(2500),
-            vec!["first line".to_string(), "second\nline".to_string()]
-        );
-        assert_eq!(words(3500), vec!["second\nline".to_string()]);
-    }
-
-    #[test]
-    fn subtitle_delay_keeps_a_cue_until_it_has_shown() {
-        let mut state = SubtitleFrameState {
-            lead: Duration::from_secs(2),
-            ..SubtitleFrameState::default()
-        };
-        state.push(text_subtitle_frame(
-            3,
-            Duration::from_secs(1),
-            Some(Duration::from_secs(2)),
-            "early",
-        ));
-        // The next cue arrives at 2.5 s; with subtitles 2 s late the first
-        // still has to show until 4 s on the media's clock.
-        state.push(text_subtitle_frame(
-            3,
-            Duration::from_millis(2500),
-            Some(Duration::from_secs(4)),
-            "late",
-        ));
-        assert_eq!(state.spoken.len(), 2);
-        assert_eq!(state.frames.len(), 2);
-        // At 3.5 s the timeline is at 1.5 s: the first cue.
-        let at = Duration::from_millis(3500).saturating_sub(state.lead);
-        assert_eq!(
-            state
-                .spoken_at(at)
-                .into_iter()
-                .map(|cue| cue.text)
-                .collect::<Vec<_>>(),
-            vec!["early".to_string()]
-        );
-    }
-
-    #[test]
-    fn subtitle_state_expires_old_frames_and_empty_frame_clears_track() {
-        let mut state = SubtitleFrameState::default();
-        state.push(subtitle_frame(
-            Duration::from_secs(1),
-            Some(Duration::from_secs(2)),
-        ));
-        state.push(subtitle_frame(
-            Duration::from_secs(3),
-            Some(Duration::from_secs(5)),
-        ));
-        let mut overlay = empty_overlay();
-
-        state.append_to_overlay(
-            Duration::from_secs(4),
-            &mut overlay,
-            &SubtitleAssStyle::default(),
-        );
-
-        assert_eq!(overlay.subtitle_planes.len(), 1);
-
-        state.push(PlayerSubtitleFrame {
-            frame: DecodedSubtitleFrame::new(2, Some(Duration::from_secs(4)), None),
-            pts: Some(Duration::from_secs(4)),
-            media_time: Duration::from_secs(4),
-            late_by: None,
-            generation: 1,
-        });
-        let mut overlay = empty_overlay();
-        state.append_to_overlay(
-            Duration::from_millis(4500),
-            &mut overlay,
-            &SubtitleAssStyle::default(),
-        );
-
-        assert!(overlay.subtitle_planes.is_empty());
-    }
-
-    #[test]
-    fn subtitle_state_clear_removes_open_ended_bitmap_frames() {
-        let mut state = SubtitleFrameState::default();
-        state.push(subtitle_frame(Duration::from_secs(1), None));
-        let mut overlay = empty_overlay();
-
-        state.append_to_overlay(
-            Duration::from_secs(2),
-            &mut overlay,
-            &SubtitleAssStyle::default(),
-        );
-        assert_eq!(overlay.subtitle_planes.len(), 1);
-
-        state.clear();
-        let mut overlay = empty_overlay();
-        state.append_to_overlay(
-            Duration::from_secs(3),
-            &mut overlay,
-            &SubtitleAssStyle::default(),
-        );
-
-        assert!(overlay.subtitle_planes.is_empty());
-    }
-
-    #[test]
-    fn subtitle_state_renders_text_frames_into_overlay() {
-        let mut state = SubtitleFrameState::default();
-        state.push(text_subtitle_frame(
-            7,
-            Duration::from_secs(1),
-            Some(Duration::from_secs(3)),
-            "hello",
-        ));
-        let mut overlay = empty_overlay();
-
-        state.append_to_overlay(
-            Duration::from_secs(2),
-            &mut overlay,
-            &SubtitleAssStyle::default(),
-        );
-
-        #[cfg(feature = "libass")]
-        assert!(!overlay.subtitle_alpha_planes.is_empty());
-        #[cfg(not(feature = "libass"))]
-        assert!(!overlay.subtitle_planes.is_empty());
-        assert!(overlay.subtitle_changed);
-    }
-
-    #[cfg(feature = "libass")]
-    #[test]
-    fn supersampling_preserves_text_and_ass_size_with_and_without_user_overrides() {
-        for ass in [false, true] {
-            for override_mask in [0, crate::subtitle::SUBTITLE_OVERRIDE_ALL] {
-                let mut state = SubtitleFrameState::default();
-                state.push(if ass {
-                    ass_subtitle_frame(
-                        2,
-                        1,
-                        Duration::ZERO,
-                        Duration::from_secs(2),
-                        1,
-                        Arc::new(AssTrackResources::new(
-                            2,
-                            Arc::<[u8]>::from(ass_test_header().as_bytes()),
-                            Arc::<[SubtitleFontAttachment]>::from([]),
-                        )),
-                    )
-                } else {
-                    text_subtitle_frame(
-                        2,
-                        Duration::ZERO,
-                        Some(Duration::from_secs(2)),
-                        "Sharper subtitles",
-                    )
-                });
-                let style = SubtitleAssStyle {
-                    play_res_width: 640,
-                    play_res_height: 360,
-                    font_scale: 1.25,
-                    style: SubtitleStyleConfig {
-                        override_mask,
-                        ..SubtitleStyleConfig::default()
-                    },
-                    ..SubtitleAssStyle::default()
-                };
-                let mut normal = empty_overlay();
-                state.append_to_overlay(Duration::from_millis(500), &mut normal, &style);
-                let mut high = empty_overlay();
-                high.viewport = OverlayViewport::new(1280, 720);
-                state.append_to_overlay(Duration::from_millis(500), &mut high, &style);
-                let bounds = |overlay: &OverlayFrame| {
-                    let parts = &overlay.subtitle_alpha_planes;
-                    assert!(!parts.is_empty());
-                    // libass pads bitmaps for SIMD alignment. Compare visible
-                    // coverage, not that transparent allocation padding.
-                    let mut bounds = [
-                        f64::INFINITY,
-                        f64::INFINITY,
-                        f64::NEG_INFINITY,
-                        f64::NEG_INFINITY,
-                    ];
-                    for part in parts {
-                        for y in 0..part.placement.height as usize {
-                            for x in 0..part.placement.width as usize {
-                                if part.alpha[y * part.stride + x] < 8 {
-                                    continue;
-                                }
-                                let x = part.placement.x as f64 + x as f64;
-                                let y = part.placement.y as f64 + y as f64;
-                                bounds[0] = bounds[0].min(x);
-                                bounds[1] = bounds[1].min(y);
-                                bounds[2] = bounds[2].max(x + 1.0);
-                                bounds[3] = bounds[3].max(y + 1.0);
-                            }
-                        }
-                    }
-                    bounds
-                };
-                for (normal, high) in bounds(&normal).into_iter().zip(bounds(&high)) {
-                    assert!(
-                        (normal - high / 2.0).abs() <= 3.0,
-                        "ass={ass} override={override_mask}: normal={normal}, high={high}"
-                    );
-                }
-                // Returning to native resolution must invalidate libass's atlas.
-                let mut restored = empty_overlay();
-                state.append_to_overlay(Duration::from_millis(500), &mut restored, &style);
-                assert!(restored.subtitle_changed);
-                assert_eq!(bounds(&restored), bounds(&normal));
-            }
-        }
-    }
-
-    #[cfg(all(feature = "libass", any(target_os = "macos", feature = "wgpu")))]
-    #[test]
-    fn headless_subtitles_render_only_at_capture_size() {
-        use crate::core::PlayerState;
-        use crate::playback::PlaybackClock;
-
-        let mut presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
-        presenter.current_media_time = Duration::from_millis(500);
-        presenter.export_danmaku_viewport = Some(DanmakuViewport::new(640, 360));
-        let resources = Arc::new(AssTrackResources::new(
-            2,
-            Arc::<[u8]>::from(ass_test_header().as_bytes()),
-            Arc::from([]),
-        ));
-        presenter.subtitles.push(ass_subtitle_frame(
-            2,
-            1,
-            Duration::ZERO,
-            Duration::from_secs(3),
-            0,
-            resources,
-        ));
-        let first = presenter.capture_overlay(640, 360);
-        assert!(!first.subtitle_alpha_planes.is_empty());
-
-        for millis in [600, 700, 800] {
-            let pts = Duration::from_millis(millis);
-            presenter.update_overlay(pts, 1, 1920, 1080);
-            presenter.apply_playback_snapshot(
-                &PlaybackSnapshot {
-                    clock: PlaybackClock::paused_at(pts),
-                    generation: 1,
-                    state: PlayerState::Paused,
-                },
-                None,
-            );
-            presenter.refresh_current_overlay();
-            assert!(presenter.current_overlay.is_none());
-            assert_eq!(presenter.stats.overlay_frames, 0);
-            assert_eq!(
-                presenter.subtitle_resolution.source,
-                Some(OverlayViewport::new(1920, 1080))
-            );
-            assert_eq!(
-                presenter.current_danmaku_viewport,
-                presenter.export_danmaku_viewport
-            );
-            let capture = presenter.capture_overlay(640, 360);
-            assert!(!capture.subtitle_alpha_planes.is_empty());
-            assert!(
-                !capture.subtitle_changed,
-                "playback must not invalidate the export's libass canvas"
-            );
-        }
-    }
-
-    #[cfg(all(feature = "libass", any(target_os = "macos", feature = "wgpu")))]
-    #[test]
-    fn subtitle_overlay_follows_surface_attachment_while_paused() {
-        use crate::core::{FlutterTextureHandle, FlutterTextureKind};
-
-        let mut presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
-        presenter.renderer = Box::new(CaptureCompositionProbe {
-            captured: Arc::new(Mutex::new(None)),
-        });
-        presenter.current_media_time = Duration::from_secs(1);
-        presenter.subtitles.push(text_subtitle_frame(
-            2,
-            Duration::from_millis(500),
-            Some(Duration::from_secs(3)),
-            "Paused subtitle",
-        ));
-        presenter.update_overlay(Duration::from_secs(1), 1, 640, 360);
-        presenter.set_subtitle_scale(1.25);
-        assert!(presenter.current_overlay.is_none());
-        assert!(presenter.subtitles.text_renderer.renderer.is_none());
-
-        let surface = PlatformSurface::FlutterTexture(FlutterTextureHandle::new(
-            FlutterTextureKind::Unknown,
-            1,
-            640,
-            360,
-            1.0,
-        ));
-        presenter.attach_surface(surface).unwrap();
-        let overlay = presenter.current_overlay.as_ref().unwrap();
-        assert_eq!(overlay.pts, Duration::from_secs(1));
-        assert!(!overlay.subtitle_alpha_planes.is_empty());
-        presenter.resize_surface(1280, 720, 2.0).unwrap();
-        assert!(
-            !presenter
-                .current_overlay
-                .as_ref()
-                .unwrap()
-                .subtitle_alpha_planes
-                .is_empty()
-        );
-
-        presenter.detach_surface().unwrap();
-        assert!(presenter.current_overlay.is_none());
-        presenter.set_subtitle_delay(2_000_000);
-        assert!(presenter.current_overlay.is_none());
-        assert!(
-            presenter
-                .capture_overlay(320, 180)
-                .subtitle_alpha_planes
-                .is_empty()
-        );
-        presenter.set_subtitle_delay(0);
-        assert!(
-            !presenter
-                .capture_overlay(320, 180)
-                .subtitle_alpha_planes
-                .is_empty()
-        );
-        presenter.attach_surface(surface).unwrap();
-        assert!(
-            !presenter
-                .current_overlay
-                .as_ref()
-                .unwrap()
-                .subtitle_alpha_planes
-                .is_empty()
-        );
-    }
-
-    #[cfg(all(feature = "libass", any(target_os = "macos", feature = "wgpu")))]
-    #[test]
-    fn subtitle_quality_toggles_refresh_paused_frames_without_accumulating_scale() {
-        let mut presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
-        presenter.current_surface_metrics = Some(SurfaceMetrics::new(640, 360, 1.0));
-        presenter.current_media_time = Duration::from_secs(1);
-        presenter.subtitles.push(text_subtitle_frame(
-            2,
-            Duration::ZERO,
-            Some(Duration::from_secs(3)),
-            "Paused subtitle",
-        ));
-        presenter.update_overlay(Duration::from_secs(1), 1, 640, 360);
-        assert_eq!(
-            presenter.current_overlay.as_ref().unwrap().viewport,
-            OverlayViewport::new(1280, 720)
-        );
-        presenter.set_subtitle_supersampling(false);
-        assert_eq!(
-            presenter.current_overlay.as_ref().unwrap().viewport,
-            OverlayViewport::new(640, 360)
-        );
-        presenter.set_subtitle_supersampling(true);
-        for _ in 0..3 {
-            presenter.refresh_current_overlay();
-            assert_eq!(
-                presenter.current_overlay.as_ref().unwrap().viewport,
-                OverlayViewport::new(1280, 720)
-            );
-        }
-        presenter.set_subtitle_supersampling(false);
-        assert_eq!(
-            presenter.current_overlay.as_ref().unwrap().viewport,
-            OverlayViewport::new(640, 360)
-        );
-        assert!(
-            !presenter
-                .current_overlay
-                .as_ref()
-                .unwrap()
-                .subtitle_alpha_planes
-                .is_empty()
-        );
-    }
-
-    #[cfg(feature = "libass")]
-    #[test]
-    fn subtitle_state_streams_ass_into_alpha_planes_and_clears_track() {
-        let header = ass_test_header();
-        let resources = Arc::new(AssTrackResources::new(
-            2,
-            Arc::<[u8]>::from(header.as_bytes()),
-            Arc::<[crate::subtitle::SubtitleFontAttachment]>::from([]),
-        ));
-        let mut state = SubtitleFrameState::default();
-        state.push(ass_subtitle_frame(
-            2,
-            3,
-            Duration::ZERO,
-            Duration::from_secs(2),
-            7,
-            resources,
-        ));
-        assert!(state.frames.is_empty());
-
-        let mut overlay = empty_overlay();
-        state.append_to_overlay(
-            Duration::from_millis(500),
-            &mut overlay,
-            &SubtitleAssStyle::default(),
-        );
-        assert!(overlay.subtitle_planes.is_empty());
-        assert!(!overlay.subtitle_alpha_planes.is_empty());
-        assert!(overlay.subtitle_changed);
-
-        state.push(PlayerSubtitleFrame {
-            frame: DecodedSubtitleFrame::new(2, Some(Duration::from_secs(1)), None),
-            pts: Some(Duration::from_secs(1)),
-            media_time: Duration::from_secs(1),
-            late_by: None,
-            generation: 4,
-        });
-        let mut cleared = empty_overlay();
-        state.append_to_overlay(
-            Duration::from_millis(750),
-            &mut cleared,
-            &SubtitleAssStyle::default(),
-        );
-        assert!(cleared.subtitle_alpha_planes.is_empty());
-        assert!(state.ass_renderer.renderer.is_none());
-    }
-
-    #[cfg(feature = "libass")]
-    #[test]
-    fn subtitle_state_rebuilds_ass_track_on_generation_change() {
-        let header = ass_test_header();
-        let resources = Arc::new(AssTrackResources::new(
-            2,
-            Arc::<[u8]>::from(header.as_bytes()),
-            Arc::<[crate::subtitle::SubtitleFontAttachment]>::from([]),
-        ));
-        let mut state = SubtitleFrameState::default();
-        state.push(ass_subtitle_frame(
-            2,
-            1,
-            Duration::ZERO,
-            Duration::from_secs(2),
-            1,
-            resources.clone(),
-        ));
-        state.push(ass_subtitle_frame(
-            2,
-            2,
-            Duration::from_secs(10),
-            Duration::from_secs(12),
-            1,
-            resources,
-        ));
-
-        assert_eq!(state.ass_renderer.generation, 2);
-        let mut overlay = empty_overlay();
-        state.append_to_overlay(
-            Duration::from_millis(500),
-            &mut overlay,
-            &SubtitleAssStyle::default(),
-        );
-        assert!(overlay.subtitle_alpha_planes.is_empty());
-    }
-
-    #[cfg(feature = "libass")]
-    #[test]
-    fn subtitle_state_resets_memory_font_revision_on_clear() {
-        let header = ass_test_header();
-        let resources = Arc::new(AssTrackResources::new(
-            2,
-            Arc::<[u8]>::from(header.as_bytes()),
-            Arc::<[crate::subtitle::SubtitleFontAttachment]>::from([]),
-        ));
-        let mut state = SubtitleFrameState::default();
-
-        // Simulate memory fonts having been installed at revision 5.
-        state.ass_renderer.memory_font_revision = 5;
-
-        // Push an ASS frame with a different track_id to trigger clear() via
-        // process_frame when the track_id doesn't match.
-        state.push(ass_subtitle_frame(
-            3,
-            1,
-            Duration::ZERO,
-            Duration::from_secs(2),
-            1,
-            resources,
-        ));
-
-        // Regression: clear() must reset memory_font_revision so that the
-        // next render() call detects the mismatch and rebuilds the renderer
-        // with the current memory-font snapshot.
-        assert_eq!(
-            state.ass_renderer.memory_font_revision, 0,
-            "memory_font_revision should be reset to 0 after clear()"
-        );
-
-        // When render() is called with a non-zero revision, it should
-        // trigger a rebuild with memory fonts and update the field.
-        let mut overlay = empty_overlay();
-        let mut style = SubtitleAssStyle::default();
-        style.memory_font_revision = 5;
-        state.append_to_overlay(Duration::from_millis(500), &mut overlay, &style);
-
-        assert_eq!(
-            state.ass_renderer.memory_font_revision, 5,
-            "memory_font_revision should be updated after render() rebuilds with memory fonts"
-        );
-    }
-
-    #[cfg(feature = "wgpu")]
-    #[test]
-    fn registering_an_unselected_memory_font_does_not_invalidate_renderers() {
-        let mut presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
-        let danmaku_generation = presenter.danmaku_font_selection().generation;
-        let subtitle_revision = presenter
-            .subtitle_ass_style(OverlayViewport::new(640, 360))
-            .memory_font_revision;
-
-        let id = presenter
-            .register_subtitle_font_bytes(crate::NIPAPLAY_FALLBACK_FONT)
-            .unwrap();
-
-        assert!(id > 0);
-        assert_eq!(presenter.subtitle_memory_font_status().generation, 1);
-        assert_eq!(
-            presenter.danmaku_font_selection().generation,
-            danmaku_generation
-        );
-        assert_eq!(
-            presenter
-                .subtitle_ass_style(OverlayViewport::new(640, 360))
-                .memory_font_revision,
-            subtitle_revision
-        );
-    }
-
-    #[test]
     fn danmaku_generation_bump_clears_stale_plans_after_seek() {
         let mut generation = 7;
         let mut danmaku_generation = 4;
@@ -6432,59 +4611,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             6.0
         );
         assert_eq!(danmaku_motion_backstep(DanmakuMode::Top, 100.0, 140.0), 0.0);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn windows_danmaku_worker_exits_before_presenter_can_unload() {
-        for _ in 0..32 {
-            let planner = AsyncDanmakuPlanner::new(
-                danmaku_engine("shutdown"),
-                DanmakuTimeline::default(),
-                DanmakuLayoutConfig::default(),
-            );
-            let shared = Arc::clone(&planner.shared);
-            drop(planner);
-            // No worker, including one not yet scheduled, may retain state
-            // and execute Rust code after the containing DLL is unloaded.
-            assert_eq!(Arc::strong_count(&shared), 1);
-        }
-    }
-
-    #[test]
-    fn async_danmaku_planner_applies_font_selection_generation() {
-        let engine = danmaku_engine("async font");
-        let timeline = DanmakuTimeline::new(vec![danmaku_item(1, 1.0, "async font")]).unwrap();
-        let mut planner =
-            AsyncDanmakuPlanner::new(engine, timeline, DanmakuLayoutConfig::default());
-        let selection = DanmakuFontSelection::new(
-            9,
-            Arc::from(vec![SubtitleFontAttachment::new(
-                "memory",
-                None,
-                Vec::new(),
-                Arc::<[u8]>::from(crate::NIPAPLAY_FALLBACK_FONT),
-            )]),
-        );
-        planner.set_font_selection(selection);
-        let key = DanmakuPlanKey {
-            media_time: Duration::from_secs(1),
-            viewport: DanmakuViewport::new(640, 360),
-            generation: 9,
-        };
-        planner.request_plan(key);
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let result = loop {
-            if let Some(result) = planner.try_recv() {
-                break result;
-            }
-            assert!(Instant::now() < deadline, "async planner timed out");
-            thread::sleep(Duration::from_millis(10));
-        };
-
-        assert_eq!(result.request.key, key);
-        assert!(!result.prepared.items().is_empty());
     }
 
     #[test]
@@ -6560,9 +4686,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         use crate::ffmpeg::{PcmAudioFrame, PcmFormat};
 
         let mut presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
-        let mut output = BufferedAudioOutput::new(AudioRingBufferConfig::default());
-        output.set_playback_rate(2.0);
-        presenter.audio_output = Box::new(output);
+        let output = BufferedAudioOutput::new(AudioRingBufferConfig::default());
+        presenter.audio.install(Box::new(output));
+        presenter.audio.rate(&presenter.player, 2.0, true);
         presenter.playback_rate = 1.0;
         presenter.pending_playback_rate = Some(PendingPlaybackRate {
             rate: 2.0,
@@ -6572,7 +4698,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         presenter.reset_audio_output_with_committed_rate();
         let format = PcmFormat::f32_interleaved(48_000, 2);
         presenter
-            .audio_output
+            .audio
+            .local()
             .push(PcmAudioFrame {
                 format,
                 pts: Some(Duration::ZERO),
@@ -6583,7 +4710,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         assert_eq!(
             presenter
-                .audio_output
+                .audio
+                .local()
                 .clock_snapshot()
                 .unwrap()
                 .queued_frames,
@@ -6608,6 +4736,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     #[test]
     fn audio_frame_pump_duration_uses_supported_rate_bounds() {
+        use crate::core::pcm_audio_frame_playback_duration;
         let frame = crate::ffmpeg::PcmAudioFrame {
             format: crate::ffmpeg::PcmFormat::f32_interleaved(48_000, 2),
             pts: None,
@@ -6653,6 +4782,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     #[test]
     fn audio_pump_duration_limit_reaches_start_buffer_for_short_and_common_frames() {
+        use crate::core::pcm_audio_frame_playback_duration;
         for (sample_rate, pcm_frames, playback_rate) in [
             (48_000, 40, 1.0),    // TrueHD 48 kHz
             (48_000, 40, 2.0),    // TrueHD 48 kHz @ 2x
@@ -6689,14 +4819,24 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     }
 
     #[cfg(feature = "wgpu")]
+    fn playing_audio_presenter() -> PresenterRuntime {
+        let presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
+        let mut snapshot = presenter.player.playback_snapshot();
+        snapshot.state = crate::core::PlayerState::Playing;
+        presenter.player.set_playback_snapshot_for_test(snapshot);
+        presenter
+    }
+
+    #[cfg(feature = "wgpu")]
     #[test]
     fn pump_audio_fills_start_buffer_with_short_truehd_frames_in_one_tick() {
         use crate::audio::BufferedAudioOutput;
         use crate::ffmpeg::{PcmAudioFrame, PcmFormat};
 
-        let mut presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
-        presenter.audio_output =
-            Box::new(BufferedAudioOutput::new(AudioRingBufferConfig::default()));
+        let mut presenter = playing_audio_presenter();
+        presenter.audio.install(Box::new(BufferedAudioOutput::new(
+            AudioRingBufferConfig::default(),
+        )));
         let (tx, rx) = crossbeam_channel::bounded(600);
         presenter.audio_frames = rx;
 
@@ -6719,7 +4859,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         presenter.pump_audio();
         // A single tick is bounded by AUDIO_PUMP_DURATION_LIMIT (350 ms = 420
         // 40-sample frames) and leaves remaining frames queued for later ticks.
-        assert!(presenter.stats.pushed_audio_frames <= 421);
+        assert!(presenter.stats().pushed_audio_frames <= 421);
         assert!(!presenter.audio_frames.is_empty());
 
         // Under normal scheduling a single tick fills AUDIO_START_BUFFER; allow
@@ -6727,14 +4867,21 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         // AUDIO_PUMP_TIME_BUDGET (4 ms) cannot flake (the legacy 16-frame cap
         // could pump at most 64 frames / 53 ms in 4 ticks).
         for _ in 0..3 {
-            if presenter.audio_output_ready_to_start() {
+            if presenter
+                .audio
+                .snapshot()
+                .clock
+                .and_then(|s| s.queued_duration)
+                .is_some_and(|d| d >= AUDIO_START_BUFFER)
+            {
                 break;
             }
             presenter.pump_audio();
         }
 
         let queued = presenter
-            .audio_output
+            .audio
+            .local()
             .clock_snapshot()
             .and_then(|snapshot| snapshot.queued_duration)
             .expect("queued audio duration");
@@ -6752,10 +4899,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         use crate::audio::BufferedAudioOutput;
         use crate::ffmpeg::{PcmAudioFrame, PcmFormat};
 
-        let mut presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
+        let mut presenter = playing_audio_presenter();
         let mut output = BufferedAudioOutput::new(AudioRingBufferConfig::default());
         output.set_playback_rate(2.0);
-        presenter.audio_output = Box::new(output);
+        presenter.audio.install(Box::new(output));
+        presenter.audio.rate(&presenter.player, 2.0, false);
         presenter.playback_rate = 2.0;
 
         let (tx, rx) = crossbeam_channel::bounded(128);
@@ -6780,13 +4928,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         for _ in 0..8 {
             presenter.pump_audio();
-            if presenter.audio_output_ready_to_start() {
+            if presenter
+                .audio
+                .snapshot()
+                .clock
+                .and_then(|s| s.queued_duration)
+                .is_some_and(|d| d >= AUDIO_START_BUFFER)
+            {
                 break;
             }
         }
 
         let queued = presenter
-            .audio_output
+            .audio
+            .local()
             .clock_snapshot()
             .and_then(|snapshot| snapshot.queued_duration)
             .expect("queued audio duration at 2x");
@@ -6807,9 +4962,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         use crate::ffmpeg::{PcmAudioFrame, PcmFormat};
 
         // 1. Oversized frame (> AUDIO_PUMP_DURATION_LIMIT) is admitted once per tick.
-        let mut presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
-        presenter.audio_output =
-            Box::new(BufferedAudioOutput::new(AudioRingBufferConfig::default()));
+        let mut presenter = playing_audio_presenter();
+        presenter.audio.install(Box::new(BufferedAudioOutput::new(
+            AudioRingBufferConfig::default(),
+        )));
         let (tx, rx) = crossbeam_channel::bounded(4);
         presenter.audio_frames = rx;
         let format = PcmFormat::f32_interleaved(48_000, 2);
@@ -6828,7 +4984,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         }
 
         presenter.pump_audio();
-        assert_eq!(presenter.stats.pushed_audio_frames, 1);
+        assert_eq!(presenter.stats().pushed_audio_frames, 1);
         assert_eq!(presenter.audio_frames.len(), 1);
 
         // A failing output drains two 200 ms frames before reaching the 350 ms limit.
@@ -6864,8 +5020,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             }
         }
 
-        let mut failing_presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
-        failing_presenter.audio_output = Box::new(FailingAudioOutput);
+        let mut failing_presenter = playing_audio_presenter();
+        failing_presenter
+            .audio
+            .install(Box::new(FailingAudioOutput));
         let (tx, rx) = crossbeam_channel::bounded(4);
         failing_presenter.audio_frames = rx;
         let generation = failing_presenter.player.playback_generation();
@@ -6883,8 +5041,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         }
 
         failing_presenter.pump_audio();
-        assert_eq!(failing_presenter.stats.audio_failures, 2);
-        assert_eq!(failing_presenter.stats.pushed_audio_frames, 0);
+        assert_eq!(failing_presenter.stats().audio_failures, 2);
+        assert_eq!(failing_presenter.stats().pushed_audio_frames, 0);
         assert_eq!(failing_presenter.audio_frames.len(), 1);
     }
 
@@ -7116,11 +5274,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     #[cfg(feature = "wgpu")]
     fn re_enabling_danmaku_requests_the_current_window_immediately() {
         let mut presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
+        presenter.set_danmaku_timeline(
+            DanmakuTimeline::new(vec![danmaku_item(1, 5.0, "ready")]).unwrap(),
+        );
         let viewport = DanmakuViewport::new(1920, 1080);
         presenter.current_danmaku_viewport = Some(viewport);
         presenter.current_media_time = Duration::from_secs(5);
         let original_generation = presenter.current_generation;
-        presenter.current_danmaku = Some(DanmakuRenderPlan::empty(
+        presenter.danmaku_presentation.plan = Some(DanmakuRenderPlan::empty(
             presenter.current_media_time,
             original_generation,
             viewport,
@@ -7132,7 +5293,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             "hiding danmaku must not start an asynchronous layout transition"
         );
         assert!(
-            presenter.current_danmaku.is_none(),
+            presenter.danmaku_presentation.plan.is_none(),
             "hiding danmaku must clear the visible plan synchronously"
         );
 
@@ -7170,7 +5331,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         .unwrap();
         let mut stale_engine = DfmLayoutEngine::new(timeline, DanmakuLayoutConfig::default());
         let stale_prepared = stale_engine.prepare(viewport, 1);
-        let stale_rasterizer = stale_engine.rasterizer_clone();
 
         let mut presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
         presenter.current_danmaku_viewport = Some(viewport);
@@ -7181,19 +5341,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         // Simulate a planner result that began before the visibility toggle
         // and reaches the presenter immediately after it.
         presenter.current_danmaku_prepared = Some(CurrentDanmakuPrepared {
-            request: AsyncDanmakuPlanRequest {
-                key: DanmakuPlanKey {
-                    media_time: presenter.current_media_time,
-                    viewport,
-                    generation,
-                },
+            key: DanmakuPlanKey {
+                media_time: presenter.current_media_time,
+                viewport,
+                generation,
             },
             prepared: Arc::new(stale_prepared),
-            rasterizer: stale_rasterizer,
             window_start: Duration::ZERO,
             window_end: Duration::from_secs(10),
         });
-        presenter.current_danmaku = Some(DanmakuRenderPlan::empty(
+        presenter.danmaku_presentation.plan = Some(DanmakuRenderPlan::empty(
             presenter.current_media_time,
             generation,
             viewport,
@@ -7201,7 +5358,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         presenter.refresh_current_danmaku_plan_from_prepared();
         assert!(
-            presenter.current_danmaku.is_none(),
+            presenter.danmaku_presentation.plan.is_none(),
             "an enabled plan completed before hiding must not become visible again"
         );
 
@@ -7288,7 +5445,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         let mut presenter = live_danmaku_presenter();
         let time = presenter.current_media_time;
 
-        let plan = presenter.current_danmaku.as_ref().unwrap().clone();
+        let plan = presenter
+            .danmaku_presentation
+            .plan
+            .as_ref()
+            .unwrap()
+            .clone();
         let frame = presenter.danmaku_frame_layout(time).unwrap();
         let plan_ids: std::collections::BTreeSet<u64> =
             plan.items.iter().map(|glyph| glyph.item_id).collect();
@@ -7364,19 +5526,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         presenter.current_media_time = Duration::from_secs(1);
         presenter.current_danmaku_viewport = Some(viewport);
         presenter.current_danmaku_prepared = Some(CurrentDanmakuPrepared {
-            request: AsyncDanmakuPlanRequest {
-                key: DanmakuPlanKey {
-                    media_time: presenter.current_media_time,
-                    viewport,
-                    generation: presenter.current_generation,
-                },
+            key: DanmakuPlanKey {
+                media_time: presenter.current_media_time,
+                viewport,
+                generation: presenter.current_generation,
             },
-            prepared: Arc::new(
-                presenter
-                    .danmaku
-                    .prepare(viewport, presenter.current_generation),
-            ),
-            rasterizer: presenter.danmaku.rasterizer_clone(),
+            prepared: Arc::new({
+                let mut engine = presenter.danmaku.detached();
+                engine.set_timeline(presenter.danmaku_session.active_timeline_clone());
+                engine.prepare(viewport, presenter.current_generation)
+            }),
             window_start: Duration::ZERO,
             window_end: Duration::from_secs(10),
         });
@@ -7385,10 +5544,169 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     }
 
     #[test]
+    #[ignore = "track update latency with 50,000 imported comments"]
+    #[cfg(any(target_os = "macos", target_os = "windows", feature = "wgpu"))]
+    fn bench_danmaku_track_edits() {
+        let mut presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
+        let viewport = DanmakuViewport::new(1920, 1080);
+        let media_time = Duration::from_secs(600);
+        for track in 0..2 {
+            let timeline = DanmakuTimeline::new(
+                (1..=25_000)
+                    .map(|id| danmaku_item(id, id as f64 * 0.3, &format!("track {track} #{id:05}")))
+                    .collect(),
+            )
+            .unwrap();
+            presenter.add_danmaku_track(
+                timeline,
+                "track",
+                DanmakuTrackSource::Json,
+                track * 50_000,
+            );
+        }
+        for action in ["offset", "send"] {
+            let mut dispatch = Vec::new();
+            let mut complete = Vec::new();
+            for i in 0..45 {
+                let start = Instant::now();
+                if action == "offset" {
+                    presenter.set_danmaku_global_offset(if i % 2 == 0 { 50_000 } else { -50_000 });
+                } else {
+                    presenter
+                        .send_danmaku("live", None, DanmakuMode::Scroll, Some(media_time))
+                        .unwrap();
+                }
+                let key = DanmakuPlanKey {
+                    media_time,
+                    viewport,
+                    generation: presenter.current_generation,
+                };
+                presenter.danmaku_planner.request_plan(key);
+                let submitted = start.elapsed();
+                let result = loop {
+                    if let Some(plan) = presenter.danmaku_planner.try_recv() {
+                        break plan;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    thread::yield_now();
+                };
+                let elapsed = start.elapsed();
+                assert_eq!(result.key, key);
+                assert!(!result.prepared.items().is_empty());
+                if i >= 5 {
+                    dispatch.push(submitted);
+                    complete.push(elapsed);
+                }
+            }
+            for (stage, mut samples) in [("dispatch", dispatch), ("complete", complete)] {
+                samples.sort_unstable();
+                eprintln!(
+                    "track {action}_{stage} median {:?} p95 {:?}",
+                    samples[20], samples[38]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "presenter CPU cost after preparing a dense 4K danmaku window"]
+    #[cfg(any(target_os = "macos", target_os = "windows", feature = "wgpu"))]
+    fn bench_danmaku_presentation() {
+        use std::hint::black_box;
+        let mut presenter = live_danmaku_presenter();
+        let viewport = DanmakuViewport::new(3840, 2160);
+        let base = Duration::from_secs(4);
+        let timeline = DanmakuTimeline::new(
+            (1..=240)
+                .map(|id| {
+                    let mut item =
+                        danmaku_item(id, id as f64 / 60.0, &format!("每秒六十条弹幕 4K #{id:03}"));
+                    item.is_self = id % 27 == 0;
+                    item
+                })
+                .collect(),
+        )
+        .unwrap();
+        let mut engine = DfmLayoutEngine::new(
+            timeline,
+            DanmakuLayoutConfig {
+                allow_stacking: true,
+                random_colors: true,
+                ..DanmakuLayoutConfig::default()
+            },
+        );
+        let mut preparation = Vec::new();
+        for i in 0..45 {
+            let start = Instant::now();
+            let prepared = engine.prepare(viewport, presenter.current_generation);
+            let elapsed = start.elapsed();
+            assert!(!black_box(prepared.items()).is_empty());
+            if i >= 5 {
+                preparation.push(elapsed);
+            }
+        }
+        preparation.sort_unstable();
+        eprintln!(
+            "danmaku prepare median {:?} p95 {:?}",
+            preparation[20], preparation[38],
+        );
+        let generation = presenter.current_generation;
+        presenter.current_danmaku_viewport = Some(viewport);
+        presenter.current_danmaku_prepared = Some(CurrentDanmakuPrepared {
+            key: DanmakuPlanKey {
+                media_time: base,
+                viewport,
+                generation,
+            },
+            prepared: Arc::new(engine.prepare(viewport, generation)),
+            window_start: Duration::ZERO,
+            window_end: Duration::from_secs(10),
+        });
+        // Batch identical display ticks so even a cache hit is measurable.
+        for (name, batch) in [("scroll", 1), ("arrivals", 1), ("paused", 64)] {
+            let mut samples = Vec::new();
+            let mut count = 0;
+            for i in 0..320 {
+                presenter.current_media_time = match name {
+                    "arrivals" => Duration::from_millis(2000 + (i % 120) * 17),
+                    "scroll" => base + Duration::from_millis(i * 4),
+                    _ => base,
+                };
+                let started = Instant::now();
+                for _ in 0..batch {
+                    black_box(&mut presenter).refresh_current_danmaku_plan_from_prepared();
+                }
+                let elapsed = started.elapsed() / batch;
+                count += black_box(&presenter.danmaku_presentation.plan)
+                    .as_ref()
+                    .unwrap()
+                    .items
+                    .len();
+                if i >= 20 {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_unstable();
+            assert!(count > 0);
+            eprintln!(
+                "danmaku {name} median {:?} p95 {:?}, {} glyphs",
+                samples[150],
+                samples[285],
+                count / 320
+            );
+        }
+    }
+
+    #[test]
     #[cfg(any(target_os = "macos", feature = "wgpu"))]
     fn live_opacity_with_unchanged_delay_keeps_layout_and_atlas() {
         let mut presenter = live_danmaku_presenter();
-        let original = presenter.current_danmaku.as_ref().unwrap().clone();
+        let original = presenter
+            .danmaku_presentation
+            .plan
+            .as_ref()
+            .unwrap()
+            .clone();
         let generation = presenter.current_generation;
         for opacity in [0.8, 0.2, 0.5, 0.0, 1.0] {
             let mut config = presenter.danmaku.config().clone();
@@ -7398,7 +5716,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             presenter.set_danmaku_global_offset(0);
             assert_eq!(presenter.current_generation, generation);
             assert!(presenter.danmaku_planner.last_requested.is_none());
-            let plan = presenter.current_danmaku.as_ref().unwrap();
+            let plan = presenter.danmaku_presentation.plan.as_ref().unwrap();
             if opacity == 0.0 {
                 assert!(plan.items.is_empty());
             } else {
@@ -7420,11 +5738,36 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         );
     }
 
+    #[cfg(any(target_os = "macos", feature = "wgpu"))]
+    fn planned_font_size(presenter: &mut PresenterRuntime) -> f32 {
+        let key = DanmakuPlanKey {
+            media_time: presenter.current_media_time,
+            viewport: presenter.current_danmaku_viewport.unwrap(),
+            generation: presenter.current_generation,
+        };
+        presenter.danmaku_planner.request_plan(key);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(result) = presenter.danmaku_planner.try_recv()
+                && result.key == key
+            {
+                return result.prepared.font_size();
+            }
+            assert!(Instant::now() < deadline, "no result for {key:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     #[cfg(any(target_os = "macos", feature = "wgpu"))]
     fn live_font_size_previews_reuse_atlas_then_replace_while_paused() {
         let mut presenter = live_danmaku_presenter();
-        let original = presenter.current_danmaku.as_ref().unwrap().clone();
+        let original = presenter
+            .danmaku_presentation
+            .plan
+            .as_ref()
+            .unwrap()
+            .clone();
         let base_size = presenter.danmaku.config().font_size;
         let generation = presenter.current_generation;
         for font_size in [22.0, 38.0, 24.0, 36.0, 40.0] {
@@ -7432,7 +5775,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             config.font_size = font_size;
             presenter.set_danmaku_config(config);
             presenter.set_danmaku_global_offset(0);
-            let plan = presenter.current_danmaku.as_ref().unwrap();
+            let plan = presenter.danmaku_presentation.plan.as_ref().unwrap();
             assert_eq!(presenter.current_generation, generation);
             assert!(
                 presenter.danmaku_planner.last_requested.is_none(),
@@ -7453,21 +5796,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         let mut config = presenter.danmaku.config().clone();
         config.opacity = 0.5;
         presenter.set_danmaku_config(config);
-        assert_eq!(
-            presenter
-                .danmaku_planner
-                .shared
-                .0
-                .lock()
-                .unwrap()
-                .config
-                .font_size,
-            base_size
-        );
-        let previous_x = presenter.current_danmaku.as_ref().unwrap().items[0].rect[0];
+        assert_eq!(planned_font_size(&mut presenter), base_size);
+        let previous_x = presenter.danmaku_presentation.plan.as_ref().unwrap().items[0].rect[0];
         presenter.current_media_time += Duration::from_millis(100);
         presenter.refresh_current_danmaku_plan_from_prepared();
-        assert!(presenter.current_danmaku.as_ref().unwrap().items[0].rect[0] < previous_x);
+        assert!(
+            presenter.danmaku_presentation.plan.as_ref().unwrap().items[0].rect[0] < previous_x
+        );
 
         // No clock/video advance: the final replacement must finish while paused.
         presenter
@@ -7491,7 +5826,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 .font_size(),
             40.0
         );
-        let plan = presenter.current_danmaku.as_ref().unwrap();
+        let plan = presenter.danmaku_presentation.plan.as_ref().unwrap();
         assert!(!plan.is_empty());
         assert_eq!(plan.items[0].color_rgba[3], 0.5);
         assert_eq!(plan.media_time, presenter.current_media_time);
@@ -7532,20 +5867,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         }
         presenter.current_media_time = Duration::from_secs(11);
         presenter.refresh_current_danmaku_plan_from_prepared();
-        assert!(!presenter.current_danmaku.as_ref().unwrap().is_empty());
+        assert!(
+            !presenter
+                .danmaku_presentation
+                .plan
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
         presenter.bump_danmaku_generation();
         assert!(presenter.danmaku_font_size_update.is_none());
-        assert_eq!(
-            presenter
-                .danmaku_planner
-                .shared
-                .0
-                .lock()
-                .unwrap()
-                .config
-                .font_size,
-            40.0
-        );
+        assert_eq!(planned_font_size(&mut presenter), 40.0);
     }
 
     #[test]
@@ -7575,24 +5907,26 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         presenter.current_media_time = Duration::from_secs(1);
         presenter.current_danmaku_viewport = Some(viewport);
         presenter.current_danmaku_prepared = Some(CurrentDanmakuPrepared {
-            request: AsyncDanmakuPlanRequest {
-                key: DanmakuPlanKey {
-                    media_time: presenter.current_media_time,
-                    viewport,
-                    generation: presenter.current_generation,
-                },
+            key: DanmakuPlanKey {
+                media_time: presenter.current_media_time,
+                viewport,
+                generation: presenter.current_generation,
             },
-            prepared: Arc::new(
-                presenter
-                    .danmaku
-                    .prepare(viewport, presenter.current_generation),
-            ),
-            rasterizer: presenter.danmaku.rasterizer_clone(),
+            prepared: Arc::new({
+                let mut engine = presenter.danmaku.detached();
+                engine.set_timeline(presenter.danmaku_session.active_timeline_clone());
+                engine.prepare(viewport, presenter.current_generation)
+            }),
             window_start: Duration::ZERO,
             window_end: Duration::from_secs(10),
         });
         presenter.refresh_current_danmaku_plan_from_prepared();
-        let original = presenter.current_danmaku.as_ref().unwrap().clone();
+        let original = presenter
+            .danmaku_presentation
+            .plan
+            .as_ref()
+            .unwrap()
+            .clone();
         let stale = presenter.current_danmaku_prepared.as_ref().unwrap().clone();
         let mut previous_x = original.items[0].rect[0] / viewport.width as f32;
         for (step, (width, height, scale)) in [(1152, 648, 1.8), (1024, 576, 1.6), (960, 540, 1.5)]
@@ -7600,14 +5934,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             .enumerate()
         {
             presenter.resize_surface(width, height, scale).unwrap();
-            let immediate = presenter.current_danmaku.as_ref().unwrap();
+            let immediate = presenter.danmaku_presentation.plan.as_ref().unwrap();
             assert!(
                 !immediate.is_empty(),
                 "resize must never clear the visible plan"
             );
             presenter.current_media_time = Duration::from_millis(1100 + step as u64 * 100);
             presenter.refresh_current_danmaku_plan_from_prepared();
-            let plan = presenter.current_danmaku.as_ref().unwrap();
+            let plan = presenter.danmaku_presentation.plan.as_ref().unwrap();
             assert_eq!(
                 plan.viewport,
                 DanmakuViewport::with_scale(width, height, scale as f32)
@@ -7628,9 +5962,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             );
         }
         let stale_result = AsyncDanmakuPlanResult {
-            request: stale.request,
+            key: stale.key,
             prepared: Arc::unwrap_or_clone(stale.prepared),
-            rasterizer: stale.rasterizer,
             window_start: stale.window_start,
             window_end: stale.window_end,
             elapsed: Duration::ZERO,
@@ -7650,7 +5983,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             thread::sleep(Duration::from_millis(5));
         }
         assert!(!presenter.danmaku_plan_replacement_pending);
-        let plan = presenter.current_danmaku.as_ref().unwrap();
+        let plan = presenter.danmaku_presentation.plan.as_ref().unwrap();
         assert!(!plan.is_empty());
         assert_eq!(plan.media_time, presenter.current_media_time);
         assert_eq!(
@@ -7658,7 +5991,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 .current_danmaku_prepared
                 .as_ref()
                 .unwrap()
-                .request
                 .key
                 .viewport,
             plan.viewport
@@ -7666,7 +5998,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         // A seek/generation change must not bring the retained old comments back.
         presenter.current_generation += 1;
         presenter.refresh_current_danmaku_plan_from_prepared();
-        assert!(presenter.current_danmaku.is_none());
+        assert!(presenter.danmaku_presentation.plan.is_none());
     }
 
     #[test]
@@ -7687,7 +6019,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         let mut presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
         let viewport = DanmakuViewport::new(1920, 1080);
         presenter.current_danmaku_viewport = Some(viewport);
-        presenter.current_danmaku = Some(DanmakuRenderPlan::empty(
+        presenter.danmaku_presentation.plan = Some(DanmakuRenderPlan::empty(
             Duration::from_secs(5),
             presenter.current_generation,
             viewport,
@@ -7701,7 +6033,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         assert!(presenter.current_danmaku_prepared.is_none());
         assert_eq!(
             presenter
-                .current_danmaku
+                .danmaku_presentation
+                .plan
                 .as_ref()
                 .map(|plan| plan.generation),
             Some(presenter.current_generation)
@@ -7710,7 +6043,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         presenter.refresh_current_danmaku_plan_from_prepared();
 
         assert!(
-            presenter.current_danmaku.is_some(),
+            presenter.danmaku_presentation.plan.is_some(),
             "the last complete plan must stay visible while async layout is pending"
         );
     }
@@ -7760,26 +6093,22 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         .unwrap();
         let mut fallback_engine = DfmLayoutEngine::new(timeline, DanmakuLayoutConfig::default());
         let fallback_prepared = fallback_engine.prepare(viewport, 1);
-        let fallback_rasterizer = fallback_engine.rasterizer_clone();
 
         let mut presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
         presenter.current_danmaku_viewport = Some(viewport);
         presenter.current_media_time = Duration::from_secs(1);
         presenter.current_danmaku_prepared = Some(CurrentDanmakuPrepared {
-            request: AsyncDanmakuPlanRequest {
-                key: DanmakuPlanKey {
-                    media_time: presenter.current_media_time,
-                    viewport,
-                    generation: presenter.current_generation,
-                },
+            key: DanmakuPlanKey {
+                media_time: presenter.current_media_time,
+                viewport,
+                generation: presenter.current_generation,
             },
             prepared: Arc::new(fallback_prepared),
-            rasterizer: fallback_rasterizer,
             window_start: Duration::ZERO,
             window_end: Duration::from_secs(10),
         });
         presenter.refresh_current_danmaku_plan_from_prepared();
-        let first_x = presenter.current_danmaku.as_ref().unwrap().items[0].rect[0];
+        let first_x = presenter.danmaku_presentation.plan.as_ref().unwrap().items[0].rect[0];
 
         let mut config = DanmakuLayoutConfig::default();
         // Font-size-only updates now preview the retained layout without a
@@ -7791,7 +6120,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         presenter.current_media_time = Duration::from_millis(1200);
         presenter.refresh_current_danmaku_plan_from_prepared();
-        let next = presenter.current_danmaku.as_ref().unwrap();
+        let next = presenter.danmaku_presentation.plan.as_ref().unwrap();
 
         assert_eq!(next.media_time, Duration::from_millis(1200));
         assert!(
@@ -7803,8 +6132,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     #[test]
     #[cfg(feature = "wgpu")]
     fn audio_clock_report_tracks_queue_and_underflow_changes() {
-        let mut presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
-
+        let mut report = audio_delivery::ClockReport::default();
         let first = AudioClockSnapshot {
             media_time: Some(Duration::from_secs(1)),
             queued_duration: Some(Duration::from_millis(500)),
@@ -7813,9 +6141,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             written_frames: 24_000,
             underflow_frames: 0,
         };
-        assert!(presenter.should_report_audio_clock(first));
-        assert!(!presenter.should_report_audio_clock(first));
-        assert!(presenter.should_report_audio_clock(AudioClockSnapshot {
+        assert!(report.changed(first));
+        assert!(!report.changed(first));
+        assert!(report.changed(AudioClockSnapshot {
             media_time: Some(Duration::from_secs(1)),
             queued_duration: Some(Duration::from_millis(300)),
             queued_frames: 14_400,
@@ -7823,7 +6151,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             written_frames: 19_200,
             underflow_frames: 0,
         }));
-        assert!(presenter.should_report_audio_clock(AudioClockSnapshot {
+        assert!(report.changed(AudioClockSnapshot {
             media_time: Some(Duration::from_millis(100)),
             queued_duration: Some(Duration::ZERO),
             queued_frames: 0,
@@ -7832,8 +6160,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             underflow_frames: 512,
         }));
 
-        presenter.playback_rate = 2.0;
-        assert!(presenter.should_report_audio_clock(AudioClockSnapshot {
+        assert!(report.changed(AudioClockSnapshot {
             media_time: Some(Duration::from_secs(1)),
             queued_duration: Some(Duration::from_millis(300)),
             queued_frames: 14_400,
@@ -7861,12 +6188,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 samples: vec![0.0; 24_000],
             })
             .unwrap();
-        presenter.audio_output = Box::new(output);
+        presenter.audio.install(Box::new(output));
 
-        presenter.ensure_audio_started();
+        presenter.pump_audio();
 
-        assert!(!presenter.audio_started);
-        assert_eq!(presenter.audio_output.state(), AudioOutputState::Stopped);
+        assert!(!presenter.audio.snapshot().started);
+        assert_eq!(presenter.audio.snapshot().state, AudioOutputState::Stopped);
     }
 
     #[test]
@@ -7891,16 +6218,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         presenter.set_volume(0.6);
         presenter.set_muted(true);
         assert!(presenter.muted());
-        assert_eq!(presenter.audio_output.volume(), 0.0);
+        assert_eq!(presenter.audio.volume(), 0.0);
         assert!((presenter.volume() - 0.6).abs() < 0.000_001);
 
         presenter.set_volume(0.3);
-        assert_eq!(presenter.audio_output.volume(), 0.0);
+        assert_eq!(presenter.audio.volume(), 0.0);
         assert!((presenter.volume() - 0.3).abs() < 0.000_001);
 
         presenter.set_muted(false);
         assert!(!presenter.muted());
-        assert!((presenter.audio_output.volume() - 0.3).abs() < 0.000_001);
+        assert!((presenter.audio.volume() - 0.3).abs() < 0.000_001);
     }
 
     #[test]
@@ -7978,7 +6305,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         presenter.set_danmaku_timeline(DanmakuTimeline::new(vec![item]).unwrap());
         let surface_viewport = DanmakuViewport::with_scale(1280, 720, 2.0);
         presenter.current_danmaku_viewport = Some(surface_viewport);
-        presenter.current_danmaku = Some(DanmakuRenderPlan::empty(
+        presenter.danmaku_presentation.plan = Some(DanmakuRenderPlan::empty(
             Duration::from_secs(5),
             presenter.current_generation,
             surface_viewport,
@@ -8009,7 +6336,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 Some(presenter.current_generation)
             );
             assert_eq!(presenter.current_danmaku_viewport, Some(surface_viewport));
-            let surface_plan = presenter.current_danmaku.as_ref().unwrap();
+            let surface_plan = presenter.danmaku_presentation.plan.as_ref().unwrap();
             assert_eq!(surface_plan.viewport, surface_viewport);
             assert_eq!(surface_plan.media_time, Duration::from_secs(5));
         }
@@ -8113,7 +6440,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 .unwrap();
             exports += 1;
             if presenter
-                .current_danmaku
+                .danmaku_presentation
+                .plan
                 .as_ref()
                 .is_some_and(|plan| !plan.is_empty())
             {
@@ -8291,6 +6619,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     #[test]
     #[cfg(feature = "wgpu")]
     fn presenter_danmaku_session_merges_tracks_and_applies_track_controls() {
+        fn ready_frame(presenter: &mut PresenterRuntime) -> DanmakuFrameLayout {
+            presenter.current_media_time = Duration::from_millis(1500);
+            presenter.current_danmaku_viewport = Some(DanmakuViewport::new(640, 360));
+            presenter.request_current_danmaku_plan_for_current_time();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                presenter.apply_ready_danmaku_plans();
+                if let Some(layout) = presenter.danmaku_frame_layout(presenter.current_media_time) {
+                    return layout;
+                }
+                assert!(Instant::now() < deadline, "no merged frame");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         let mut presenter = PresenterRuntime::new(PresenterConfig::default()).unwrap();
         let first = DanmakuTimeline::new(vec![danmaku_item(1, 1.0, "first")]).unwrap();
         let second = DanmakuTimeline::new(vec![danmaku_item(2, 2.0, "second")]).unwrap();
@@ -8300,11 +6642,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             presenter.add_danmaku_track(second, "second", DanmakuTrackSource::Json, -1_000_000);
 
         assert_eq!(presenter.danmaku_tracks().len(), 2);
-        let layout = presenter.danmaku.frame_layout(
-            Duration::from_millis(1500),
-            DanmakuViewport::new(640, 360),
-            1,
-        );
+        let layout = ready_frame(&mut presenter);
         assert!(
             layout
                 .items
@@ -8327,12 +6665,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             2
         );
 
+        let generation = presenter.current_generation;
+        assert!(presenter.set_danmaku_track_enabled(first_id, true));
+        assert!(presenter.set_danmaku_track_offset(second_id, -1_000_000));
+        assert_eq!(presenter.current_generation, generation);
         assert!(presenter.set_danmaku_track_enabled(first_id, false));
-        let layout = presenter.danmaku.frame_layout(
-            Duration::from_millis(1500),
-            DanmakuViewport::new(640, 360),
-            2,
-        );
+        let layout = ready_frame(&mut presenter);
         assert_eq!(layout.items.len(), 1);
         assert_eq!(layout.items[0].text.as_ref(), "second");
 
@@ -8408,3 +6746,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         assert_eq!(snapshot["decoder"]["reason"], "unsupported profile");
     }
 }
+
+#[cfg(all(test, feature = "wgpu"))]
+mod audio_tests;

@@ -1,14 +1,7 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-#[cfg(target_os = "android")]
-use std::collections::HashMap;
 use std::env;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-#[cfg(target_os = "android")]
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "android")]
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -17,6 +10,11 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 mod http;
+mod local;
+
+pub use local::LocalFileSource;
+#[cfg(target_os = "android")]
+pub use local::{AndroidOwnedFdRegistration, OwnedFileDescriptorSource, register_android_owned_fd};
 
 use http::HttpIo;
 pub use http::HttpProxy;
@@ -71,6 +69,30 @@ pub trait MediaSource: Send {
     fn len(&mut self) -> Result<Option<u64>>;
     fn read_range(&mut self, range: ByteRange) -> Result<Vec<u8>>;
 
+    /// Returns up to `limit` bytes at `start`. Short reads are valid and
+    /// an empty result signals EOF for a nonzero request. A source with
+    /// reusable storage may lend its bytes until the next mutable access.
+    fn read_chunk(&mut self, start: u64, limit: usize) -> Result<Cow<'_, [u8]>> {
+        if limit == 0 {
+            return Ok(Cow::Borrowed(&[]));
+        }
+        self.read_range(ByteRange {
+            start,
+            length: Some(limit as u64),
+        })
+        .map(Cow::Owned)
+    }
+
+    /// Opt in to opening HTTP resources referenced by an HLS playlist.
+    /// An arbitrary custom source should not implicitly gain network access.
+    fn hls_resource(
+        &mut self,
+        _url: &str,
+        _range: Option<std::ops::Range<u64>>,
+    ) -> Option<Box<dyn MediaSource>> {
+        None
+    }
+
     /// Release expendable read-ahead storage while keeping later reads valid.
     fn release_buffer(&mut self) {}
 
@@ -80,296 +102,17 @@ pub trait MediaSource: Send {
     }
 }
 
-#[derive(Debug)]
-pub struct LocalFileSource {
-    uri: String,
-    path: PathBuf,
-}
-
-impl LocalFileSource {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        let uri = format!("file://{}", path.display());
-        Ok(Self { uri, path })
-    }
-}
-
-impl MediaSource for LocalFileSource {
-    fn uri(&self) -> &str {
-        &self.uri
-    }
-
-    fn len(&mut self) -> Result<Option<u64>> {
-        let metadata =
-            std::fs::metadata(&self.path).map_err(|error| SourceError::Io(error.to_string()))?;
-        Ok(Some(metadata.len()))
-    }
-
-    fn read_range(&mut self, range: ByteRange) -> Result<Vec<u8>> {
-        let mut file =
-            File::open(&self.path).map_err(|error| SourceError::Io(error.to_string()))?;
-        file.seek(SeekFrom::Start(range.start))
-            .map_err(|error| SourceError::Io(error.to_string()))?;
-        let mut reader: Box<dyn Read> = match range.length {
-            Some(length) => Box::new(file.take(length)),
-            None => Box::new(file),
-        };
-        let mut bytes = Vec::new();
-        reader
-            .read_to_end(&mut bytes)
-            .map_err(|error| SourceError::Io(error.to_string()))?;
-        Ok(bytes)
-    }
-}
-
-/// A seekable Android content descriptor owned by the media source.
-///
-/// The descriptor is closed automatically when this value is dropped. `offset`
-/// and `length` expose an `AssetFileDescriptor` slice as a zero-based media file.
-#[cfg(target_os = "android")]
-#[derive(Debug)]
-pub struct OwnedFileDescriptorSource {
-    uri: String,
-    file: File,
-    offset: u64,
-    length: Option<u64>,
-}
-
-/// Keeps an Android-owned descriptor registered until a synchronous native
-/// source call either adopts it or returns an error.
-///
-/// Dropping the registration closes the descriptor when no `MediaSource`
-/// consumed it. This closes the ownership gap between JNI validation and the
-/// point where playback constructs `OwnedFileDescriptorSource`.
-#[cfg(target_os = "android")]
-#[derive(Debug)]
-pub struct AndroidOwnedFdRegistration {
-    fd: RawFd,
-}
-
-#[cfg(target_os = "android")]
-impl Drop for AndroidOwnedFdRegistration {
-    fn drop(&mut self) {
-        if let Ok(mut registry) = android_owned_fd_registry().lock() {
-            let _ = registry.remove(&self.fd);
-        }
-    }
-}
-
-/// Registers a descriptor transferred by the Android host for one synchronous
-/// native invocation. `source_from_uri` consumes the registered `File`; if the
-/// invocation fails before that boundary, the returned guard closes it.
-#[cfg(target_os = "android")]
-pub fn register_android_owned_fd(file: File) -> Result<AndroidOwnedFdRegistration> {
-    let fd = file.as_raw_fd();
-    if fd < 0 {
-        return Err(SourceError::InvalidFileDescriptorUri(format!(
-            "negative descriptor {fd}"
-        )));
-    }
-    let mut registry = android_owned_fd_registry()
-        .lock()
-        .map_err(|_| SourceError::Io("Android owned-fd registry mutex poisoned".to_string()))?;
-    if registry.contains_key(&fd) {
-        // The existing entry already owns this raw descriptor. Closing a second
-        // File wrapper here would invalidate that entry, so discard only the
-        // duplicate wrapper and preserve the original ownership.
-        std::mem::forget(file);
-        return Err(SourceError::InvalidFileDescriptorUri(format!(
-            "descriptor {fd} is already awaiting source adoption"
-        )));
-    }
-    registry.insert(fd, file);
-    Ok(AndroidOwnedFdRegistration { fd })
-}
-
-#[cfg(target_os = "android")]
-fn android_owned_fd_registry() -> &'static Mutex<HashMap<RawFd, File>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<RawFd, File>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-#[cfg(target_os = "android")]
-fn take_registered_android_owned_fd(fd: RawFd) -> Option<File> {
-    android_owned_fd_registry().lock().ok()?.remove(&fd)
-}
-
-#[cfg(target_os = "android")]
-impl OwnedFileDescriptorSource {
-    /// Takes ownership of `fd`; callers must not close or reuse it afterwards.
-    ///
-    /// # Safety
-    ///
-    /// `fd` must be a valid, uniquely-owned, seekable descriptor.
-    pub unsafe fn from_owned_fd(
-        fd: RawFd,
-        offset: u64,
-        length: Option<u64>,
-        uri: impl Into<String>,
-    ) -> Result<Self> {
-        if fd < 0 {
-            return Err(SourceError::InvalidFileDescriptorUri(format!(
-                "negative descriptor {fd}"
-            )));
-        }
-        // SAFETY: ownership is transferred by the function contract.
-        let file = unsafe { File::from_raw_fd(fd) };
-        Self::from_owned_file(file, offset, length, uri.into())
-    }
-
-    fn from_owned_file(file: File, offset: u64, length: Option<u64>, uri: String) -> Result<Self> {
-        let metadata = file
-            .metadata()
-            .map_err(|error| SourceError::Io(error.to_string()))?;
-        let length = length.or_else(|| metadata.len().checked_sub(offset));
-        Ok(Self {
-            uri,
-            file,
-            offset,
-            length,
-        })
-    }
-
-    unsafe fn open_uri(uri: &str) -> Result<Self> {
-        let fd = parse_owned_fd(uri)?;
-        // Safe URI dispatch may only consume descriptors registered by the JNI
-        // transferred-fd contract. Never adopt a registry miss by raw number:
-        // that could seize or double-close an unrelated process descriptor.
-        // Direct native callers with unique ownership must use `from_owned_fd`.
-        let file = take_registered_android_owned_fd(fd).ok_or_else(|| {
-            SourceError::InvalidFileDescriptorUri(format!(
-                "{uri} (descriptor was not explicitly transferred)"
-            ))
-        })?;
-        let spec = parse_fd_uri(uri)?;
-        Self::from_owned_file(file, spec.offset, spec.length, uri.to_string())
-    }
-}
-
-#[cfg(target_os = "android")]
-impl MediaSource for OwnedFileDescriptorSource {
-    fn uri(&self) -> &str {
-        &self.uri
-    }
-
-    fn len(&mut self) -> Result<Option<u64>> {
-        Ok(self.length)
-    }
-
-    fn read_range(&mut self, range: ByteRange) -> Result<Vec<u8>> {
-        let length = match self.length {
-            Some(total) if range.start >= total => return Ok(Vec::new()),
-            Some(total) => Some(
-                range
-                    .length
-                    .unwrap_or_else(|| total.saturating_sub(range.start))
-                    .min(total.saturating_sub(range.start)),
-            ),
-            None => range.length,
-        };
-        let absolute_start = self.offset.checked_add(range.start).ok_or_else(|| {
-            SourceError::Io("owned descriptor seek offset overflowed u64".to_string())
-        })?;
-        self.file
-            .seek(SeekFrom::Start(absolute_start))
-            .map_err(|error| SourceError::Io(error.to_string()))?;
-        let mut bytes = Vec::new();
-        match length {
-            Some(length) => (&mut self.file)
-                .take(length)
-                .read_to_end(&mut bytes)
-                .map_err(|error| SourceError::Io(error.to_string()))?,
-            None => self
-                .file
-                .read_to_end(&mut bytes)
-                .map_err(|error| SourceError::Io(error.to_string()))?,
-        };
-        Ok(bytes)
-    }
-}
-
-#[cfg(any(target_os = "android", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OwnedFdUri {
-    fd: i32,
-    offset: u64,
-    length: Option<u64>,
-}
-
-#[cfg(any(target_os = "android", test))]
-fn parse_fd_uri(uri: &str) -> Result<OwnedFdUri> {
-    let body = uri
-        .strip_prefix("fd://")
-        .ok_or_else(|| SourceError::InvalidFileDescriptorUri(uri.to_string()))?;
-    let (fd, query) = body.split_once('?').unwrap_or((body, ""));
-    let fd = parse_owned_fd_value(fd, uri)?;
-    let mut offset = None;
-    let mut length = None;
-    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
-        let (key, value) = pair
-            .split_once('=')
-            .ok_or_else(|| SourceError::InvalidFileDescriptorUri(uri.to_string()))?;
-        match key {
-            "offset" => {
-                if offset.is_some() {
-                    return Err(SourceError::InvalidFileDescriptorUri(uri.to_string()));
-                }
-                offset = Some(
-                    value
-                        .parse::<u64>()
-                        .map_err(|_| SourceError::InvalidFileDescriptorUri(uri.to_string()))?,
-                );
-            }
-            "length" => {
-                if length.is_some() {
-                    return Err(SourceError::InvalidFileDescriptorUri(uri.to_string()));
-                }
-                length = Some(if value.is_empty() || value == "-1" {
-                    None
-                } else {
-                    Some(
-                        value
-                            .parse::<u64>()
-                            .map_err(|_| SourceError::InvalidFileDescriptorUri(uri.to_string()))?,
-                    )
-                });
-            }
-            // Display names/URIs may be appended by the Android host for diagnostics.
-            "name" | "display_uri" => {}
-            _ => return Err(SourceError::InvalidFileDescriptorUri(uri.to_string())),
-        }
-    }
-    Ok(OwnedFdUri {
-        fd,
-        offset: offset.unwrap_or(0),
-        length: length.flatten(),
-    })
-}
-
-#[cfg(target_os = "android")]
-fn parse_owned_fd(uri: &str) -> Result<i32> {
-    let body = uri
-        .strip_prefix("fd://")
-        .ok_or_else(|| SourceError::InvalidFileDescriptorUri(uri.to_string()))?;
-    let fd = body.split_once(['?', '/', '#']).map_or(body, |(fd, _)| fd);
-    parse_owned_fd_value(fd, uri)
-}
-
-#[cfg(any(target_os = "android", test))]
-fn parse_owned_fd_value(value: &str, uri: &str) -> Result<i32> {
-    value
-        .parse::<i32>()
-        .ok()
-        .filter(|fd| *fd >= 0)
-        .ok_or_else(|| SourceError::InvalidFileDescriptorUri(uri.to_string()))
-}
-
 pub struct HttpRangeSource {
+    // EXT-X-BYTERANGE is a separate logical resource. Avoid starting
+    // an open-ended prefetch stream for each slice of the same file.
+    hls_range: Option<std::ops::Range<u64>>,
+    hls_client: Option<reqwest::Client>,
+    proxy: Option<HttpProxy>,
     uri: String,
     agent: HttpIo,
     http_headers: Vec<(String, String)>,
     content_length: Option<u64>,
-    /// Set once a completed probe answered `None` (chunked / connection-close
+    /// Set when HLS skips the probe or a completed probe answered `None` (chunked / connection-close
     /// origin). Without it every piece fetch re-issues the HEAD + range probe
     /// because `content_length` stays `None`.
     length_probed: bool,
@@ -523,12 +266,22 @@ struct StreamContinuation {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HttpWindow {
     Bounded,
+    HlsRange,
     Initial,
     VerifiedSeek { total: u64 },
 }
 
 impl HttpRangeSource {
     const DEFAULT_READ_AHEAD_BYTES: u64 = 2 * 1024 * 1024;
+
+    #[cfg(test)]
+    pub(crate) fn fully_cached(bytes: Vec<u8>) -> Self {
+        let mut source = Self::new("https://example.invalid/cached");
+        source.content_length = Some(bytes.len() as u64);
+        source.cache_retain_bytes = bytes.len() as u64;
+        source.cache_bytes = bytes;
+        source
+    }
 
     pub fn new(uri: impl Into<String>) -> Self {
         Self::with_http_headers(uri, Vec::new())
@@ -571,9 +324,29 @@ impl HttpRangeSource {
         back_buffer: Option<u64>,
         proxy: Option<&HttpProxy>,
     ) -> Self {
-        let agent = HttpIo::with_proxy(proxy);
+        let mut source = Self::with_agent(
+            uri.into(),
+            http_headers,
+            read_ahead,
+            back_buffer,
+            HttpIo::with_proxy(proxy),
+        );
+        source.proxy = proxy.cloned();
+        source
+    }
+
+    fn with_agent(
+        uri: String,
+        http_headers: Vec<(String, String)>,
+        read_ahead: Option<u64>,
+        back_buffer: Option<u64>,
+        agent: HttpIo,
+    ) -> Self {
         Self {
-            uri: uri.into(),
+            hls_range: None,
+            hls_client: None,
+            proxy: None,
+            uri,
             agent,
             http_headers,
             content_length: None,
@@ -606,7 +379,7 @@ impl HttpRangeSource {
             .saturating_add(self.cache_bytes.len() as u64)
     }
 
-    fn cached_slice(&self, range: ByteRange) -> Option<Vec<u8>> {
+    fn cached_bounds(&self, range: ByteRange) -> Option<std::ops::Range<usize>> {
         let length = range.length?;
         let end = range.start.checked_add(length)?;
         if range.start < self.cache_start || end > self.cache_end() {
@@ -615,7 +388,7 @@ impl HttpRangeSource {
         let start_index = usize::try_from(range.start - self.cache_start).ok()?;
         let length = usize::try_from(length).ok()?;
         let end_index = start_index.checked_add(length)?;
-        Some(self.cache_bytes[start_index..end_index].to_vec())
+        Some(start_index..end_index)
     }
 
     /// Cut the part of the cache that is further than `HTTP_CACHE_RETAIN_BYTES`
@@ -641,7 +414,7 @@ impl HttpRangeSource {
         let drop = drop.min(self.cache_bytes.len() as u64) as usize;
         self.cache_bytes.drain(..drop);
         self.cache_start = self.cache_start.saturating_add(drop as u64);
-        http_trace_log(format!(
+        http_trace_log(format_args!(
             "{{\"event\":\"http_cache_trim\",\"dropped\":{},\"cache_start\":{},\"cache_end\":{}}}",
             drop,
             self.cache_start,
@@ -718,11 +491,16 @@ impl HttpRangeSource {
     }
 
     fn small_window_read(&self, length: u64) -> bool {
-        self.request_bytes == Self::DEFAULT_READ_AHEAD_BYTES
+        self.hls_range.is_none()
+            && self.request_bytes == Self::DEFAULT_READ_AHEAD_BYTES
             && (1..=HTTP_SMALL_WINDOW_BYTES).contains(&length)
     }
 
     fn http_window(&self, range: ByteRange) -> HttpWindow {
+        // A byte-range segment must never be promoted to a whole-file GET.
+        if self.hls_range.is_some() {
+            return HttpWindow::HlsRange;
+        }
         if !range.length.is_some_and(|n| self.small_window_read(n))
             || has_http_range_headers(&self.http_headers)
         {
@@ -783,6 +561,13 @@ impl HttpRangeSource {
                 // the rest), which keeps "no request body exceeds the cap" an
                 // invariant instead of a property of today's callers.
                 let mut wanted = length.max(self.request_bytes).min(HTTP_REQUEST_MAX_BYTES);
+                if let Some(bounds) = &self.hls_range {
+                    return Ok(Some(if bounds.contains(&range.start) {
+                        wanted.min(bounds.end - range.start)
+                    } else {
+                        0
+                    }));
+                }
                 if let Some(total) = self.content_length.or_else(|| self.len().ok().flatten()) {
                     if range.start >= total {
                         return Ok(Some(0));
@@ -938,6 +723,9 @@ impl HttpRangeSource {
     /// stream covers the window without downloading any byte twice, handing
     /// stripes to the reader and pausing between stripes when the window fills.
     fn ensure_streams(&mut self) {
+        if self.hls_range.is_some() {
+            return;
+        }
         if self.entity_changed.load(Ordering::Acquire) {
             self.kill_streams();
             return;
@@ -1124,7 +912,7 @@ impl HttpRangeSource {
             length: Some(length),
         }) {
             Err(error @ SourceError::Http(_)) if self.window_ends_at_total(start, length) => {
-                http_trace_log(format!(
+                http_trace_log(format_args!(
                     "{{\"event\":\"http_tail_eof\",\"start\":{},\"length\":{},\"error\":\"{}\"}}",
                     start,
                     length,
@@ -1246,7 +1034,7 @@ impl HttpRangeSource {
                 range.start,
             )));
         }
-        http_trace_log(format!(
+        http_trace_log(format_args!(
             "{{\"event\":\"http_cache_reanchored\",\"start\":{},\"bytes\":{}}}",
             range.start,
             self.cache_bytes.len(),
@@ -1300,7 +1088,7 @@ fn mark_worker_done(shared: &StreamShared, failed: bool) {
     inner.worker_failed = failed;
     shared.signal.notify_all();
     drop(inner);
-    http_trace_log(format!(
+    http_trace_log(format_args!(
         "{{\"event\":\"http_stream_worker_done\",\"worker\":0,\"failed\":{failed}}}"
     ));
 }
@@ -1730,7 +1518,7 @@ fn stream_worker_main(
                             (Duration::from_millis(300), false)
                         }
                     };
-                    http_trace_log(format!(
+                    http_trace_log(format_args!(
                         "{{\"event\":\"http_stream_retry_after\",\"status\":{},\"offset\":{},\"attempt\":{},\"requested_seconds\":{},\"wait_ms\":{}}}",
                         status,
                         offset,
@@ -1764,7 +1552,7 @@ fn stream_worker_main(
                 }
                 Err(error) => {
                     resumes_since_progress += 1;
-                    http_trace_log(format!(
+                    http_trace_log(format_args!(
                         "{{\"event\":\"http_stream_open_error\",\"worker\":0,\"offset\":{},\"attempt\":{},\"error\":\"{}\"}}",
                         offset,
                         resumes_since_progress,
@@ -1983,7 +1771,7 @@ fn stream_worker_main(
                         let elapsed = stripe_opened
                             .take()
                             .map_or(0.0, |opened| opened.elapsed().as_secs_f64() * 1000.0);
-                        http_trace_log(format!(
+                        http_trace_log(format_args!(
                             "{{\"event\":\"http_stream_stripe\",\"worker\":0,\"index\":{stripe_index},\"start\":{},\"bytes\":{},\"elapsed_ms\":{elapsed:.3}}}",
                             stripe_start,
                             stripe.len(),
@@ -2035,7 +1823,7 @@ fn stream_worker_main(
             Err(SourceError::Cancelled) => return,
             Err(error) => {
                 resumes_since_progress += 1;
-                http_trace_log(format!(
+                http_trace_log(format_args!(
                     "{{\"event\":\"http_stream_body_error\",\"worker\":0,\"offset\":{},\"attempt\":{},\"error\":\"{}\"}}",
                     offset,
                     resumes_since_progress,
@@ -2458,7 +2246,7 @@ async fn probe_http_total_length_async(
         .await
         .map_err(reqwest::Error::without_url)
         .map_err(|error| {
-            http_trace_log(format!(
+            http_trace_log(format_args!(
                 "{{\"event\":\"http_length_probe_error\",\"phase\":\"request\",\"error\":\"{}\"}}",
                 json_escape(&error.to_string()),
             ));
@@ -2481,14 +2269,14 @@ async fn probe_http_total_length_async(
         200 => header("content-length").and_then(|value| value.trim().parse::<u64>().ok()),
         status if status >= 400 => {
             let error = SourceError::Http(format!("http status: {status}"));
-            http_trace_log(format!(
+            http_trace_log(format_args!(
                 "{{\"event\":\"http_length_probe_error\",\"phase\":\"status\",\"status\":{status}}}"
             ));
             return Err(error);
         }
         _ => None,
     };
-    http_trace_log(format!(
+    http_trace_log(format_args!(
         "{{\"event\":\"http_length_probe\",\"status\":{},\"total\":{}}}",
         status,
         total_length.map_or_else(|| "null".to_string(), |total| total.to_string()),
@@ -2763,13 +2551,16 @@ async fn fetch_http_range_with_history_async(
     let mut gate = HttpRetryGate::new(timeouts.total);
     let mut honored_cold_hint = false;
     let custom_range = has_http_range_headers(http_headers);
-    let stream_prefix = window != HttpWindow::Bounded;
+    let stream_prefix = matches!(
+        window,
+        HttpWindow::Initial | HttpWindow::VerifiedSeek { .. }
+    );
     let mut open_ended_prefix = stream_prefix;
     let mut retried_prefix = false;
     loop {
         let attempt = gate.begin_attempt();
         if gate.expired() {
-            http_trace_log(format!(
+            http_trace_log(format_args!(
                 "{{\"event\":\"{}_error\",\"phase\":\"budget\",\"attempt\":{},\"start\":{},\"elapsed_ms\":{:.3}}}",
                 event,
                 attempt,
@@ -2817,7 +2608,9 @@ async fn fetch_http_range_with_history_async(
         // The header may ask for more than the read wants; the body loop
         // below still stops at `range.length`.
         let open_ended = open_ended_prefix && !resuming;
-        let header_range = if open_ended {
+        let header_range = if window == HttpWindow::HlsRange {
+            resume_range
+        } else if open_ended {
             ByteRange::suffix_from(range.start)
         } else {
             int32_safe_header_range(resume_range)
@@ -2849,6 +2642,7 @@ async fn fetch_http_range_with_history_async(
                 // Some origins require a bounded Range, others reject an
                 // end past EOF. Try the other form once for this prefix.
                 if !retried_prefix
+                    && window != HttpWindow::HlsRange
                     && !custom_range
                     && !resuming
                     && (stream_prefix
@@ -2880,7 +2674,7 @@ async fn fetch_http_range_with_history_async(
                     continue;
                 }
 
-                http_trace_log(format!(
+                http_trace_log(format_args!(
                     "{{\"event\":\"{}_error\",\"phase\":\"request\",\"attempt\":{},\"start\":{},\"length\":{},\"elapsed_ms\":{:.3},\"error\":\"{}\"}}",
                     event,
                     attempt,
@@ -2897,7 +2691,7 @@ async fn fetch_http_range_with_history_async(
                     && http_error_is_retryable(&error)
                     && let Some(backoff) = gate.fail(received)
                 {
-                    http_trace_log(format!(
+                    http_trace_log(format_args!(
                         "{{\"event\":\"{}_retry\",\"phase\":\"request\",\"attempt\":{},\"start\":{},\"received\":{},\"backoff_ms\":{}}}",
                         event,
                         attempt,
@@ -2936,7 +2730,7 @@ async fn fetch_http_range_with_history_async(
                     .map(str::to_string);
                 if let Some(start) = content_range.as_deref().and_then(parse_content_range_start) {
                     if start != header_range.start {
-                        http_trace_log(format!(
+                        http_trace_log(format_args!(
                             "{{\"event\":\"{}_error\",\"phase\":\"content_range\",\"attempt\":{},\"start\":{},\"served_start\":{}}}",
                             event, attempt, header_range.start, start,
                         ));
@@ -2950,7 +2744,7 @@ async fn fetch_http_range_with_history_async(
                     // and a spliced answer would be silent cache corruption;
                     // only offset 0 is unambiguous, so lenient servers keep
                     // working for whole-file requests.
-                    http_trace_log(format!(
+                    http_trace_log(format_args!(
                         "{{\"event\":\"{}_error\",\"phase\":\"content_range\",\"attempt\":{},\"start\":{},\"served_start\":null}}",
                         event, attempt, resume_range.start,
                     ));
@@ -2975,7 +2769,7 @@ async fn fetch_http_range_with_history_async(
                     .and_then(|value| value.parse::<u64>().ok())
             }
             _ => {
-                http_trace_log(format!(
+                http_trace_log(format_args!(
                     "{{\"event\":\"{}_error\",\"phase\":\"status\",\"attempt\":{},\"start\":{},\"status\":{}}}",
                     event, attempt, resume_range.start, status,
                 ));
@@ -3078,7 +2872,7 @@ async fn fetch_http_range_with_history_async(
         if let Err(error) = body_result {
             // Release the stalled socket before sleeping or opening its resume.
             drop(response);
-            http_trace_log(format!(
+            http_trace_log(format_args!(
                 "{{\"event\":\"{}_error\",\"phase\":\"body\",\"attempt\":{},\"start\":{},\"length\":{},\"status\":{},\"bytes\":{},\"elapsed_ms\":{:.3},\"error\":\"{}\"}}",
                 event,
                 attempt,
@@ -3092,7 +2886,7 @@ async fn fetch_http_range_with_history_async(
                 json_escape(&error.to_string()),
             ));
             if let Some(backoff) = gate.fail(bytes.len() as u64) {
-                http_trace_log(format!(
+                http_trace_log(format_args!(
                     "{{\"event\":\"{}_retry\",\"phase\":\"body\",\"attempt\":{},\"start\":{},\"received\":{},\"backoff_ms\":{}}}",
                     event,
                     attempt,
@@ -3117,7 +2911,7 @@ async fn fetch_http_range_with_history_async(
             // the requested offset is beyond a lengthless response's body.
             total_length = Some(response_bytes);
         }
-        http_trace_log(format!(
+        http_trace_log(format_args!(
             "{{\"event\":\"{}\",\"attempt\":{},\"start\":{},\"length\":{},\"status\":{},\"bytes\":{},\"elapsed_ms\":{:.3}}}",
             event,
             attempt,
@@ -3174,7 +2968,7 @@ async fn fetch_http_length(
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| value.parse::<u64>().ok());
                 if length == Some(0) {
-                    http_trace_log(format!(
+                    http_trace_log(format_args!(
                         "[erika-http-trace] stage=head_zero_length_fallback status={} elapsed_ms={:.3}",
                         status,
                         started.elapsed().as_secs_f64() * 1000.0,
@@ -3195,7 +2989,7 @@ async fn fetch_http_length(
                         ))),
                     };
                 }
-                http_trace_log(format!(
+                http_trace_log(format_args!(
                     "[erika-http-trace] stage=head_response status={} length={} elapsed_ms={:.3}",
                     status,
                     length.map_or_else(|| "null".to_string(), |length| length.to_string()),
@@ -3204,7 +2998,7 @@ async fn fetch_http_length(
                 return Ok(length);
             }
             Err(error) => {
-                http_trace_log(format!(
+                http_trace_log(format_args!(
                     "[erika-http-trace] stage=head_error attempt={} elapsed_ms={:.3} error={}",
                     attempt,
                     started.elapsed().as_secs_f64() * 1000.0,
@@ -3213,7 +3007,7 @@ async fn fetch_http_length(
                 if http_error_is_retryable(&error)
                     && let Some(backoff) = gate.fail(0)
                 {
-                    http_trace_log(format!(
+                    http_trace_log(format_args!(
                         "[erika-http-trace] stage=head_retry attempt={} backoff_ms={}",
                         attempt,
                         backoff.as_millis(),
@@ -3237,7 +3031,7 @@ async fn fetch_http_length(
             }
         }
     };
-    http_trace_log(format!(
+    http_trace_log(format_args!(
         "[erika-http-trace] stage=head_fallback_range error={}",
         json_escape(&head_error.to_string()),
     ));
@@ -3287,6 +3081,51 @@ impl MediaSource for HttpRangeSource {
         &self.uri
     }
 
+    fn hls_resource(
+        &mut self,
+        url: &str,
+        range: Option<std::ops::Range<u64>>,
+    ) -> Option<Box<dyn MediaSource>> {
+        // Keep caller credentials on the original origin. Do not let a
+        // playlist turn a network input into a local file read.
+        let root = reqwest::Url::parse(&self.uri).ok()?;
+        let child = reqwest::Url::parse(url).ok()?;
+        if !is_http_uri(url)
+            || root.origin() != child.origin()
+            || !child.username().is_empty()
+            || child.password().is_some()
+        {
+            return None;
+        }
+        let headers = self
+            .http_headers
+            .iter()
+            .filter(|(key, _)| {
+                !key.eq_ignore_ascii_case("range") && !key.eq_ignore_ascii_case("if-range")
+            })
+            .cloned()
+            .collect();
+        // A separate pool lets us constrain redirects without changing
+        // redirect behaviour for ordinary media or rebuilding per segment.
+        if self.hls_client.is_none() {
+            self.hls_client = Some(http::hls_client(self.proxy.as_ref()).ok()?);
+        }
+        let mut io = self.agent.child();
+        io.client = self.hls_client.as_ref()?.clone();
+        let mut child = Self::with_agent(
+            url.to_owned(),
+            headers,
+            Some(self.read_ahead_bytes),
+            Some(self.cache_retain_bytes),
+            io,
+        );
+        // Avoid a HEAD before each short segment or key. The first GET
+        // learns the resource size from Content-Range or Content-Length.
+        child.length_probed = true;
+        child.hls_range = range;
+        Some(Box::new(child))
+    }
+
     fn cancellation(&self) -> Option<SourceCancellation> {
         Some(self.agent.cancellation.clone())
     }
@@ -3310,7 +3149,7 @@ impl MediaSource for HttpRangeSource {
             return Ok(None);
         }
         let started = Instant::now();
-        http_trace_log(format!(
+        http_trace_log(format_args!(
             "[erika-http-trace] stage=head_request uri={} cache_start={} cache_end={} read_ahead={}",
             redacted_uri(&self.uri),
             self.cache_start,
@@ -3337,10 +3176,38 @@ impl MediaSource for HttpRangeSource {
     }
 
     fn read_range(&mut self, range: ByteRange) -> Result<Vec<u8>> {
+        self.read_window(range).map(Cow::into_owned)
+    }
+
+    fn read_chunk(&mut self, start: u64, limit: usize) -> Result<Cow<'_, [u8]>> {
+        if limit == 0 {
+            return Ok(Cow::Borrowed(&[]));
+        }
+        self.read_window(ByteRange {
+            start,
+            length: Some(limit as u64),
+        })
+    }
+}
+
+impl HttpRangeSource {
+    fn read_window(&mut self, range: ByteRange) -> Result<Cow<'_, [u8]>> {
         if self.agent.cancellation.is_cancelled() {
             return Err(SourceError::Cancelled);
         }
         self.check_entity()?;
+        let range = if let Some(bounds) = &self.hls_range {
+            if !bounds.contains(&range.start) {
+                return Ok(Cow::Borrowed(&[]));
+            }
+            let left = bounds.end - range.start;
+            ByteRange {
+                start: range.start,
+                length: Some(left.min(range.length.unwrap_or(left))),
+            }
+        } else {
+            range
+        };
         if self
             .streams
             .as_ref()
@@ -3360,29 +3227,29 @@ impl MediaSource for HttpRangeSource {
                 self.ensure_streams();
             }
             self.check_entity()?;
-            return Ok(bytes);
+            return Ok(Cow::Owned(bytes));
         }
         self.trim_cache(range);
         self.stream_reader_end = range.start.saturating_add(range.length.unwrap_or(0));
         self.update_stream_backpressure();
 
-        if let Some(bytes) = self.cached_slice(range) {
+        if let Some(bounds) = self.cached_bounds(range) {
             self.ensure_streams();
             self.check_entity()?;
-            http_trace_log(format!(
+            http_trace_log(format_args!(
                 "{{\"event\":\"http_cache_hit\",\"start\":{},\"length\":{},\"bytes\":{}}}",
                 range.start,
                 range.length.unwrap_or_default(),
-                bytes.len(),
+                bounds.len(),
             ));
-            return Ok(bytes);
+            return Ok(Cow::Borrowed(&self.cache_bytes[bounds]));
         }
 
         if let Some(total) = self.content_length
             && range.start >= total
         {
             // Past EOF: an empty read, which the AVIO layer turns into EOF.
-            return Ok(Vec::new());
+            return Ok(Cow::Borrowed(&[]));
         }
 
         // The read is not covered yet. The streams are already delivering
@@ -3404,11 +3271,11 @@ impl MediaSource for HttpRangeSource {
         if waiting_end > self.cache_end()
             && range.start <= self.cache_end().saturating_add(HTTP_REQUEST_MAX_BYTES)
             && self.wait_for_stream_coverage(waiting_end)
-            && let Some(bytes) = self.cached_slice(range)
+            && let Some(bounds) = self.cached_bounds(range)
         {
             self.ensure_streams();
             self.check_entity()?;
-            return Ok(bytes);
+            return Ok(Cow::Borrowed(&self.cache_bytes[bounds]));
         }
 
         self.check_entity()?;
@@ -3432,7 +3299,7 @@ impl MediaSource for HttpRangeSource {
             // Within the tail slack an empty result is the resource's end: a
             // fetch window truncated by the total answered with nothing
             // (issue #163) rather than a failure mid-read.
-            return Ok(Vec::new());
+            return Ok(Cow::Borrowed(&[]));
         };
         if tail.is_empty() && self.uncovered_read(range.start).is_some() {
             // A whole-file 200 may have just discovered EOF before this read's
@@ -3448,7 +3315,7 @@ impl MediaSource for HttpRangeSource {
                 .unwrap_or(usize::MAX)
                 .min(tail.len())
         });
-        Ok(tail[..copy_len].to_vec())
+        Ok(Cow::Borrowed(&tail[..copy_len]))
     }
 }
 
@@ -3663,14 +3530,14 @@ fn http_read_ahead_bytes() -> u64 {
         .unwrap_or(HttpRangeSource::DEFAULT_READ_AHEAD_BYTES)
 }
 
-fn http_trace_log(line: impl AsRef<str>) {
+fn http_trace_log(line: std::fmt::Arguments<'_>) {
     if !trace::env_flag("ERIKA_HTTP_TRACE") {
         return;
     }
     let path = env::var_os("ERIKA_HTTP_TRACE_FILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/erika_http_trace.jsonl"));
-    trace::append_line(line.as_ref(), path);
+    trace::append_line(line.to_string(), path);
 }
 
 fn redacted_uri(uri: &str) -> String {
@@ -3700,7 +3567,8 @@ fn json_escape(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Write};
+    use std::fs::File;
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -4252,54 +4120,6 @@ mod tests {
     }
 
     #[test]
-    fn owned_fd_uri_parses_asset_slice() {
-        assert_eq!(
-            parse_fd_uri("fd://42?offset=4096&length=8192").unwrap(),
-            OwnedFdUri {
-                fd: 42,
-                offset: 4096,
-                length: Some(8192),
-            }
-        );
-        assert_eq!(
-            parse_fd_uri("fd://7?length=-1").unwrap(),
-            OwnedFdUri {
-                fd: 7,
-                offset: 0,
-                length: None,
-            }
-        );
-    }
-
-    #[test]
-    fn owned_fd_uri_rejects_invalid_or_ambiguous_values() {
-        for uri in [
-            "fd://-1",
-            "fd://not-a-number",
-            "fd://3?offset=x",
-            "fd://3?offset=1&offset=2",
-            "fd://3?unknown=1",
-        ] {
-            assert!(matches!(
-                parse_fd_uri(uri),
-                Err(SourceError::InvalidFileDescriptorUri(_))
-            ));
-        }
-    }
-
-    #[cfg(target_os = "android")]
-    #[test]
-    fn unregistered_owned_fd_uri_cannot_adopt_a_numeric_descriptor() {
-        let error = unsafe { OwnedFileDescriptorSource::open_uri("fd://2147483647") }
-            .expect_err("an unregistered descriptor must be rejected");
-        assert!(matches!(
-            error,
-            SourceError::InvalidFileDescriptorUri(message)
-                if message.contains("not explicitly transferred")
-        ));
-    }
-
-    #[test]
     fn http_default_read_ahead_is_streaming_sized() {
         assert_eq!(HttpRangeSource::DEFAULT_READ_AHEAD_BYTES, 2 * 1024 * 1024);
     }
@@ -4734,6 +4554,111 @@ mod tests {
         )]);
         let result = open_stream_response(&HttpIo::new(), &uri, &[], 4, Some("\"v1\"".to_string()));
         assert!(matches!(result, Err(SourceError::HttpEntityChanged)));
+    }
+
+    #[test]
+    fn http_hls_opens_nested_playlists_and_bounded_segments_with_headers() {
+        // Minimal and custom FFmpeg builds can omit the HLS demuxer.
+        if unsafe { erika_ffmpeg_sys::av_find_input_format(c"hls".as_ptr()) }.is_null() {
+            return;
+        }
+        let master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=64000\nsub/list.m3u8\n";
+        // Eight silent AAC-LC frames per segment, stored in a single object.
+        let audio = [0xff, 0xf1, 0x50, 0x40, 0x01, 0x7f, 0xfc, 1, 0x18, 0x20, 7].repeat(8);
+        let playlist = b"#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:1\n\
+            #EXTINF:0.186,\n#EXT-X-BYTERANGE:88@0\naudio.aac\n\
+            #EXTINF:0.186,\n#EXT-X-BYTERANGE:88@88\naudio.aac\n#EXT-X-ENDLIST\n";
+        let (uri, requests) = spawn_mock_http_server(vec![
+            MockResponse::immediate(http_206_response(0, master.len() as u64, master)),
+            MockResponse::immediate(http_206_response(0, playlist.len() as u64, playlist)),
+            MockResponse::immediate(http_206_response(0, 176, &audio)),
+            MockResponse::immediate(http_206_response(88, 176, &audio)),
+        ]);
+        let source = HttpRangeSource::with_http_headers_and_read_ahead(
+            uri.replace("video.mkv", "master.m3u8"),
+            vec![("X-Playback".into(), "demo".into())],
+            Some(HttpRangeSource::DEFAULT_READ_AHEAD_BYTES),
+        );
+        let mut demux = crate::ffmpeg::Demuxer::open_source(Box::new(source)).unwrap();
+        let mut packets = 0;
+        while demux.read_packet().unwrap().is_some() {
+            packets += 1;
+        }
+        assert_eq!(packets, 16);
+        let heads = (0..4)
+            .map(|_| recv_request_head(&requests))
+            .collect::<Vec<_>>();
+        assert!(heads.iter().all(|r| r.contains("x-playback: demo\r\n")));
+        assert!(heads[0].starts_with("get /master.m3u8 "));
+        assert!(heads[1].starts_with("get /sub/list.m3u8 "));
+        assert!(heads[2].starts_with("get /sub/audio.aac "));
+        assert!(heads[2].contains("range: bytes=0-87\r\n"));
+        assert!(heads[3].contains("range: bytes=88-175\r\n"));
+    }
+
+    #[test]
+    fn hls_byte_range_stays_bounded_past_the_int32_limit() {
+        let start = HTTP_ORIGIN_INT32_LIMIT + 1;
+        let end = start + 4;
+        let (uri, requests) = spawn_mock_http_server(vec![MockResponse::immediate(
+            http_206_response(start, end + 100, b"data"),
+        )]);
+        let mut root = HttpRangeSource::new(&uri);
+        let mut child = root.hls_resource(&uri, Some(start..end)).unwrap();
+        assert_eq!(&*child.read_chunk(start, 64 * 1024).unwrap(), b"data");
+        assert!(child.read_chunk(end, 1).unwrap().is_empty());
+        let head = recv_request_head(&requests);
+        assert!(head.contains(&format!("range: bytes={start}-{}\r\n", end - 1)));
+    }
+
+    #[test]
+    fn hls_resources_are_origin_scoped_and_independently_cancelled() {
+        let mut root = HttpRangeSource::new("https://example.invalid/master.m3u8");
+        for forbidden in [
+            "file:///secret.ts",
+            "https://example.invalid:444/other.ts",
+            "http://example.invalid/clear.ts",
+            "https://name@example.invalid/user.ts",
+            "https://example.invalid.other/media.ts",
+        ] {
+            assert!(root.hls_resource(forbidden, None).is_none());
+        }
+        let url = "https://example.invalid:443/part.ts";
+        let child = root.hls_resource(url, None).unwrap();
+        let first = child.cancellation().unwrap();
+        let parent = root.cancellation().unwrap();
+        drop(child);
+        assert!(first.is_cancelled());
+        assert!(!parent.is_cancelled());
+        let second = root.hls_resource(url, None).unwrap();
+        let generation = parent.interrupt();
+        assert!(second.cancellation().unwrap().is_cancelled());
+        parent.resume(generation);
+        let third = root.hls_resource(url, None).unwrap();
+        assert!(!third.cancellation().unwrap().is_cancelled());
+    }
+
+    #[test]
+    fn hls_redirect_never_sends_application_headers_to_another_origin() {
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{}/segment.ts\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            other.local_addr().unwrap()
+        );
+        let (uri, _) = spawn_mock_http_server(vec![MockResponse::immediate(redirect.into_bytes())]);
+        let mut root =
+            HttpRangeSource::with_http_headers(&uri, vec![("X-Api-Key".into(), "demo".into())]);
+        let mut child = root.hls_resource(&uri, None).unwrap();
+        assert!(
+            child
+                .read_range(ByteRange {
+                    start: 0,
+                    length: Some(1)
+                })
+                .is_err()
+        );
+        assert!(matches!(other.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
 
     #[test]

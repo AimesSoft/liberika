@@ -632,6 +632,19 @@ float4 ps_main(VsOut input) : SV_Target {
     float2 alpha_coord = float2(0.5 + input.texcoord.x * 0.5, input.texcoord.y);
     float2 luma_coord = color_coord * texture_scales.xy;
     float2 chroma_coord = color_coord * texture_scales.zw;
+    alpha_coord *= texture_scales.xy;
+    if (packed_alpha) {
+        // Only the visible part of a padded decode texture is split in half.
+        uint y_width, y_height, uv_width, uv_height;
+        lumaTex.GetDimensions(y_width, y_height);
+        chromaTex.GetDimensions(uv_width, uv_height);
+        float y_half_texel = 0.5 / float(y_width);
+        float uv_half_texel = 0.5 / float(uv_width);
+        luma_coord.x = min(luma_coord.x, texture_scales.x * 0.5 - y_half_texel);
+        chroma_coord.x = min(chroma_coord.x, texture_scales.z * 0.5 - uv_half_texel);
+        alpha_coord.x = clamp(alpha_coord.x, texture_scales.x * 0.5 + y_half_texel,
+                              texture_scales.x - y_half_texel);
+    }
     float y_sample = base_input_mode == 2u
         ? sample_packed_luma(luma_coord)
         : lumaTex.Sample(videoSampler, luma_coord).r;
@@ -673,7 +686,7 @@ float4 ps_main(VsOut input) : SV_Target {
     if (packed_alpha) {
         float alpha_sample = lumaTex.Sample(
             videoSampler,
-            alpha_coord * texture_scales.xy
+            alpha_coord
         ).r;
         float unused_y;
         float2 unused_cbcr;

@@ -18,7 +18,7 @@ use thiserror::Error;
 
 use crate::core::{MediaRequest, TrackKind};
 use crate::export_color::SdrRendition;
-use crate::ffmpeg::{Decoder, DecoderOutputFrame, Demuxer, Frame, StreamSelection};
+use crate::ffmpeg::{Decoder, DecoderOutputFrame, Demuxer, Frame, StreamSelection, SwsContext};
 use crate::source::source_from_uri_with_options;
 
 const AVERROR_EOF: i32 = -541_478_725;
@@ -744,7 +744,13 @@ fn fit_within(width: f64, height: f64, max_width: u32, max_height: u32) -> (u32,
 fn scale_frame_to_rgba(frame: &Frame, width: u32, height: u32) -> Result<Vec<u8>> {
     let source = OwnedAvFrame::alloc()?;
     let output = OwnedAvFrame::alloc()?;
-    let scaler = OwnedSwsContext::alloc()?;
+    let mut scaler = SwsContext::new(
+        sys::SwsFlags_SWS_BICUBIC
+            | sys::SwsFlags_SWS_ACCURATE_RND
+            | sys::SwsFlags_SWS_FULL_CHR_H_INT,
+        0, // one thread per core
+    )
+    .ok_or_else(|| ExportError::Ffmpeg("sws_alloc_context returned null".to_string()))?;
     unsafe {
         check(
             sys::av_frame_ref(source.0, frame.as_ptr()),
@@ -773,13 +779,8 @@ fn scale_frame_to_rgba(frame: &Frame, width: u32, height: u32) -> Result<Vec<u8>
             sys::av_frame_get_buffer(output.0, 0),
             "av_frame_get_buffer(frame export)",
         )?;
-        (*scaler.0).flags = (sys::SwsFlags_SWS_BICUBIC
-            | sys::SwsFlags_SWS_ACCURATE_RND
-            | sys::SwsFlags_SWS_FULL_CHR_H_INT) as _;
-        // 0: one thread per core.
-        (*scaler.0).threads = 0;
         check(
-            sys::sws_scale_frame(scaler.0, output.0, source.0),
+            scaler.scale(output.0, source.0),
             "sws_scale_frame(frame export)",
         )?;
         let row_bytes = width as usize * 4;
@@ -841,26 +842,6 @@ impl OwnedAvFrame {
 impl Drop for OwnedAvFrame {
     fn drop(&mut self) {
         unsafe { sys::av_frame_free(&mut self.0) };
-    }
-}
-
-struct OwnedSwsContext(*mut sys::SwsContext);
-
-impl OwnedSwsContext {
-    fn alloc() -> Result<Self> {
-        let context = unsafe { sys::sws_alloc_context() };
-        if context.is_null() {
-            return Err(ExportError::Ffmpeg(
-                "sws_alloc_context returned null".to_string(),
-            ));
-        }
-        Ok(Self(context))
-    }
-}
-
-impl Drop for OwnedSwsContext {
-    fn drop(&mut self) {
-        unsafe { sys::sws_free_context(&mut self.0) };
     }
 }
 
@@ -1389,7 +1370,7 @@ mod tests {
     }
 
     fn playback_fixture() -> String {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
+        crate::test_manifest_dir()
             .join("testdata/playback/playback-fixture.mkv")
             .to_string_lossy()
             .into_owned()

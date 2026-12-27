@@ -19,6 +19,8 @@ export interface Track {
   id: number;
   type: "video" | "audio" | "subtitle" | "attachment" | string;
   codec: string;
+  /** Present on embedded subtitle tracks. True when this build can render the codec. */
+  subtitleSupported?: boolean;
   name: string;
   language: string;
   width: number;
@@ -91,7 +93,10 @@ export interface PlayerStats {
   time?: number;
   decodedVideo?: number;
   decodedAudio?: number;
+  /** Late or excess decoded pictures skipped during playback. Excludes decoder preroll. */
   droppedVideo?: number;
+  /** Media timestamp of the displayed picture, in seconds. */
+  presentedVideoTime?: number;
   videoBufferedUntil?: number;
   videoQueue?: number;
   maxVideoQueue?: number;
@@ -99,7 +104,7 @@ export interface PlayerStats {
   glyphs?: number;
   atlasUploads?: number;
   subtitleImages?: number;
-  /** True while the embedded ASS packets of a local file are being indexed
+  /** True while supported embedded subtitle packets of a local file are indexed
    * after its first seek; until then a seek can miss a cue that began more
    * than five seconds before its target. */
   subtitleIndexing?: boolean;
@@ -147,7 +152,14 @@ export class Player extends EventTarget {
   readonly info: MediaInfo | null;
   readonly renderer: RendererBackend;
   readonly stats: PlayerStats;
-  open(source: File | Blob | string, options?: { hardwareDecode?: boolean }): Promise<MediaInfo>;
+  open(
+    source: File | Blob | string,
+    options?: {
+      hardwareDecode?: boolean;
+      preferredAudioLanguages?: string[];
+      preferredSubtitleLanguages?: string[];
+    },
+  ): Promise<MediaInfo>;
   /** Requests playback without blocking commands on browser audio permission.
    * The play event confirms the clock started; trusted input retries activation. */
   play(): Promise<void>;
@@ -169,11 +181,16 @@ export class Player extends EventTarget {
   ): Promise<CustomUpscalerModelInfo>;
   clearUpscalerModel(): Promise<void>;
   getUpscalerStatus(): Promise<UpscalerStatus>;
+  /** Waits for a picture at the current position. A new seek or close can
+   * cancel a pending capture. */
   capture(width?: number): Promise<Blob>;
   close(): Promise<void>;
   addFont(name: string, data: ArrayBuffer | Uint8Array): Promise<void>;
   configureDanmaku(options: DanmakuOptions): Promise<void>;
+  /** Use the video picture (default) or the full canvas including the black bars. */
+  setSubtitleLayout(layout: "picture" | "output"): Promise<void>;
   configureSubtitles(options: {
+    layout?: "picture" | "output";
     scale?: number;
     supersampling?: boolean;
     delay?: number;
@@ -189,3 +206,8 @@ export class Player extends EventTarget {
   destroy(): Promise<void>;
 }
 export function toASS(text: string): string;
+export function rankAudioTracks<T extends Partial<Track>>(tracks: T[], preferredLanguages?: string[]): T[];
+export function rankSubtitleTracks<T extends Partial<Track> & { external?: boolean; preferred?: boolean }>(
+  tracks: T[],
+  preferredLanguages?: string[],
+): T[];

@@ -1,0 +1,24 @@
+diff --git a/src/arm/cpu.c b/src/arm/cpu.c
+--- a/src/arm/cpu.c
++++ b/src/arm/cpu.c
+@@ -50,7 +50,9 @@
+     flags |= (hw_cap & HWCAP_AARCH64_ASIMDDP) ? DAV1D_ARM_CPU_FLAG_DOTPROD : 0;
+     flags |= (hw_cap2 & HWCAP2_AARCH64_I8MM) ? DAV1D_ARM_CPU_FLAG_I8MM : 0;
+     flags |= (hw_cap & HWCAP_AARCH64_SVE) ? DAV1D_ARM_CPU_FLAG_SVE : 0;
+-    flags |= (hw_cap2 & HWCAP2_AARCH64_SVE2) ? DAV1D_ARM_CPU_FLAG_SVE2 : 0;
++    // A virtual CPU can advertise SVE2 without kernel support for SVE.
++    if ((hw_cap & HWCAP_AARCH64_SVE) && (hw_cap2 & HWCAP2_AARCH64_SVE2))
++        flags |= DAV1D_ARM_CPU_FLAG_SVE2;
+     return flags;
+ }
+ #else  /* !ARCH_AARCH64 */
+@@ -207,7 +209,8 @@
+     flags |= parse_proc_cpuinfo("i8mm") ? DAV1D_ARM_CPU_FLAG_I8MM : 0;
+ #if ARCH_AARCH64
+     flags |= parse_proc_cpuinfo("sve") ? DAV1D_ARM_CPU_FLAG_SVE : 0;
+-    flags |= parse_proc_cpuinfo("sve2") ? DAV1D_ARM_CPU_FLAG_SVE2 : 0;
++    if ((flags & DAV1D_ARM_CPU_FLAG_SVE) && parse_proc_cpuinfo("sve2"))
++        flags |= DAV1D_ARM_CPU_FLAG_SVE2;
+ #endif /* ARCH_AARCH64 */
+     return flags;
+ }

@@ -31,8 +31,8 @@ Rust の `PresenterRuntime` を直接駆動します。以下の C ABI 呼び出
   bundled / system の 4 種のアーカイブを選べます。Rust の
   `PresenterRuntime::export_frame_dmabuf(w, h, scale)` は同一 GPU 上の 1 回のコピーで
   合成済み線形 RGBA8 dma-buf を出力し、C API は変更しません。stride、offset、バッファー再利用の
-  条件は[テクスチャ出力](external_textures.ja.md)を参照してください。Bilibili mode 7 は位置、直線移動、
-  表示時間、alpha 変化に対応し、回転、複数行、mode 8 / 9 は非対応です。通常の `DanmakuItem` を
+  条件は[テクスチャ出力](external_textures.ja.md)を参照してください。現行のソースは [mode 7](danmaku_architecture.ja.md) の
+  複数行表示、Z 軸回転、時間指定の経路と不透明度の変化にも対応します。mode 8 と 9 は読み飛ばします。通常の `DanmakuItem` を
   Rust で直接生成する場合は `special: None` を追加します。XML / JSON パーサーは自動設定します。
 
 ## 1. handle ファミリーを選ぶ
@@ -65,7 +65,7 @@ create ──▶ attach surface ──▶ open ──▶ play ──▶ (render_
 
 ```c
 ErikaPresenterConfig cfg = {
-    .output_mode  = ErikaPresenterOutputMode_Sdr,   // AppleEdr / Android ExtendedLinear
+    .output_mode  = ErikaPresenterOutputMode_Sdr,   // AppleEdr / Android Auto / ExtendedLinear
     .edr_headroom = 1.0f,                            // requested content-headroom ceiling
     .video_alpha_mode = ErikaVideoAlphaMode_Opaque,
     .luma_upscaler = ErikaLumaUpscalerMode_Off,      // または任意の ErikaLumaUpscalerMode（例: ArtCnnC4F16）
@@ -224,9 +224,13 @@ X11/Wayland/Android、または surface 種別を明示したい場合は、対�
 `wl_surface*` と `wl_display*` を受け取ります。detach 完了までホストが保持します。
 ビルドとサンプルは [Linux ガイド](linux.md) にあります。
 
+### Android Auto / HDR10
+
+Android の `Auto` は不透明な HDR 映像で 10 ビット BT.2020/PQ のスワップチェーンを選択できます。ディスプレイが HDR10 に対応している場合に限り `extended_linear = true` を渡し、直接合成する `SurfaceView` は `direct_composition = true` にします。表示後に `active_encoding == ErikaActiveOutputEncoding_Hdr10Pq` を確認します。詳しくは[レンダリングガイド](rendering.ja.md)を参照してください。
+
 ### Android extended-linear scRGB
 
-Android `ExtendedLinear` は FP16 extended-linear scRGB で、HDR10/PQ ではありません。
+Android の `ExtendedLinear` は FP16 リニア scRGB を使います。
 native host は direct-composited `SurfaceView` から `ANativeWindow` を取得し（Flutter
 plugin は Hybrid Composition を使用）、probe した output capabilities を attach に渡します。
 
@@ -358,6 +362,7 @@ iOS Flutter プラグインは `CADisplayLink.targetTimestamp` を tick mailbox 
 - **トラック:** `erika_presenter_tracks`（カウント配列イディオム）、`select_audio_track` /
   `select_subtitle_track`（id `-1` で字幕無効）、`add_external_subtitle`、
   `remove_subtitle_track`、`set_subtitle_scale`。
+- `erika_presenter_set_subtitle_layout` に `ErikaSubtitleLayout_Picture`（0、既定の映像領域）または `ErikaSubtitleLayout_Output`（1、黒帯を含む出力全体）を渡します。JSON の `setSubtitleLayout` は `{"layout":1}` を受け取ります。以後の描画、キャプチャ、テクスチャ出力に適用され、無効な値では現在の設定が維持されます。
 - **字幕スタイル:** `set_subtitle_font(family, file_path)` と
   `set_subtitle_style(ErikaSubtitleStyle)`（font・色・metrics・attribute・縁取り・
   alignment・margin）。どちらも fallback で、対応する `override_mask` の bit を

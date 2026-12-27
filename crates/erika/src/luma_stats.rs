@@ -8,13 +8,10 @@
 //! frame costs well under a millisecond, then smooths them with the same
 //! IIR filter libplacebo uses (τ = smoothing_period).
 //!
-//! Only the luma plane is needed: HDR10 software frames arrive as NV12
-//! (8-bit), `yuv420p10le` (10-bit packed LE, code in bits `[9:0]`), or P010
-//! (10-bit MSB-aligned in 16-bit LE). The view reports which packing it
-//! carries; treating `yuv420p10le` as P010 would measure near-black. The
-//! frame's color range decides the sample normalization — HDR10 streams are
-//! normally limited (TV) range, so measuring them as full range would lift
-//! black and compress the highlights before the PQ re-encode.
+//! A PQ source already contains perceptual codes. The sampler uses only
+//! the visible luma plane, with the decoded frame's range and bit packing.
+//! Chroma subsampling has no effect on this measurement. Convert the smoothed
+//! result to nits once per frame, after averaging in the encoded domain.
 
 /// How many rows/columns of the frame are sampled (stride = dim / SAMPLES).
 const SAMPLES: usize = 48;
@@ -72,30 +69,10 @@ impl LumaSmoother {
     }
 }
 
-/// Convert a normalized luma sample in [0, 1] (after range expansion and
-/// bit-depth normalization) to its PQ code.
-fn pq_code_of_luma(luma: f32) -> f32 {
-    let p = luma.clamp(0.0, 1.0).powf(PQ_M1);
-    ((PQ_C1 + PQ_C2 * p) / (1.0 + PQ_C3 * p)).powf(PQ_M2)
-}
-
-/// Convert a normalized PQ-encoded luma sample to a PQ code over 10 k nits.
-/// The luma plane of an HDR10 frame holds PQ-encoded Y'; decode it to linear
-/// nits first (PQ EOTF), then re-encode so the average is perceptual.
-fn sample_code(normalized: f32) -> f32 {
-    let linear_nits = pq_eotf(normalized.clamp(0.0, 1.0)) * 10000.0;
-    pq_code_of_luma(linear_nits / 10000.0)
-}
-
-/// Measure a strided luma plane in place (see
-/// `crate::ffmpeg::Frame::luma_plane_view`): 8-bit samples, or 10-bit samples
-/// in either the `yuv420p10le` packed layout or the P010 MSB-aligned layout,
-/// sampled on the same sparse grid as the packed variants. `full_range`
-/// selects the sample normalization: full-range planes normalize by the code
-/// maximum, limited (TV) planes by the legal 16..235 / 64..940 span, exactly
-/// like the shaders' `expand_ycbcr_range`. This is the presenter's per-frame
-/// path — repacking the whole frame with `to_planar_frame` would copy
-/// megabytes to sample a 48x48 grid.
+/// Measure a strided, PQ-encoded luma plane on a sparse grid. The integer
+/// codes are clamped to the legal range before summing. This gives the same
+/// perceptual average as normalizing each code independently and avoids a
+/// PQ EOTF/OETF round trip at every point.
 pub fn measure_luma_plane_view(
     view: &crate::ffmpeg::LumaPlaneView<'_>,
     full_range: bool,
@@ -105,63 +82,41 @@ pub fn measure_luma_plane_view(
     if w == 0 || h == 0 {
         return None;
     }
-    let is_10bit = view.is_10bit();
-    let sample_bytes = if is_10bit { 2 } else { 1 };
+    let (black, span) = match (view.is_10bit(), full_range) {
+        (true, true) => (0, 1023),
+        (true, false) => (64, 876),
+        (false, true) => (0, 255),
+        (false, false) => (16, 219),
+    };
     let x_step = (w / SAMPLES).max(1);
     let y_step = (h / SAMPLES).max(1);
-    let mut sum = 0.0_f64;
-    let mut max_code = 0.0_f32;
-    let mut count = 0_u64;
-    let mut row_index = 0usize;
-    while row_index < h {
-        let Some(row) = view.row(row_index) else {
-            break;
-        };
-        let sample_count = row.len() / sample_bytes;
-        let mut x = 0usize;
-        while x < sample_count {
-            let sample = if is_10bit {
-                let raw = u16::from_le_bytes([row[x * 2], row[x * 2 + 1]]);
-                // yuv420p10le keeps the code in bits [9:0]; p010le left-aligns
-                // it in [15:6]. Treating both as P010 crushes software Main10.
-                view.sample_layout()
-                    .decode_10bit(raw)
-                    .expect("10-bit layout decodes a 10-bit code") as f32
-            } else {
-                row[x] as f32
-            };
-            let normalized = expand_luma_sample(sample, is_10bit, full_range);
-            let code = sample_code(normalized);
-            sum += code as f64;
-            if code > max_code {
-                max_code = code;
+    // Each axis contributes at most 2 * SAMPLES - 1 points, even on
+    // frames just below 96 pixels. Their 10-bit sum fits in u32.
+    let count = w.div_ceil(x_step) * h.div_ceil(y_step);
+    let mut sum = 0u32;
+    let mut peak = 0u16;
+    let mut observe = |raw: u16| {
+        let code = raw.saturating_sub(black).min(span);
+        sum += u32::from(code);
+        peak = peak.max(code);
+    };
+    for y in (0..h).step_by(y_step) {
+        let row = view.row(y)?;
+        if view.is_10bit() {
+            for bytes in row.chunks_exact(2).step_by(x_step) {
+                let raw = u16::from_le_bytes([bytes[0], bytes[1]]);
+                observe(view.sample_layout().decode_10bit(raw)?);
             }
-            count += 1;
-            x += x_step;
+        } else {
+            for &byte in row.iter().step_by(x_step) {
+                observe(u16::from(byte));
+            }
         }
-        row_index += y_step;
-    }
-    if count == 0 {
-        return None;
     }
     Some(FrameLumaStats {
-        avg_pq: (sum / count as f64) as f32,
-        max_pq: max_code,
+        avg_pq: sum as f32 / (count as f32 * f32::from(span)),
+        max_pq: f32::from(peak) / f32::from(span),
     })
-}
-
-/// Normalize one luma code to [0, 1] in the encoded domain, applying the
-/// limited-range expansion when the plane is TV range.
-fn expand_luma_sample(sample: f32, is_10bit: bool, full_range: bool) -> f32 {
-    let (black, span, peak) = if is_10bit {
-        (64.0, 876.0, 1023.0)
-    } else {
-        (16.0, 219.0, 255.0)
-    };
-    if full_range {
-        return (sample / peak).clamp(0.0, 1.0);
-    }
-    ((sample - black) / span).clamp(0.0, 1.0)
 }
 
 fn pq_eotf(code: f32) -> f32 {
@@ -314,8 +269,7 @@ mod tests {
     fn limited_range_black_and_white_hit_the_code_ends() {
         // HDR10 streams are normally limited (TV) range: 64 is the 10-bit PQ
         // black code and 940 is the 10 000-nit code, so measuring them as full
-        // range would lift black and clip the highlights before the PQ
-        // re-encode.
+        // range would lift black and compress highlights.
         let (w, h) = (1920_u32, 1080_u32);
         let mut black = Vec::with_capacity((w * h * 2) as usize);
         for _ in 0..(w * h) as usize {
@@ -352,11 +306,60 @@ mod tests {
         }
         let stats = measure_luma_plane_view(&view(&luma, w, h, true), false).unwrap();
         let expected = (512.0 - 64.0) / 876.0;
-        let code = sample_code(expected);
-        assert!((stats.avg_pq - code).abs() < 1e-5, "avg {}", stats.avg_pq);
+        assert_eq!(stats.avg_pq, expected);
         // The full-range reading is visibly different, so the range matters.
         let full = measure_luma_plane_view(&view(&luma, w, h, true), true).unwrap();
         assert!((full.avg_pq - stats.avg_pq).abs() > 1e-3);
+    }
+
+    #[test]
+    fn every_legal_and_out_of_range_code_is_clamped_before_averaging() {
+        use crate::ffmpeg::LumaSampleLayout::{P010, Packed10, U8};
+        for (layout, max, black, white) in [
+            (U8, 255u16, 16, 235),
+            (Packed10, 1023, 64, 940),
+            (P010, 1023, 64, 940),
+        ] {
+            for code in 0..=max {
+                let mut bytes = Vec::new();
+                for value in [0, code, max] {
+                    match layout {
+                        U8 => bytes.push(value as u8),
+                        Packed10 => bytes.extend_from_slice(&(value | 0xfc00).to_le_bytes()),
+                        P010 => bytes.extend_from_slice(&((value << 6) | 63).to_le_bytes()),
+                    }
+                }
+                for (full, lo, hi) in [(false, black, white), (true, 0, max)] {
+                    let view =
+                        LumaPlaneView::from_packed_with_layout(&bytes, 3, 1, layout).unwrap();
+                    let stats = measure_luma_plane_view(&view, full).unwrap();
+                    let normalized = (code as f64 - lo as f64) / (hi - lo) as f64;
+                    let expected = (1.0 + normalized.clamp(0.0, 1.0)) / 3.0;
+                    assert_eq!(stats.avg_pq, expected as f32);
+                    assert_eq!(stats.max_pq, 1.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hevc_422_scene_statistics_follow_the_two_decoded_ramps() {
+        for (i, frame) in crate::ffmpeg::Frame::test_hevc_422()
+            .into_iter()
+            .enumerate()
+        {
+            let plane = frame.luma_plane_view().unwrap();
+            assert_eq!(
+                plane.sample_layout(),
+                crate::ffmpeg::LumaSampleLayout::Packed10
+            );
+            let measured = measure_luma_plane_view(&plane, false).unwrap();
+            // The 64x48 fixture samples every pixel. Its gradient above
+            // limited black is x + 4*y + 256*frame_index.
+            let offset = 256.0 * i as f32;
+            assert_eq!(measured.avg_pq, (31.5 + 4.0 * 23.5 + offset) / 876.0);
+            assert_eq!(measured.max_pq, (63.0 + 4.0 * 47.0 + offset) / 876.0);
+        }
     }
 
     #[test]
@@ -399,5 +402,29 @@ mod tests {
         });
         smoother.reset();
         assert_eq!(smoother, LumaSmoother::default());
+    }
+}
+
+#[test]
+#[ignore = "scene-luminance sampling on a software-decoded 4K PQ frame"]
+fn bench_luma_sampling() {
+    use crate::ffmpeg::Frame;
+    use std::hint::black_box;
+    use std::time::Instant;
+    for (name, format) in Frame::TEST_420_FORMATS {
+        let input = Frame::test_420_frame(format, 3840, 2160);
+        let view = input.luma_plane_view().unwrap();
+        let mut timings = Vec::new();
+        for batch in 0..48 {
+            let start = Instant::now();
+            for _ in 0..100 {
+                black_box(measure_luma_plane_view(black_box(&view), black_box(false)).unwrap());
+            }
+            if batch >= 8 {
+                timings.push(start.elapsed() / 100);
+            }
+        }
+        timings.sort_unstable();
+        eprintln!("luma {name} median {:?} p95 {:?}", timings[20], timings[38]);
     }
 }

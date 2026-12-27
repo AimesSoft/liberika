@@ -675,6 +675,7 @@ dependencies = [
  "pkg-config",
  "png",
  "pollster",
+ "quick-xml",
  "regex",
  "reqwest",
  "rustc-hash 2.1.2",
