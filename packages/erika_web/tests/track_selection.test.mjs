@@ -54,6 +54,8 @@ test("a role suffix preserves the preceding language, while standalone hi means 
   assert.equal(rankSubtitleTracks(tracks, ["en", "zh-Hans"])[0].id, 1);
   assert.equal(rankSubtitleTracks(tracks, ["zh-Hans", "en"])[0].id, 2);
   assert.equal(rankSubtitleTracks(tracks, ["hi", "en"])[0].id, 3);
+  tracks[0].name = "movie.sv.hi.srt";
+  assert.equal(rankSubtitleTracks(tracks, ["sv", "hi"])[0].id, 1);
 });
 
 test("rankAudioTracks prefers Japanese over English default for non-English dual-audio anime", () => {
