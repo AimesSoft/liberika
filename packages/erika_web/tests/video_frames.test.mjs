@@ -144,6 +144,25 @@ test("decoder submissions reserve output slots even after dequeue and during pre
   frames.reset();
 });
 
+test("VP8 invisible reference frames do not consume display slots", () => {
+  const frames = new VideoFrames();
+  const hidden = Uint8Array.of(0x01, 0, 0);
+  const visible = Uint8Array.of(0x11, 0, 0);
+  for (let i = 0; i < 64; ++i) {
+    const now = i * 40;
+    frames.submitted(now, "vp8", hidden);
+    assert.ok(frames.canDecode(0, 8, now));
+    assert.ok(!frames.canDecode(8, 8, now));
+    frames.submitted(now, "vp8", visible);
+    frames.push(picture(now * 1000, 40000));
+    frames.present(now / 1000);
+  }
+  // Visible pictures still reserve decoder output even after dequeue.
+  for (let i = 0; i < 24; ++i) frames.submitted(3000, "vp8", visible);
+  assert.ok(!frames.canDecode(0, 8, 3000));
+  frames.reset();
+});
+
 test("an idle decoder can recover if earlier chunks produced no pictures", () => {
   const frames = new VideoFrames();
   let count = 0;

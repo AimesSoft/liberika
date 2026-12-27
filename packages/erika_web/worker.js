@@ -481,7 +481,7 @@ async function pump() {
       const chunk = { timestamp: p.timestamp, type: p.type, data: p.data };
       if (p.duration > 0) chunk.duration = p.duration;
       video.decode(new EncodedVideoChunk(chunk));
-      frames.submitted(performance.now());
+      frames.submitted(performance.now(), videoTrack.codec, p.data);
     } else if (audio) {
       // The demuxer read back for video keyframes and subtitles. Don't
       // spend decoder time on audio that ends well before the seek
