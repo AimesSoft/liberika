@@ -1,4 +1,4 @@
-//! Language- and role-aware embedded subtitle track selection.
+//! Language- and role-aware subtitle track selection.
 //!
 //! Ranks candidate subtitle tracks by:
 //! 1. Preferred user language match (BCP-47 / ISO-639-1 / ISO-639-2 + script &
@@ -45,15 +45,16 @@ struct TrackSignals {
     is_dubtitle: bool,
 }
 
-/// Returns embedded subtitle track IDs ranked from best to worst for
-/// `preferred_languages`.
+/// Ranks subtitle tracks in preference order, using script and region to
+/// refine matches within a language. If a sidecar has no language metadata,
+/// its filename can supply the tag (e.g. `movie.en.srt` or `movie.pt-BR.ass`).
 pub fn ranked_subtitle_tracks(tracks: &[TrackInfo], preferred_languages: &[String]) -> Vec<i64> {
     let prefs: Vec<ParsedLanguage> = preferred_languages
         .iter()
         .filter_map(|tag| parse_language_tag(tag))
         .collect();
 
-    let mut scored: Vec<(i32, usize, i64)> = tracks
+    let mut scored: Vec<_> = tracks
         .iter()
         .enumerate()
         .filter(|(_, track)| track.kind == TrackKind::Subtitle)
@@ -97,41 +98,25 @@ pub fn prioritize_preferred_tracks(ranked: Vec<i64>, preferred_ids: &[i64]) -> V
     out
 }
 
-fn score_subtitle_track(track: &TrackInfo, prefs: &[ParsedLanguage]) -> i32 {
+fn score_subtitle_track(track: &TrackInfo, prefs: &[ParsedLanguage]) -> (bool, usize, i32) {
     let signals = analyze_track(track);
-    let mut score = 0i32;
+    let (mut priority, mut score) =
+        language_match(prefs, &signals.primary_langs, &signals.secondary_langs);
 
-    let is_external = track.source == TrackSource::External;
-    let mut best_lang_score = 0i32;
-    if !prefs.is_empty() {
-        for (rank, pref) in prefs.iter().enumerate() {
-            // Preserve priority order across multiple user languages (cap rank
-            // decay so any preferred language still beats unmatched tracks).
-            let rank_decay = (rank.min(10) as i32) * 500;
-            for cand in &signals.primary_langs {
-                let s = match_language_score(pref, cand, false, rank_decay);
-                if s > best_lang_score {
-                    best_lang_score = s;
-                }
-            }
-            for cand in &signals.secondary_langs {
-                let s = match_language_score(pref, cand, true, rank_decay);
-                if s > best_lang_score {
-                    best_lang_score = s;
-                }
-            }
-        }
-        score += best_lang_score;
-    }
-
-    if is_external {
-        if signals.primary_langs.is_empty() && !signals.is_forced_or_signs && !signals.is_commentary
-        {
+    let dialogue = !signals.is_forced_or_signs && !signals.is_commentary;
+    if track.source == TrackSource::External {
+        if signals.primary_langs.is_empty() && dialogue {
             // A neutral exact-stem sidecar (e.g. `ep01.ass` with no explicit
             // language suffix) was intentionally placed beside the video, so
             // it beats embedded tracks while yielding to an external sidecar
             // that explicitly matches the user's top language (e.g. `ep01.sc.ass`).
-            score += 12_500;
+            priority = prefs.len();
+            // Keep this between the embedded and sidecar match scores,
+            // accounting for the extra points a script or region can earn.
+            let variant = prefs
+                .first()
+                .is_some_and(|p| p.script.is_some() || p.region.is_some());
+            score += if variant { 12_500 } else { 11_000 };
         } else {
             // External sidecars with an explicit language tag beat embedded
             // tracks of the same language tier without overriding a much
@@ -156,27 +141,45 @@ fn score_subtitle_track(track: &TrackInfo, prefs: &[ParsedLanguage]) -> i32 {
     }
 
     // Container default flag is a clean positive signal when not forced/commentary.
-    if track.is_default && !signals.is_forced_or_signs && !signals.is_commentary {
+    if track.is_default && dialogue {
         score += 150;
     }
 
     // Format / renderability tie-breaker within the same language & role.
     score += codec_quality_score(track.codec.as_deref());
 
-    score
+    // Keep full dialogue in a requested language ahead of signs and commentary.
+    let dialogue_match = priority > 0 && dialogue;
+    (dialogue_match, priority, score)
 }
 
-pub(crate) fn match_language_score(
-    pref: &ParsedLanguage,
-    cand: &ParsedLanguage,
-    is_secondary: bool,
-    rank_decay: i32,
-) -> i32 {
+/// Compare preference order separately from quality. A more specific script or
+/// region can break a tie within a language, never promote a later preference.
+pub(crate) fn language_match(
+    prefs: &[ParsedLanguage],
+    primary: &[ParsedLanguage],
+    secondary: &[ParsedLanguage],
+) -> (usize, i32) {
+    for (index, pref) in prefs.iter().enumerate() {
+        let mut best = 0;
+        for candidate in primary {
+            best = best.max(match_language_score(pref, candidate, false));
+        }
+        for candidate in secondary {
+            best = best.max(match_language_score(pref, candidate, true));
+        }
+        if best > 0 {
+            return (prefs.len() - index, best);
+        }
+    }
+    (0, 0)
+}
+
+fn match_language_score(pref: &ParsedLanguage, cand: &ParsedLanguage, is_secondary: bool) -> i32 {
     if pref.primary != cand.primary {
         return 0;
     }
     let mut score = if is_secondary { 8_500 } else { 10_000 };
-    score -= rank_decay;
 
     // Script matching (critical for zh-Hans vs zh-Hant).
     match (pref.script, cand.script) {
@@ -220,7 +223,7 @@ fn analyze_track(track: &TrackInfo) -> TrackSignals {
         ..TrackSignals::default()
     };
 
-    let meta_lang = track.language.as_deref().and_then(parse_language_tag);
+    let mut meta_lang = track.language.as_deref().and_then(parse_language_tag);
     // For external sidecars, avoid mistaking release-name tags inside the
     // video stem (such as `[Eng Sub]` or `[Dual Audio]`) for the subtitle's
     // own language. Trust explicit `track.language` when provided, and
@@ -232,8 +235,27 @@ fn analyze_track(track: &TrackInfo) -> TrackSignals {
         } else {
             let raw = track.title.as_deref().unwrap_or("");
             let stem = strip_subtitle_extension(raw);
-            if let Some((_, suffix)) = stem.rsplit_once('.') {
-                Some(suffix)
+            if let Some((base, suffix)) = stem.rsplit_once('.') {
+                // In movie.en.hi.srt, "hi" marks hearing-impaired subtitles.
+                // In movie.hi.srt it is the language tag for Hindi.
+                let role = matches!(
+                    suffix.to_ascii_lowercase().as_str(),
+                    "hi" | "sdh" | "cc" | "forced"
+                );
+                if role
+                    && let Some((_, tag)) = base.rsplit_once('.')
+                    && let Some(lang) = parse_language_tag(tag)
+                {
+                    meta_lang = Some(lang);
+                    Some(suffix)
+                } else {
+                    meta_lang = parse_language_tag(suffix);
+                    Some(if suffix.eq_ignore_ascii_case("hi") {
+                        ""
+                    } else {
+                        suffix
+                    })
+                }
             } else if !raw.contains('[') && !raw.contains('(') && raw.len() <= 32 {
                 Some(stem)
             } else {
@@ -1092,6 +1114,92 @@ mod tests {
             select_preferred_subtitle_track(&tracks, &["en".into()]),
             Some(2)
         );
+    }
+
+    #[test]
+    fn language_order_precedes_script_region_and_default_bonuses() {
+        let tracks = [
+            sub(1, Some("zh-Hans"), None, Some("ass"), true, false, false),
+            sub(2, Some("jpn"), None, Some("srt"), false, false, false),
+            sub(3, Some("pt-BR"), None, Some("ass"), false, false, false),
+        ];
+        let prefs = ["ja".into(), "pt-BR".into(), "zh-Hans".into()];
+        assert_eq!(ranked_subtitle_tracks(&tracks, &prefs), [2, 3, 1]);
+    }
+
+    #[test]
+    fn full_dialogue_in_a_fallback_language_beats_forced_subtitles() {
+        let tracks = [
+            sub(1, Some("ja"), None, Some("ass"), true, true, false),
+            sub(2, Some("en"), None, Some("srt"), false, false, false),
+        ];
+        assert_eq!(
+            ranked_subtitle_tracks(&tracks, &["ja".into(), "en".into()]),
+            [2, 1]
+        );
+    }
+
+    #[test]
+    fn sidecar_language_suffix_is_not_a_neutral_filename() {
+        let mut tracks = vec![sub(
+            1,
+            Some("zh-Hans"),
+            None,
+            Some("ass"),
+            true,
+            false,
+            false,
+        )];
+        for (id, title) in [
+            (2, "movie.en.srt"),
+            (3, "movie.JA.ass"),
+            (4, "movie.pt-BR.srt"),
+        ] {
+            let mut track = TrackInfo::external(id, TrackKind::Subtitle);
+            track.title = Some(title.into());
+            tracks.push(track);
+        }
+        for (pref, id) in [("zh-Hans", 1), ("en", 2), ("ja", 3), ("pt-BR", 4)] {
+            assert_eq!(
+                select_preferred_subtitle_track(&tracks, &[pref.into()]),
+                Some(id)
+            );
+        }
+        // Explicit metadata takes precedence over the filename.
+        tracks[1].language = Some("fr".into());
+        assert_eq!(
+            select_preferred_subtitle_track(&tracks, &["en".into(), "zh-Hans".into()]),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn matching_sidecar_beats_neutral_then_embedded() {
+        let mut neutral = TrackInfo::external(2, TrackKind::Subtitle);
+        neutral.title = Some("movie.srt".into());
+        let mut tagged = TrackInfo::external(3, TrackKind::Subtitle);
+        tagged.title = Some("movie.en.srt".into());
+        let embedded = sub(1, Some("eng"), None, Some("ass"), true, false, false);
+        assert_eq!(
+            ranked_subtitle_tracks(&[neutral, embedded, tagged], &["en".into()]),
+            [3, 2, 1]
+        );
+    }
+
+    #[test]
+    fn sidecar_role_suffix_preserves_language() {
+        let mut track = TrackInfo::external(1, TrackKind::Subtitle);
+        track.title = Some("movie.en.HI.srt".into());
+        let chinese = sub(2, Some("zh-Hans"), None, Some("ass"), true, false, false);
+        assert_eq!(
+            ranked_subtitle_tracks(&[track.clone(), chinese], &["en".into(), "zh-Hans".into()]),
+            [1, 2]
+        );
+        assert!(analyze_track(&track).is_sdh);
+        track.title = Some("movie.hi.srt".into());
+        let hindi = analyze_track(&track);
+        assert_eq!(hindi.primary_langs[0].primary, "hi");
+        assert!(!hindi.is_sdh);
     }
 
     #[test]

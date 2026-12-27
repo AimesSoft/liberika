@@ -2,6 +2,62 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { rankAudioTracks, rankSubtitleTracks } from "../track_selection.js";
 
+test("language order precedes script, region, and default bonuses", () => {
+  for (const [type, rank] of [["audio", rankAudioTracks], ["subtitle", rankSubtitleTracks]]) {
+    const tracks = [
+      { id: 1, type, language: "zh-Hans", default: true },
+      { id: 2, type, language: "jpn" },
+      { id: 3, type, language: "pt-BR" },
+    ];
+    const ranked = rank(tracks, ["ja", "pt-BR", "zh-Hans"]);
+    assert.deepEqual(ranked.map((t) => t.id), [2, 3, 1]);
+  }
+});
+
+test("full dialogue in a fallback language beats forced subtitles", () => {
+  const tracks = [
+    { id: 1, type: "subtitle", language: "ja", forced: true, default: true },
+    { id: 2, type: "subtitle", language: "en" },
+  ];
+  assert.equal(rankSubtitleTracks(tracks, ["ja", "en"])[0].id, 2);
+});
+
+test("sidecar language suffixes do not get the neutral filename bonus", () => {
+  const tracks = [
+    { id: 1, type: "subtitle", language: "zh-Hans", codec: "ass", default: true },
+    { id: 2, type: "subtitle", external: true, name: "movie.en.srt" },
+    { id: 3, type: "subtitle", external: true, name: "movie.JA.ass" },
+    { id: 4, type: "subtitle", external: true, name: "movie.pt-BR.srt" },
+  ];
+  for (const [pref, id] of [["zh-Hans", 1], ["en", 2], ["ja", 3], ["pt-BR", 4]]) {
+    assert.equal(rankSubtitleTracks(tracks, [pref])[0].id, id);
+  }
+  tracks[1].language = "fr";
+  assert.equal(rankSubtitleTracks(tracks, ["en", "zh-Hans"])[0].id, 1);
+});
+
+test("matching sidecar beats neutral then embedded", () => {
+  const tracks = [
+    { id: 2, type: "subtitle", external: true, name: "movie.srt" },
+    { id: 1, type: "subtitle", language: "eng", codec: "ass", default: true },
+    { id: 3, type: "subtitle", external: true, name: "movie.en.srt" },
+  ];
+  assert.deepEqual(rankSubtitleTracks(tracks, ["en"]).map((t) => t.id), [3, 2, 1]);
+});
+
+test("a role suffix preserves the preceding language, while standalone hi means Hindi", () => {
+  const tracks = [
+    { id: 1, type: "subtitle", external: true, name: "movie.en.HI.srt" },
+    { id: 2, type: "subtitle", language: "zh-Hans", codec: "ass", default: true },
+    { id: 3, type: "subtitle", external: true, name: "movie.hi.srt" },
+  ];
+  assert.equal(rankSubtitleTracks(tracks, ["en", "zh-Hans"])[0].id, 1);
+  assert.equal(rankSubtitleTracks(tracks, ["zh-Hans", "en"])[0].id, 2);
+  assert.equal(rankSubtitleTracks(tracks, ["hi", "en"])[0].id, 3);
+  tracks[0].name = "movie.sv.hi.srt";
+  assert.equal(rankSubtitleTracks(tracks, ["sv", "hi"])[0].id, 1);
+});
+
 test("rankAudioTracks prefers Japanese over English default for non-English dual-audio anime", () => {
   const tracks = [
     { id: 1, type: "audio", language: "eng", name: "English", default: true },
