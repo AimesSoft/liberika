@@ -6,6 +6,7 @@
 #endif
 #include <libavformat/avformat.h>
 #include <libavformat/avio.h>
+#include <libavutil/aes.h>
 #include <libavutil/avutil.h>
 #include <libavutil/dict.h>
 #include <libavutil/dovi_meta.h>
