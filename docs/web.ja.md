@@ -13,8 +13,8 @@ liberika のブラウザービルドには、既存の Rust 弾幕エンジン�
 提供しない場合は完全版を選んでください。
 
 0.3.6 以降、弾幕のカラー Emoji はブラウザー自身のフォントと Canvas の文字描画を使います。libass 字幕の Emoji は単色です。
-0.3.7 は Bilibili mode 7 の位置指定、直線移動、表示時間、alpha 変化を追加しました。
-回転、複数行、mode 8 コード弾幕、mode 9 BAS は非対応です。[弾幕形式](danmaku_architecture.ja.md)を参照してください。
+現行のソースは Bilibili mode 7 の複数行表示、Z 軸回転、移動の遅延、折れ線の経路、独立した不透明度の変化に対応します。
+mode 8 のコード弾幕と mode 9 の BAS は読み飛ばします。[弾幕形式](danmaku_architecture.ja.md)を参照してください。
 
 ## MKV 字幕と添付フォント
 
@@ -28,7 +28,7 @@ liberika のブラウザービルドには、既存の Rust 弾幕エンジン�
 | 音声・映像デコード | 圧縮パケットをブラウザーの WebCodecs に渡す |
 | 字幕描画 | パッチ済み libass + FreeType/HarfBuzz/FriBidi を WASM で実行し、MKV 添付フォントも使用 |
 | 弾幕描画 | ネイティブ Rust DFM エンジンを WASM にコンパイル |
-| 同期と表示 | Web Audio による音声出力とメディアクロック、WebGL2 による映像・字幕・弾幕の合成 |
+| 同期と表示 | Web Audio による音声出力とメディアクロック、WebGPU または WebGL2 による映像・字幕・弾幕の合成 |
 
 コーデック構成はプロファイルと寸法を含め実行時に確認します。`open(source, { hardwareDecode: false })` は `prefer-software` を要求し、既定では `prefer-hardware`、続いて `no-preference` を試します。これはブラウザーへの希望であり、`info.hardwarePreference` は要求値を示し、実際に選択されたハードウェアは示しません。非対応コーデックでは明示的にエラーになります。WASM ビルドには音声・映像のソフトウェアデコーダーやサーバートランスコードへのフォールバックは含まれません。
 
@@ -121,6 +121,8 @@ await player.configureDanmaku({ opacity: 0.8, fontSize: 30, delay: 0, supersampl
 await player.configureSubtitles({ scale: 1, supersampling: true });
 ```
 
+`await player.setSubtitleLayout("output")` で黒帯を含む出力全体に字幕を配置できます。映像に合わせた ASS 看板の位置を復元するには既定の `"picture"` を指定してください。`configureSubtitles({layout: "output"})` でも設定できます。WebGPU と WebGL2 は一時停止中も字幕を更新し、映像と弾幕の位置を維持します。
+
 | 操作 | API と動作 |
 |---|---|
 | 再生 | `play()`、`pause()`、`seek(seconds)`。シーク後も一時停止 / 再生状態を維持 |
@@ -161,23 +163,44 @@ await player.configureSubtitles({ scale: 1, supersampling: true });
 ## データフローと性能
 
 - ローカル Blob は Worker 内で小さなチャンクとして読みます。リモートファイルは上限 2 MiB の Range キャッシュを使用。8 MiB 超では HTTP Range が必要で、クロスオリジンでは `Content-Range` を公開します。FFmpeg/libass WASM モジュールのメモリ上限は 512 MiB。動画全体を仮想ファイルシステムにコピーする必要はありません。
-- FFmpeg WASM から WebCodecs に渡すのは圧縮映像パケットのみです。ブラウザーの VideoFrame は Rust/WASM への CPU ピクセル読み戻しなしに WebGL テクスチャーへアップロードされます。基盤となる GPU コピー経路はブラウザーが制御します。
-- デコードキューには上限があり、seek / open / dispose 時に古いフレームを閉じます。seek は generation により非同期出力を無効化します。ASS パケットと添付フォントは同じデマルチプレクサーで抽出します。
+- FFmpeg WASM が圧縮パケットを WebCodecs に渡します。選んだ `VideoFrame` を WebGPU または WebGL2 にアップロードし、動画の画素を WASM に読み戻しません。
+- WebGPU が `VideoFrame` を直接コピーできない場合、2D の `OffscreenCanvas` を再利用して転送します。メディアを閉じると映像テクスチャーと超解像の作業領域を解放し、読み込んだモデルは保持します。
+- 音声と映像で別々にデコード順を維持し、合計 32 パケットまたは 16 MiB に達すると先読みを止めます。最後のパケットでバイト数を超えることがあります。通常は表示待ち 16 枚、デコード中を含めて 24 件で投入を止めます。一度に多数の画像を受け取る場合は表示時刻が近い順に最大 32 枚を保持します。表示の更新ごとにバッファー済み映像の終端時刻を返し、高速再生や映像のみの再生が統計の更新を待たずに進みます。
+- seek / open / dispose 時に古いフレームを閉じます。seek は generation により非同期出力を無効化します。ASS パケットと添付フォントは同じデマルチプレクサーで抽出します。
 - ネイティブ Rust DFM エンジンが解析、配置、衝突回避、シェーピング、グリフのラスタライズを行います。GPU は一つのコメントのマスクを統合し、不透明度を一度適用します。暗い無彩色には白い縁、彩度の高い色には黒い縁を付けます。
+- WebGPU と WebGL2 は `danmaku_batch.js` のインスタンス配置を共有します。テキストマスクは 1 回で描き、カラー絵文字は別に描きます。長文、回転した文字、複数行の文字は重ならない帯に分割し、境界をまたぐ影も合成します。Worker はフレーム間で描画用バッファーを再利用します。
 - 不透明度更新はアトラスを再利用します。フォントサイズ変更は既存グリフでプレビューし、120 ms 後、ドラッグ中は最大 500 ms 以内に確定します。可能なら dirty rectangle でアトラスを更新。表示 tick に応答を返すことで、遅い Worker に古いアニメーション要求が蓄積しないようにします。
-- 字幕と弾幕は映像とは独立してスーパーサンプリング可能です。変更のない ASS ビットマップは GPU テクスチャーを維持します。完全なフォールバックフォントは `erika_core_bg.wasm` に一度だけ埋め込まれ、Worker はメディアを開くたびにそのバイト列を libass に登録します。別の `subfont.ttf` やフォント要求は不要で、インクリメンタルビルドは旧単独アセットを削除します。オフラインでも利用でき、アプリ独自のフォントデータも指定できます。
+- 字幕と弾幕は映像とは独立してスーパーサンプリング可能です。ASS のフェードでは色だけを更新できます。サブピクセル移動では繰り返し現れるマスクを最大 8 組まで再利用します。1 組あたり 64 枚、2 MiB までで、それを超えると現在のテクスチャーだけを使います。完全なフォールバックフォントは `erika_core_bg.wasm` に一度だけ埋め込まれ、Worker はメディアを開くたびにそのバイト列を libass に登録します。別の `subfont.ttf` やフォント要求は不要で、インクリメンタルビルドは旧単独アセットを削除します。オフラインでも利用でき、アプリ独自のフォントデータも指定できます。
 
 ## 現在の対応範囲
 
-対象はセキュアコンテキスト（HTTPS または localhost）で WebCodecs VideoDecoder **と** AudioDecoder、OffscreenCanvas、WebGL2、Web Audio を提供するブラウザーです。プレーヤーごとに一つの Worker を使い、このビルドでは SharedArrayBuffer とクロスオリジン分離は不要です。
+HTTPS または localhost で配信します。WebCodecs の映像・音声デコーダー、OffscreenCanvas、Web Audio と WebGPU または WebGL2 が必要です。プレーヤーごとに Worker を一つ使います。SharedArrayBuffer とクロスオリジン分離は不要です。
 
-コンテナーは MP4/MOV、Matroska/WebM、MPEG-TS、AVI、FLV、Ogg を読み取ります。ブラウザーのコーデックアダプターは H.264/HEVC 構成レコード、VP8/VP9/AV1、AAC/Opus/Vorbis/MP3/FLAC/ALAC を対象とし、実際の対応は実行時の問い合わせに通る必要があります。一部のコンテナーとコーデックの組み合わせには追加のビットストリーム変換が必要で、必要な構成がなければ拒否されます。
+### コンテナーとシーク
 
-埋め込み ASS/SSA と外部 ASS/SSA、SRT、WebVTT に対応します。プレーンな SRT/VTT は ASS テキストに変換され、リッチ VTT の位置指定や HTML マークアップは保持されません。埋め込み ASS の seek は 5 秒のプリロールを使用し、観測済みイベントを保持します。ローカルファイル（または全体を一括取得できる小さなリモートファイル）では、初回 seek 後に Worker の空き時間を使ってファイル内の ASS パケットを少しずつインデックス化します。インデックスが完了すると（`stats.subtitleIndexing` が `false` に戻ると）、プリロールより前に始まり seek 先でも表示中のイベント（看板や歌詞など）も表示されます。完了前や、再読み込みを行わない HTTP Range ソースでは、プリロールより前に始まった長いイベントの途中に seek した場合にそのイベントが欠けることがあります。外部の完全な ASS スクリプトにはこの制限はありません。
+MP4/MOV、Matroska/WebM、MPEG-TS、AVI、FLV、Ogg を読み取ります。H.264、HEVC、VP8、VP9、AV1、AAC、Opus、Vorbis、MP3、FLAC、ALAC の再生可否はブラウザーの実行時判定とストリーム設定に依存します。MPEG-TS では Annex B の H.264 / HEVC パラメーターセットと ADTS 形式の AAC を扱います。H.264 はパラメーターセットから `avcC` を作成し、長さを付けて送ります。作成できない場合やブラウザーが非対応と判定した場合は Annex B を試します。HEVC は Annex B のまま、MP4 はコンテナー内のデコーダー設定を使用します。
 
-ビットマップ字幕、埋め込みの非 ASS 字幕の変換、DRM、長さ不明のライブソース、デスクトップ HDR/EDR/Dolby Vision 処理、ArtCNN は対象外です。出力は SDR です。再生速度の変更は worker 内の SoundTouch タイムストレッチにより音高を保ちます。
+シークできる単体の MPEG-TS ファイルではネイティブ版と Web 版が同じ処理を使います。時刻だけで検索すると参照画像が必要なフレームに着くことがあるため、選択した映像トラックのパケットを確認し、検証済みの開始位置を最大 128 件保持します。キャッシュにない場合は最大 64 秒さかのぼります。追加の走査は 8,192 パケットまたはペイロード 32 MiB が上限です。適切な位置を特定できなければ通常のシークを使います。ブラウザー向けの HLS クライアントは含みません。
+
+シーク中は目標時刻直前の画像を一枚保持し、次の画像かストリームの終端で表示する画像を決めます。プリロールは `stats.droppedVideo` に含めません。デコーダーに空きができると次の表示更新を待たずに処理を再開できます。`stats.presentedVideoTime` は表示した画像の時刻を秒で示します。`await player.seek(t)` 直後の `await player.capture()` は新しい画像を待ちます。次のシーク、ソースの変更、クローズで待機中のキャプチャーを取り消せます。
+
+### 字幕
+
+`info.tracks.filter(t => t.subtitleSupported)` で利用可能な埋め込み字幕を取得します。`player.open` の `preferredSubtitleLanguages` と `preferredAudioLanguages` で希望する言語を指定できます。トラックの用途も考慮し、他の条件が同じ場合に ASS/SSA を優先します。字幕デコーダーを開けないときは次の候補を試します。SubRip、WebVTT、UTF-8 テキスト、MP4 の時刻付きテキスト（`mov_text`）も libass で描画できます。`await player.selectSubtitle(track.id)` で切り替え、`null` で非表示にします。外部字幕には ASS/SSA、SRT、WebVTT を使えます。外部 SRT と WebVTT はプレーンテキストに変換するため、複雑な位置指定やマークアップは失われることがあります。
+
+埋め込み PGS、DVD（VobSub）、DVB 字幕も同じ操作で選択できます。Worker は圧縮パケットを保持し、表示時にパレットを乗算済みアルファの RGBA に展開します。字幕のキャンバス全体が選択した領域に収まるように拡縮し、新しい表示や消去の指示で前の画像を置き換えます。フォント倍率とスーパーサンプリングはテキストに適用されます。`addSubtitle` は外部の `.sup` と `.idx` / `.sub` の組み合わせには対応していません。
+
+1 回の表示は最大 64 個の矩形、合計 4,096 × 2,304 画素までです。インデックスが完成するまで、Worker は 16 MiB 以内で最大 512 個のビットマップパケットを保持します。シーク時は最新のパケットを優先し、4 MiB を目安に最大 32 個を再処理します。それより前のオブジェクトやパレットが必要な場合、次の完全な表示まで画像が欠けることがあります。DVD のパレットがない場合は FFmpeg が色を推定します。
+
+通常のインデックス付きコンテナーでは、選択中の映像トラックで直前のキーフレームを探します。埋め込み字幕を選択中で字幕インデックスが未完成の場合だけ、探索の起点を 5 秒早めます。取得済みのイベントは保持します。ローカルファイルや全体を取得したファイルでは、初回シーク後に Worker が空き時間を使って字幕のインデックスを作成します。上限は 64 MiB です。完了すると、早くから表示されている看板などを復元できます。作成中（`stats.subtitleIndexing` が真）、走査が中止された場合、HTTP Range ソースの場合は、読み戻す範囲より前に始まった字幕が欠けることがあります。読み込み済みの外部スクリプトはこの制限を受けません。
+
+### 出力
+
+出力は SDR です。WebGPU では ArtCNN C4、Anime4K CNN、FSR 1.0、カスタムの `.esr` または mpv hook シェーダーで超解像処理ができます。WebGL2 では元の解像度で描画します。速度変更時は SoundTouch が音高を保ちます。HDR/EDR、Dolby Vision 処理、DRM、長さ不明のライブソースは対象外です。
 
 ## 検証
+
+2026-12-25 に macOS で Chrome **150.0.7871.187**（WebGPU と強制 WebGL2）、Playwright Firefox 146.0.1（WebGPU）と 162.0.1（WebGL2）、WebKit 26（WebGL2）と 27.2（WebGPU）の単体回帰テストが通りました。埋め込み SubRip、WebVTT、MP4 時刻付きテキスト、PGS、DVD、DVB 字幕、一時停止中の字幕切り替え、H.264/AAC の TS、長い GOP とオープン GOP でのシークを確認しました。HEVC は対応環境に限ってテストし、今回は Chrome と WebKit で確認しました。合成フェード映像の 13、1、9 秒に移動した直後の PNG と表示が安定した後の PNG で、サンプル画素が一致しました。
 
 2026-10-22、統合された Erika Web アプリは macOS の Chrome **155.0.8059.85** で合成メディアを用いたブラウザー回帰に合格しました。対象は以下の通りです。
 
@@ -188,7 +211,7 @@ await player.configureSubtitles({ scale: 1, supersampling: true });
 
 独立した回帰テストでは、フォント添付のない WebM で中国語・日本語の字幕と弾幕を描画し、フォールバックフォントへの別リクエストがないこと、および共有フォントバイト列が完全なソースアセットと一致することも確認します。また、プリロールよりずっと前に始まった埋め込み ASS イベントへの一時停止中 seek（オープン後の初回 seek、前方への seek、libass が整理したイベントへの巻き戻し seek）後のキャプチャピクセルも検証します。
 
-Erika の回帰テストは `web/browser.test.mjs` にあり、レポートとスクリーンショットは同リポジトリの `target/web-review/` に出力されます。同日、Safari 27.0.1 でも ASS トラック 2 本と添付フォント 5 個を含む 1080p HEVC Main 10 / Opus MKV について、オープン、字幕、pause、チャプター seek、繰り返しスキップを手動検証しました。この過程で、音声アクティベーションがコマンドキューを塞ぐ問題と、HEVC open-GOP の RASL ピクチャーがランダムアクセス後にデコーダーエラーを起こす問題を修正しました。Firefox は未検証です。liberika 単独の回帰テストは次の通りです。
+Erika の回帰テストは `web/browser.test.mjs` にあり、レポートとスクリーンショットは同リポジトリの `target/web-review/` に出力されます。同日、Safari 27.0.1 でも ASS トラック 2 本と添付フォント 5 個を含む 1080p HEVC Main 10 / Opus MKV について、オープン、字幕、pause、チャプター seek、繰り返しスキップを手動検証しました。この過程で、音声アクティベーションがコマンドキューを塞ぐ問題と、HEVC open-GOP の RASL ピクチャーがランダムアクセス後にデコーダーエラーを起こす問題を修正しました。liberika 単独の回帰テストは次の通りです。
 
 ```sh
 node --test packages/erika_web/tests/*.test.mjs
@@ -200,4 +223,4 @@ PLAYWRIGHT_MODULE="$PWD/target/web-tests/node_modules/playwright/index.mjs" \
   node packages/erika_web/tests/browser.mjs
 ```
 
-ブラウザー回帰は既定でインストール済み Chrome を使います。別の Playwright チャンネルには `ERIKA_BROWSER_CHANNEL`、別のローカルテスト URL には `ERIKA_WEB_URL` を設定してください。実際のデコード済みフレームと PCM、埋め込み / 外部字幕、高密度弾幕、不透明度・サイズのリアルタイム変更、pause / seek / rate、HTTP Range 再生、再生終了、再オープン、クリーンアップを確認します。レポートとスクリーンショットは `target/web-tests/` に保存されます。テスト済み構成以外のブラウザー / コーデック対応は引き続き実行時の確認が必要です。
+テストは再生ボタンをクリックして開始し、既定ではインストール済み Chrome を使います。`ERIKA_WEB_ENGINE` は `chromium`、`firefox`、`webkit` から選びます。後者 2 つは `node target/web-tests/node_modules/playwright/cli.js install firefox webkit` でインストールできます。`ERIKA_BROWSER_CHANNEL` は Chromium 専用です。別のテスト URL には `ERIKA_WEB_URL` を設定してください。実際のデコード済みフレームと PCM、埋め込み / 外部字幕、高密度弾幕、不透明度・サイズのリアルタイム変更、pause / seek / rate、HTTP Range 再生、再生終了、再オープン、クリーンアップを確認します。レポートとスクリーンショットは `target/web-tests/` に保存されます。テスト済み構成以外のブラウザー / コーデック対応は引き続き実行時の確認が必要です。

@@ -1,0 +1,87 @@
+diff --git a/libavcodec/bsf/h264_mp4toannexb.c b/libavcodec/bsf/h264_mp4toannexb.c
+--- a/libavcodec/bsf/h264_mp4toannexb.c
++++ b/libavcodec/bsf/h264_mp4toannexb.c
+@@ -24,6 +24,7 @@
+ #include "libavutil/avassert.h"
+ #include "libavutil/intreadwrite.h"
+ #include "libavutil/mem.h"
++#include "libavutil/opt.h"
+ 
+ #include "bsf.h"
+ #include "bsf_internal.h"
+@@ -33,6 +34,8 @@
+ #include "sei.h"
+ 
+ typedef struct H264BSFContext {
++    const AVClass *class;
++    int      long_start_codes;
+     uint8_t *sps;
+     uint8_t *pps;
+     int      sps_size;
+@@ -50,6 +53,7 @@
+     PS_OUT_OF_BAND = -1,
+     PS_NONE = 0,
+     PS_IN_BAND = 1,
++    FORCE_LONG_START_CODE = 2,
+ };
+ 
+ static void count_or_copy(uint8_t **out, uint64_t *out_size,
+@@ -62,7 +66,7 @@
+          * add it manually again
+          */
+         start_code_size = 0;
+-    else if (ps == PS_IN_BAND || *out_size == 0)
++    else if (ps == PS_IN_BAND || ps == FORCE_LONG_START_CODE || *out_size == 0)
+         start_code_size = 4;
+     else
+         start_code_size = 3;
+@@ -399,7 +403,7 @@
+             if (unit_type == H264_NAL_SPS || unit_type == H264_NAL_PPS)
+                 ps = PS_IN_BAND;
+             else
+-                ps = PS_NONE;
++                ps = s->long_start_codes ? FORCE_LONG_START_CODE : PS_NONE;
+             count_or_copy(&out, &out_size, buf, nal_size, ps, j);
+             if (unit_type == H264_NAL_SLICE) {
+                 new_idr  = 1;
+@@ -462,9 +466,24 @@
+     AV_CODEC_ID_H264, AV_CODEC_ID_NONE,
+ };
+ 
++static const AVOption h264_mp4toannexb_options[] = {
++    { "long_start_codes", "Write four-byte start codes for every converted NAL unit",
++      offsetof(H264BSFContext, long_start_codes), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1,
++      AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_BSF_PARAM },
++    { NULL },
++};
++
++static const AVClass h264_mp4toannexb_class = {
++    .class_name = "h264_mp4toannexb_bsf",
++    .item_name  = av_default_item_name,
++    .option     = h264_mp4toannexb_options,
++    .version    = LIBAVUTIL_VERSION_INT,
++};
++
+ const FFBitStreamFilter ff_h264_mp4toannexb_bsf = {
+     .p.name         = "h264_mp4toannexb",
+     .p.codec_ids    = codec_ids,
++    .p.priv_class   = &h264_mp4toannexb_class,
+     .priv_data_size = sizeof(H264BSFContext),
+     .init           = h264_mp4toannexb_init,
+     .filter         = h264_mp4toannexb_filter,
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -664,7 +664,11 @@
+ };                                                                                             \
+ 
+ #if CONFIG_H264_MEDIACODEC_DECODER
+-DECLARE_MEDIACODEC_VDEC(h264, "H.264", AV_CODEC_ID_H264, "h264_mp4toannexb")
++/* Some MediaCodec implementations (including c2.goldfish.h264.decoder)
++ * stall at the first IDR after SPS/PPS when its Annex B prefix has three
++ * bytes. Request four bytes during AVCC conversion, without a second copy
++ * or a change to the generic filter default and Annex B passthrough. */
++DECLARE_MEDIACODEC_VDEC(h264, "H.264", AV_CODEC_ID_H264, "h264_mp4toannexb=long_start_codes=1")
+ #endif
+ 
+ #if CONFIG_HEVC_MEDIACODEC_DECODER

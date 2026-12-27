@@ -21,6 +21,7 @@ enum Plane {
 
 #[derive(Default)]
 pub(super) struct ToneMapCache {
+    reuse: crate::renderer::video_cache::FrameReuse,
     key: Option<Key>,
     plane: Option<Plane>,
 }
@@ -84,6 +85,14 @@ impl ToneMapCache {
         key: Key,
         draw_video: impl FnOnce() -> Result<()>,
     ) -> Result<bool> {
+        if !self.reuse.prefer_private_plane(key.token) && !main {
+            self.key = None;
+            if !matches!(self.plane, Some(Plane::Unavailable)) {
+                self.plane = None;
+            }
+            draw_video()?;
+            return Ok(false);
+        }
         self.prepare(&state.device, main.then_some(target), size);
         let hit = self.key.as_ref() == Some(&key);
         if !hit {

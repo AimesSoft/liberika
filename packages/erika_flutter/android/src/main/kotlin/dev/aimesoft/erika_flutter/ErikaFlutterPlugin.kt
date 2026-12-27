@@ -352,7 +352,7 @@ class ErikaFlutterPlugin :
 
     private fun createPlayer(arguments: Map<String, Any?>, result: MethodChannel.Result) {
         val outputMode = arguments.int("outputMode") ?: 0
-        val defaultHeadroom = if (outputMode == 2) 4f else 1f
+        val defaultHeadroom = if (outputMode == OUTPUT_MODE_EXTENDED_LINEAR) 4f else 1f
         val edrHeadroom =
             (arguments.number("edrHeadroom")?.toFloat() ?: defaultHeadroom).coerceAtLeast(1f)
         val upscaler = arguments.int("upscaler") ?: arguments.int("lumaUpscaler") ?: 0
@@ -428,6 +428,7 @@ class ErikaFlutterPlugin :
                 val host = AndroidPlayerHost(
                     createdHandle,
                     outputMode,
+                    videoAlphaMode,
                     arguments["allowBackgroundPlayback"] == true,
                     ownerThread,
                 )
@@ -580,15 +581,11 @@ class ErikaFlutterPlugin :
             result.error("ERIKA_ERROR", "Erika Android video view $viewId was not found", null)
             return
         }
-        if (view.isExtendedLinearSurface != host.requiresExtendedLinearSurface) {
+        if (!view.isCompatibleWith(host)) {
             result.error(
                 "ERIKA_ERROR",
-                "Erika Android player ${host.handle} requires " +
-                    if (host.requiresExtendedLinearSurface) {
-                        "an extended-linear SurfaceView"
-                    } else {
-                        "an SDR TextureView"
-                    },
+                "Erika Android player ${host.handle} requires surface mode ${host.surfaceMode} " +
+                    "and video alpha mode ${host.videoAlphaMode}",
                 null,
             )
             return
@@ -615,13 +612,13 @@ class ErikaFlutterPlugin :
         val host = player(arguments)
         val view = host.attachedView
             ?: videoViews.values.lastOrNull { candidate ->
-                candidate.isExtendedLinearSurface == host.requiresExtendedLinearSurface &&
+                candidate.isCompatibleWith(host) &&
                     players.values.none { it.attachedView === candidate }
             }
         if (view == null) {
             result.error(
                 "ERIKA_ERROR",
-                "Android window-overlay playback requires an Erika TextureView platform view",
+                "Android window-overlay playback requires a compatible Erika platform view",
                 null,
             )
             return
@@ -1001,7 +998,8 @@ class ErikaFlutterPlugin :
     ) {
         val isCurrentHost = players[host.handle] === host && !host.isDestroyed
         if (isCurrentHost) {
-            if (response.ok && method in RENDER_REQUEST_METHODS) {
+            val requestedMethod = if (method == "invokeJson") prepared.arguments["method"] else method
+            if (response.ok && requestedMethod in RENDER_REQUEST_METHODS) {
                 host.requestRender()
             }
             if (response.ok && method == "setPlaybackRate") {
@@ -3095,6 +3093,8 @@ class ErikaFlutterPlugin :
             "setUpscaler",
             "clearUpscalerModel",
             "setSubtitleScale",
+            "setSubtitleLayout",
+            "setSubtitleDelay",
             "setSubtitleStyle",
             "selectSubtitleMemoryFonts",
             "clearSubtitleMemoryFonts",
@@ -3128,6 +3128,8 @@ class ErikaFlutterPlugin :
             "setUpscaler",
             "clearUpscalerModel",
             "setSubtitleScale",
+            "setSubtitleLayout",
+            "setSubtitleDelay",
             "setSubtitleStyle",
             "selectSubtitleMemoryFonts",
             "clearSubtitleMemoryFonts",

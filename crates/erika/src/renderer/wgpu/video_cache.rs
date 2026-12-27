@@ -15,6 +15,7 @@ pub(super) struct VideoKey {
 
 #[derive(Default)]
 pub(super) struct ToneMapCache {
+    reuse: crate::renderer::video_cache::FrameReuse,
     pub plane: Option<VideoPlane>,
     // Do not retry a failed allocation every vsync on a memory-limited GPU.
     failed: Option<(wgpu::Extent3d, wgpu::TextureFormat)>,
@@ -33,10 +34,12 @@ impl ToneMapCache {
         &mut self,
         device: &wgpu::Device,
         pipeline: &VideoPipeline,
+        frame_token: u64,
         width: u32,
         height: u32,
         main_source: Option<&wgpu::TextureView>,
     ) {
+        let private = self.reuse.prefer_private_plane(frame_token);
         if let Some(source) = main_source {
             if self
                 .plane
@@ -52,6 +55,10 @@ impl ToneMapCache {
             return;
         }
 
+        if !private {
+            self.plane = None;
+            return;
+        }
         let size = wgpu::Extent3d {
             width,
             height,
@@ -68,56 +75,77 @@ impl ToneMapCache {
         if self.failed == Some((size, pipeline.format)) {
             return;
         }
-        let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("erika-wgpu-tone-mapped-video"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: pipeline.format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        if let Some(error) = pollster::block_on(oom.pop()) {
-            self.failed = Some((size, pipeline.format));
-            crate::trace::diagnostic(
-                serde_json::json!({
-                    "event": "video_tonemap_cache",
-                    "renderer": "wgpu",
-                    "stage": "allocation_failed",
-                    "width": width, "height": height,
-                    "reason": error.to_string(),
-                    "fallback": "direct_draw",
-                })
-                .to_string(),
-            );
-            return;
+        match Self::allocate(device, pipeline, size) {
+            Ok(plane) => {
+                self.failed = None;
+                self.plane = Some(plane);
+            }
+            Err(error) => {
+                self.failed = Some((size, pipeline.format));
+                crate::trace::diagnostic(
+                    serde_json::json!({
+                        "event": "video_tonemap_cache",
+                        "renderer": "wgpu",
+                        "stage": "allocation_failed",
+                        "width": width, "height": height,
+                        "reason": error.to_string(),
+                        "fallback": "direct_draw",
+                    })
+                    .to_string(),
+                );
+            }
         }
-        self.failed = None;
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let blit = pipeline.blit.get_or_init(|| {
-            super::create_video_pipeline(
-                device,
-                &pipeline.shader,
-                pipeline.format,
-                None,
-                "erika_cached_video_fragment",
-            )
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("erika-wgpu-cached-video"),
-            layout: &blit.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&view),
-            }],
-        });
-        self.plane = Some(VideoPlane {
-            key: None,
-            view,
-            blit: Some((blit.clone(), bind_group)),
-        });
+    }
+
+    fn allocate(
+        device: &wgpu::Device,
+        pipeline: &VideoPipeline,
+        size: wgpu::Extent3d,
+    ) -> Result<VideoPlane, wgpu::Error> {
+        let texture = super::try_device_operation(device, || {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("erika-wgpu-tone-mapped-video"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: pipeline.format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        })?;
+        // Do not retain an invalid pipeline or query its bind group layout.
+        let blit = if let Some(blit) = pipeline.blit.get() {
+            blit
+        } else {
+            let created = super::try_device_operation(device, || {
+                super::create_video_pipeline(
+                    device,
+                    &pipeline.shader,
+                    pipeline.format,
+                    None,
+                    "erika_cached_video_fragment",
+                )
+            })?;
+            pipeline.blit.get_or_init(|| created)
+        };
+        super::try_device_operation(device, || {
+            let view = texture.create_view(&Default::default());
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("erika-wgpu-cached-video"),
+                layout: &blit.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                }],
+            });
+            VideoPlane {
+                key: None,
+                view,
+                blit: Some((blit.clone(), bind_group)),
+            }
+        })
     }
 }
 

@@ -1,5 +1,5 @@
 /* SoundTouch tempo (pitch-preserving rate) bridge for the browser worker.
- * Mirrors the native AudioTempoProcessor settings in crates/erika/src/audio.rs
+ * Mirrors the native AudioTempoProcessor settings in crates/erika/src/audio/tempo.rs
  * (quickseek off, automatic sequence/seek window, 8 ms overlap). Samples are
  * interleaved float32; the processor is streaming: put() audio in, receive()
  * stretched audio out, flush() at end of stream, destroy() on seek/track/rate

@@ -34,6 +34,7 @@
 | トピック | 中文 | English | 日本語 |
 |---|---|---|---|
 | アーキテクチャ | [架构总览](architecture.zh.md) | [Architecture](architecture.md) | [アーキテクチャ](architecture.ja.md) |
+| 映像出力と字幕配置 | [输出、色调映射与字幕](rendering.zh.md) | [Rendering guide](rendering.md) | [レンダリングガイド](rendering.ja.md) |
 | 弾幕 | [弹幕架构](danmaku_architecture.md) | [Danmaku](danmaku_architecture.en.md) | [弾幕](danmaku_architecture.ja.md) |
 | Dolby Vision / HDR 色処理 | [HDR 映射](dolby-vision.zh.md) | [HDR mapping](dolby-vision.md) | [HDR マッピング](dolby-vision.ja.md) |
 | WSL D3D12 GPU フレームコピー（実験的） | [GPU 帧复制](wsl-gpu-copy.zh.md) | [GPU-copy bridge](wsl-gpu-copy.md) | [GPU コピー](wsl-gpu-copy.ja.md) |
@@ -52,6 +53,8 @@
 [investigations/](investigations/README.ja.md) には、トラブル調査、性能実験、特定環境での
 検証を、日付とコードの基準を明記して保存しています。実装の根拠を追跡するための記録であり、
 現在のインストール、API、リリース手順は上記ガイドを参照してください。
+
+- [2026-12-25 · 再生と描画の検証](investigations/2026-12-25-playback-performance.ja.md)
 
 ## ドキュメントの保守
 

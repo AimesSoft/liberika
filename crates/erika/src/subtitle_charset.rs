@@ -5,6 +5,8 @@
 //! otherwise decode to mojibake. This module sniffs the raw bytes before they
 //! reach the demuxer and rewrites legacy encodings to UTF-8 in memory.
 
+use std::borrow::Cow;
+
 use chardetng::EncodingDetector;
 
 use crate::source::{ByteRange, MediaSource, Result};
@@ -138,18 +140,14 @@ impl MediaSource for TranscodedMemorySource {
     }
 
     fn read_range(&mut self, range: ByteRange) -> Result<Vec<u8>> {
-        let total = self.bytes.len() as u64;
-        if range.start >= total {
-            // An empty read reports EOF through `CustomAvio`, matching the
-            // past-the-end behavior of `LocalFileSource`.
-            return Ok(Vec::new());
-        }
-        let start = range.start as usize;
-        let end = match range.length {
-            Some(length) => range.start.saturating_add(length).min(total) as usize,
-            None => self.bytes.len(),
-        };
-        Ok(self.bytes[start..end].to_vec())
+        let limit = range.length.unwrap_or(u64::MAX).min(usize::MAX as u64) as usize;
+        self.read_chunk(range.start, limit).map(Cow::into_owned)
+    }
+
+    fn read_chunk(&mut self, start: u64, limit: usize) -> Result<Cow<'_, [u8]>> {
+        let start = start.min(self.bytes.len() as u64) as usize;
+        let tail = &self.bytes[start..];
+        Ok(Cow::Borrowed(&tail[..limit.min(tail.len())]))
     }
 }
 

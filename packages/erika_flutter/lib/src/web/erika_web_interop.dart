@@ -28,6 +28,7 @@ extension type _JsPlayer._(JSObject _) implements web.EventTarget {
   external JSPromise<JSAny?> selectSubtitle(int? id);
   external JSPromise<JSAny?> addSubtitle(String text);
   external JSPromise<JSAny?> setSubtitleDelay(double seconds);
+  external JSPromise<JSAny?> setSubtitleLayout(String layout);
   external JSPromise<JSAny?> configureSubtitles(JSObject options);
   external JSPromise<JSNumber> addDanmaku(String text);
   external JSPromise<JSAny?> clearDanmaku();
@@ -314,6 +315,10 @@ final class _JsPlayerHandle implements ErikaWebPlayerHandle {
   @override
   Future<void> setSubtitleDelay(double seconds) =>
       _guard(_player.setSubtitleDelay(seconds).toDart);
+
+  @override
+  Future<void> setSubtitleLayout(String layout) =>
+      _guard(_player.setSubtitleLayout(layout).toDart);
 
   @override
   Future<void> configureSubtitles({double? scale}) => _guard(

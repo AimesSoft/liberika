@@ -35,6 +35,7 @@ and prebuilt availability: [中文](platform_matrix.zh.md) · [English](platform
 | Topic | 中文 | English | 日本語 |
 |---|---|---|---|
 | Architecture | [架构总览](architecture.zh.md) | [Architecture](architecture.md) | [アーキテクチャ](architecture.ja.md) |
+| Video output and subtitle layout | [输出、色调映射与字幕](rendering.zh.md) | [Rendering guide](rendering.md) | [レンダリングガイド](rendering.ja.md) |
 | Danmaku | [弹幕架构](danmaku_architecture.md) | [Danmaku](danmaku_architecture.en.md) | [弾幕](danmaku_architecture.ja.md) |
 | Dolby Vision / HDR color processing | [HDR 映射](dolby-vision.zh.md) | [HDR mapping](dolby-vision.md) | [HDR マッピング](dolby-vision.ja.md) |
 | WSL D3D12 GPU frame copying (experimental) | [GPU 帧复制](wsl-gpu-copy.zh.md) | [GPU-copy bridge](wsl-gpu-copy.md) | [GPU コピー](wsl-gpu-copy.ja.md) |
@@ -54,6 +55,8 @@ and prebuilt availability: [中文](platform_matrix.zh.md) · [English](platform
 experiments and environment-specific validation, with their dates and code
 baselines. These records explain the evidence behind implementation decisions;
 use the guides above for current installation, API and release procedures.
+
+- [2026-12-25 · Playback and rendering validation](investigations/2026-12-25-playback-performance.en.md)
 
 ## Maintaining documentation
 

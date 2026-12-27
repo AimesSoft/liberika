@@ -23,7 +23,7 @@ impl Fixture {
             "danmaku GPU: {:?}, target={format:?}",
             renderer.adapter.get_info()
         );
-        renderer.ensure_overlay_pipeline(format);
+        renderer.ensure_overlay_pipeline(format).unwrap();
         let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("danmaku-test-target"),
             size: wgpu::Extent3d {
@@ -59,7 +59,7 @@ impl Fixture {
         }
     }
 
-    fn render(&mut self, plan: &DanmakuRenderPlan, background: [f32; 4]) -> Vec<[f32; 4]> {
+    fn encode(&mut self, plan: &DanmakuRenderPlan, background: [f32; 4]) -> wgpu::CommandEncoder {
         let draws = self
             .renderer
             .prepare_danmaku_draws(plan, self.output)
@@ -99,6 +99,11 @@ impl Fixture {
             });
             self.renderer.encode_danmaku_draws(&mut pass, &draws);
         }
+        encoder
+    }
+
+    fn render(&mut self, plan: &DanmakuRenderPlan, background: [f32; 4]) -> Vec<[f32; 4]> {
+        let mut encoder = self.encode(plan, background);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.target,
@@ -206,16 +211,21 @@ fn wgpu_danmaku_gpu_reads_glyph_ranges_across_data_texture_rows() {
         let mut fixture = Fixture::new(format);
         let mut p = plan(1, 0.5, [1.0; 3]);
         let visible = p.items[0].clone();
-        let row_glyphs = fixture.renderer.device.limits().max_texture_dimension_2d as usize / 6;
+        // Exceed one device row and force an odd count so the second
+        // balanced row ends with one unused record.
+        let row_limit = fixture.renderer.device.limits().max_texture_dimension_2d as usize / 6;
+        let count = (row_limit + 1) | 1;
+        let row_glyphs = count.div_ceil(2);
         let mut hidden = visible.clone();
         hidden.item_id = 0;
         hidden.rect[0] = -100.0;
-        p.items = vec![hidden; row_glyphs - 1];
+        p.items = vec![hidden.clone(); row_glyphs - 1];
         p.items.push(visible.clone());
         let mut front = visible;
         front.item_id = 2;
         front.color_rgba = [1.0, 0.0, 0.0, 0.5];
         p.items.push(front);
+        p.items.resize(count, hidden);
         let pixels = fixture.render(&p, [0.0, 0.0, 0.0, 1.0]);
         let pixel = pixels[7 * 32 + 7];
         for (a, e) in pixel.into_iter().zip([0.75, 0.25, 0.25, 1.0]) {
@@ -232,7 +242,7 @@ fn wgpu_danmaku_gpu_reads_glyph_ranges_across_data_texture_rows() {
                 >= 2
         );
         // Now the same strip's glyph loop crosses the row boundary.
-        p.items.last_mut().unwrap().item_id = 1;
+        p.items[row_glyphs].item_id = 1;
         let pixel = fixture.render(&p, [0.0, 0.0, 0.0, 1.0])[7 * 32 + 7];
         for (a, e) in pixel.into_iter().zip([0.5, 0.0, 0.0, 1.0]) {
             assert!((a - e).abs() < 2.0 / 255.0, "{pixel:?}");
@@ -306,5 +316,142 @@ fn wgpu_danmaku_gpu_incremental_mask_upload_changes_pixels_without_reallocation(
             .unwrap()
             .fill_texture,
         texture
+    );
+}
+
+#[test]
+fn instanced_emoji_updates_opacity_and_replaces_reused_track_versions() {
+    let mut fixture = Fixture::new(wgpu::TextureFormat::Rgba8Unorm);
+    let mut p =
+        DanmakuRenderPlan::empty(std::time::Duration::ZERO, 1, DanmakuViewport::new(32, 24));
+    let atlas = |rgba| {
+        std::sync::Arc::new(DanmakuColorAtlas {
+            width: 1,
+            height: 1,
+            rgba,
+            version: 7,
+        })
+    };
+    p.color_atlas = Some(atlas(vec![255, 0, 0, 255]));
+    for x in [2., 16.] {
+        p.color_glyphs.push(DanmakuColorGlyph {
+            rect: [x, 4., 8., 8.],
+            tex_rect: [0., 0., 1., 1.],
+            opacity: 1.,
+        });
+    }
+    let first = fixture.render(&p, [0.; 4]);
+    assert_eq!(first[6 * 32 + 6], [1., 0., 0., 1.]);
+    assert_eq!(first[6 * 32 + 18], first[6 * 32 + 6]);
+    let resources = fixture.renderer.resource_stats();
+    assert_eq!(resources.danmaku_atlas_bytes, 4);
+    assert_eq!(resources.danmaku_vertex_buffer_bytes, 128);
+    p.color_glyphs.remove(0);
+    p.color_glyphs[0].opacity = 0.5;
+    let moved = fixture.render(&p, [0.; 4]);
+    assert_eq!(moved[6 * 32 + 6], [0.; 4]);
+    assert!((moved[6 * 32 + 18][0] - 0.5).abs() < 1. / 255.);
+    p.color_glyphs[0].opacity = 1.;
+    p.color_atlas = Some(atlas(vec![0, 0, 255, 255]));
+    let changed = fixture.render(&p, [0.; 4]);
+    assert_eq!(changed[6 * 32 + 18], [0., 0., 1., 1.]);
+    fixture.renderer.clear_current_frame().unwrap();
+    assert_eq!(fixture.renderer.resource_stats().danmaku_atlas_bytes, 0);
+}
+
+#[test]
+#[ignore = "dense 4K wgpu danmaku upload, offscreen draw and GPU completion"]
+fn bench_danmaku_gpu() {
+    for (name, format) in [
+        ("sdr", wgpu::TextureFormat::Rgba8Unorm),
+        ("linear", wgpu::TextureFormat::Rgba16Float),
+    ] {
+        measure_gpu(name, format, 240, 14, [3470, 2096], [31, 0]);
+    }
+}
+
+#[test]
+#[ignore = "mode 7 vertical and oblique text, same 4K surface and glyph count"]
+fn bench_danmaku_rotated() {
+    for (name, step) in [("down", [0, 31]), ("up", [0, -31]), ("oblique", [12, 29])] {
+        measure_gpu(
+            name,
+            wgpu::TextureFormat::Rgba8Unorm,
+            60,
+            56,
+            [3100, 360],
+            step,
+        );
+    }
+}
+
+fn measure_gpu(
+    name: &str,
+    format: wgpu::TextureFormat,
+    comments: u64,
+    length: i32,
+    area: [u64; 2],
+    step: [i32; 2],
+) {
+    use std::time::Instant;
+    let mut fixture = Fixture::new(format);
+    fixture.target = fixture
+        .renderer
+        .device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("danmaku-benchmark"),
+            size: wgpu::Extent3d {
+                width: 3840,
+                height: 2160,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+    let mut p = plan(2, 0.7, [1.0, 0.8, 0.3]);
+    p.viewport = DanmakuViewport::new(3840, 2160);
+    let mut glyph = p.items.remove(0);
+    for id in 1..=comments {
+        glyph.item_id = id;
+        let x = (id * 421 % area[0]) as f32;
+        let y = (id * 97 % area[1]) as f32;
+        let y = y + ((length - 1) * -step[1]).max(0) as f32;
+        for i in 0..length {
+            glyph.rect = [
+                x + (i * step[0]) as f32,
+                y + (i * step[1]) as f32,
+                40.0,
+                48.0,
+            ];
+            p.items.push(glyph.clone());
+        }
+    }
+    let mut samples = Vec::new();
+    for frame in 0..120 {
+        for item in &mut p.items {
+            item.rect[0] -= 0.5;
+        }
+        let start = Instant::now();
+        let encoder = fixture.encode(&p, [0.0, 0.0, 0.0, 1.0]);
+        fixture.renderer.queue.submit([encoder.finish()]);
+        fixture
+            .renderer
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        if frame >= 20 {
+            samples.push(start.elapsed());
+        }
+    }
+    samples.sort_unstable();
+    eprintln!(
+        "danmaku_gpu {name} median {:?} p95 {:?}, {} glyphs",
+        samples[50],
+        samples[95],
+        p.items.len()
     );
 }

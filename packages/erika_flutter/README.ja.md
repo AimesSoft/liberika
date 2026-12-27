@@ -56,6 +56,8 @@ await player.loadDanmakuFile('https://example.com/ep1.xml');
 await player.sendDanmaku('Hello');
 ```
 
+字幕は既定で映像領域を基準にします。`await player.setSubtitleLayout(ErikaSubtitleLayout.output)` で黒帯を含む出力全体を使用できます。ASS の位置を映像基準に戻すには `ErikaSubtitleLayout.picture` を指定します。実行環境がこのコマンドをサポートしていない場合は `false` を返します。
+
 埋め込みの ASS 字幕（添付フォントを含む）はエンジンが描画します。
 
 ## ネットワークメディア
@@ -86,8 +88,7 @@ final bytes = await player.screenshot(
 
 ## HDR
 
-Apple プラットフォームでは SDR と EDR が自動で切り替わります。モードを指定するには
-`outputMode`（`ErikaOutputMode.sdr`、`appleEdr`、Android では `extendedLinear`）を渡します。
+Android の既定値は SDR です。不透明な映像で `ErikaOutputMode.auto` を指定すると直接合成する `SurfaceView` を使います。ディスプレイ、Vulkan スワップチェーン、ウィンドウが BT.2020/PQ に対応していれば、HDR 映像で HDR10 を選択できます。SDR 映像は SDR を維持します。FP16 scRGB は `ErikaOutputMode.extendedLinear` で指定します。Apple では SDR と EDR の自動切り替えに対応します。
 
 ```dart
 final player = ErikaPlayer(

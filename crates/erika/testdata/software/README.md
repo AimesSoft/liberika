@@ -55,3 +55,17 @@ ffmpeg -f lavfi -i 'color=c=gray:s=64x64:r=1,format=yuv420p10le,setparams=color_
   -svtav1-params 'lp=1:color-primaries=9:transfer-characteristics=16:matrix-coefficients=9:mastering-display=G(0.170,0.797)B(0.131,0.046)R(0.708,0.292)WP(0.3127,0.3290)L(0.50,0.0001)' \
   -f ivf av1-subnit.ivf
 ```
+
+`hevc-422-10bit.hevc` contains two original lossless 64×48 HEVC 4:2:2
+frames under MPL-2.0. Both carry limited-range BT.2020 PQ. The test checks
+each output P010 luma sample against the input formula and verifies that
+the second frame updates the visible ramp. Generated with FFmpeg 7.1.1 and
+libx265. The tests use the bundled decoder and need no external tools.
+
+```sh
+ffmpeg -loglevel error -nostdin -f lavfi \
+ -i 'nullsrc=size=64x48:rate=1:duration=2,format=yuv422p10le,geq=lum=64+X+4*Y+256*N:cb=512:cr=512' \
+ -map_metadata -1 -fflags +bitexact -flags:v +bitexact -threads:v 1 \
+ -c:v libx265 -preset ultrafast -color_primaries bt2020 -colorspace bt2020nc -color_trc smpte2084 -color_range tv \
+ -x265-params 'lossless=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:no-info=1:pools=none:frame-threads=1:log-level=error' -f hevc -y hevc-422-10bit.hevc
+```

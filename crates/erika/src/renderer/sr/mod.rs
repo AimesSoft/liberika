@@ -3,7 +3,7 @@
 //! [`model`] defines the backend-neutral network graph, [`catalog`] maps
 //! [`LumaUpscalerMode`](crate::renderer::pipeline::LumaUpscalerMode) values to
 //! bundled models, [`mpv`] imports mpv hook shaders (Anime4K, FSRCNNX),
-//! [`fold`] applies exact algebraic layer fusion, and [`reference`] is the CPU
+//! [`fold`] applies exact algebraic layer fusion, and [`mod@reference`] is the CPU
 //! oracle the GPU kernels are tested against.
 
 pub mod artcnn;

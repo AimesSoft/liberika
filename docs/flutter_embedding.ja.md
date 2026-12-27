@@ -45,19 +45,11 @@ macOS で `blendMode` が `srcOver` 以外の場合、widget は native platform
 
 ## Android Surface Strategies
 
-Android では 2 つの video widget が同じ native-view selector を使います。SDR は実体のある
-`TextureView` を使い、検証済みです。wgpu は Vulkan を優先し、bounded GLES fallback も
-備えます。
-`ErikaOutputMode.extendedLinear` を要求すると、FP16 scRGB を Flutter の texture-layer
-compositor に通さないよう、`PlatformViewLink` と Hybrid Composition で `SurfaceView` を
-作ります。surface は `Choreographer` で駆動し、lifecycle、resize、audio focus、output
-fallback は plugin が管理します。
+Android の既定値は SDR です。不透明な映像で `ErikaOutputMode.auto` を指定すると直接合成する `SurfaceView` を使います。ディスプレイ、Vulkan スワップチェーン、ウィンドウが BT.2020/PQ に対応していれば、HDR 映像で HDR10 を選択できます。SDR 映像は SDR を維持します。FP16 scRGB は `ErikaOutputMode.extendedLinear` で指定します。Apple では SDR と EDR の自動切り替えに対応します。
 
-FP16 extended-linear scRGB は `Rgba16Float` negotiation と
-`ADATASPACE_SCRGB_LINEAR` verification まで実装済みですが、active path はまだ実機検証済み
-とは claim しません。最終 acceptance には API 35 HDR device が必要です。HDR 非対応 display、
-GLES、`TextureView`、FP16 不在、dataspace verification failure では SDR playback を継続し、
-query 可能な fallback reason と明示的な log を提供します。
+両方の動画ウィジェットで Android ビューの選択方法は共通です。直接合成には `PlatformViewLink` と Hybrid Composition を使い、ディスプレイの対応状況が変わると再接続します。アルファ付きの `Auto` は透明な `TextureView` を使い、HDR 入力時に SDR へのフォールバックコード 11 を返します。初回表示後と回転後に `getOutputStatus()` を確認してください。HDR10 と scRGB の実機確認は[レンダリングガイド](rendering.ja.md)を参照してください。
+
+字幕は既定で映像領域を基準にします。`await player.setSubtitleLayout(ErikaSubtitleLayout.output)` で黒帯を含む出力全体を使用できます。ASS の位置を映像基準に戻すには `ErikaSubtitleLayout.picture` を指定します。実行環境がこのコマンドをサポートしていない場合は `false` を返します。
 
 ## HarmonyOS Surface Strategies
 
@@ -165,7 +157,7 @@ Apple HDR path は native Metal、Windows は native Direct3D 11 renderer（D3D1
 zero-copy decode、HDR10 output）を使います。Android では wgpu が実 renderer です。Vulkan は
 MediaCodec Surface frame を AHardwareBuffer 経由で import し、software frame には明示的な
 CPU upload fallback があります。video、subtitle、danmaku、capture、ArtCNN compute はこの
-path を共有します。Vulkan は FP16 extended-linear scRGB を negotiate でき、GLES または
+path を共有します。Vulkan は HDR10 または FP16 extended-linear scRGB を選択でき、GLES または
 capability negotiation failure は明示的に SDR へ fallback します。Android SDR は検証済み、
 API 35 HDR device の active-path acceptance は未完了です。Linux は実験的な X11/Wayland と Flutter 接続を提供します。
 

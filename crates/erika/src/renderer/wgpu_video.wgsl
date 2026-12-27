@@ -19,8 +19,8 @@ struct VideoUniforms {
     tone_map_coeffs: vec4<f32>,
     gamut_lut_enabled: u32,
     _gamut_primaries: u32,
-    _gamut_reserved0: u32,
-    _gamut_reserved1: u32,
+    target_black_pq: f32,
+    target_peak_pq: f32,
     dovi_flags: vec4<f32>,
     dovi_pivots: array<vec4<f32>, 6>,
     dovi_bounds: array<vec4<f32>, 3>,
@@ -177,9 +177,10 @@ fn tone_map_curve_pq(x_in: f32, param: f32) -> f32 {
     let src_avg = uniforms.tone_map_extra.y;
     let dst_black = uniforms.tone_map_extra.z;
     let in_min = 0.0;
-    let in_max = max(pq_code(src_peak), 0.000001);
-    let out_min = pq_code(dst_black);
-    let out_max = max(pq_code(dst_peak), 0.000001);
+    // Per-frame endpoints are prepared once by shader_uniforms().
+    let in_max = uniforms.tone_map_extra.w;
+    let out_min = uniforms.target_black_pq;
+    let out_max = uniforms.target_peak_pq;
     let out_range = max(out_max - out_min, 0.000001);
     let x = clamp(x_in, in_min, in_max);
     if (uniforms.tone_map == 0u) {
@@ -325,10 +326,13 @@ fn tone_map_nits(nits: vec3<f32>) -> vec3<f32> {
         && (uniforms._gamut_primaries >> 8u) == (uniforms._gamut_primaries & 255u)) {
         return clamp(nits, vec3<f32>(0.0), vec3<f32>(10000.0));
     }
+    return gamut_from_ipt(mapped_ipt(nits));
+}
+
+fn mapped_ipt(nits: vec3<f32>) -> vec3<f32> {
     // libplacebo tone map: RGB in source primaries (absolute nits) to
     // HPE-LMS, PQ-encode, IPT, map the intensity axis and apply the
-    // hue-preserving chroma rule, optionally sample the gamut LUT,
-    // then decode back to RGB in the target primaries (rows 6-8).
+    // hue-preserving chroma rule. Leave gamut mapping to gamut_from_ipt.
     let rgb = max(nits, vec3<f32>(0.0));
     let lms = vec3<f32>(
         dot(uniforms.ipt_matrix_rows[0].xyz, rgb),
@@ -348,14 +352,17 @@ fn tone_map_nits(nits: vec3<f32>) -> vec3<f32> {
     let hull = vec2<f32>(i_orig, ipt.x);
     let hull_c = ((hull - vec2<f32>(6.0)) * hull + vec2<f32>(9.0)) * hull;
     let ratio = min(i_orig / max(ipt.x, 0.000001), hull_c.y / max(hull_c.x, 0.000001));
-    ipt = vec3<f32>(ipt.x, ipt.y * ratio, ipt.z * ratio);
+    return vec3<f32>(ipt.x, ipt.y * ratio, ipt.z * ratio);
+}
 
+fn gamut_from_ipt(signal: vec3<f32>) -> vec3<f32> {
+    var ipt = signal;
     if (uniforms.gamut_lut_enabled != 0u) {
         // I axis spans the target's [black, peak] in PQ codes, matching
         // libplacebo's gamut.min_luma/max_luma (tone_map_extra.z is the
         // target black in nits, the same value the LUT was generated for).
-        let lut_min = pq_code(uniforms.tone_map_extra.z);
-        let lut_max = max(pq_code(target_peak_nits()), 0.000001);
+        let lut_min = uniforms.target_black_pq;
+        let lut_max = uniforms.target_peak_pq;
         let lut_range = max(lut_max - lut_min, 0.000001);
         let pos = vec3<f32>(
             clamp((ipt.x - lut_min) / lut_range, 0.0, 1.0),
@@ -368,7 +375,7 @@ fn tone_map_nits(nits: vec3<f32>) -> vec3<f32> {
             pos.y * (31.0 / 32.0) + 0.5 / 32.0,
             pos.z * (255.0 / 256.0) + 0.5 / 256.0
         );
-        let sampled = textureSample(gamut_lut, video_sampler, idx).xyz;
+        let sampled = textureSampleLevel(gamut_lut, video_sampler, idx, 0.0).xyz;
         ipt = vec3<f32>(sampled.x, sampled.y - 0.5, sampled.z - 0.5);
     }
     let lmspq_out = vec3<f32>(
@@ -618,8 +625,11 @@ fn p010_texel(plane: texture_2d<f32>, coord: vec2<i32>, size: vec2<i32>, byte_pl
         return texel.rg;
     }
     // RG8 carries Y's low/high bytes; RGBA8 carries U low/high, V low/high.
-    // The second component is unused when sampling a luma plane.
-    return (texel.rb + 256.0 * texel.ga) / 257.0;
+    // Recover the exact integer before normalizing like R16Unorm. Directly
+    // blending the normalized bytes can leave a one-ulp bias that becomes
+    // visible near black after PQ decoding and gamut mapping.
+    let word = round((texel.rb + 256.0 * texel.ga) * 255.0);
+    return word * (1.0 / 65535.0);
 }
 
 fn sample_p010(plane: texture_2d<f32>, tex_coord: vec2<f32>, byte_planes: bool) -> vec2<f32> {
@@ -657,17 +667,67 @@ fn erika_video_vertex(@builtin(vertex_index) vertex_id: u32) -> VertexOut {
     );
 }
 
+fn has_dovi_reshaping() -> bool {
+    let mode = uniforms.input_mode & 255u;
+    return uniforms.dovi_flags.x != 0.0 && (mode == 0u || mode == 2u || mode == 4u);
+}
+
+fn ycbcr_to_rgb(y_sample: f32, cbcr_sample: vec2<f32>) -> vec3<f32> {
+    var rgb: vec3<f32>;
+    let expanded = expand_ycbcr_range(y_sample, cbcr_sample);
+    let y = expanded.y;
+    let cbcr = expanded.cbcr;
+
+    let kr = uniforms.luma_coefficients.x;
+    let kg = max(uniforms.luma_coefficients.y, 0.000001);
+    let kb = uniforms.luma_coefficients.z;
+    rgb.r = y + 2.0 * (1.0 - kr) * cbcr.y;
+    rgb.b = y + 2.0 * (1.0 - kb) * cbcr.x;
+    rgb.g = (y - kr * rgb.r - kb * rgb.b) / kg;
+    return rgb;
+}
+
+// Opaque 8-bit SDR without a gamut or luminance change. Keeping this a
+// separate entry point lets software and mobile compilers remove all HDR,
+// RPU and P010 code. See VideoPipeline::direct_sdr for the eligibility test.
 @fragment
-fn erika_video_fragment(in: VertexOut) -> @location(0) vec4<f32> {
+fn erika_direct_sdr_fragment(in: VertexOut) -> @location(0) vec4<f32> {
+    var rgb = textureSample(luma_texture, video_sampler, in.tex_coord).rgb;
+    if (uniforms.input_mode == 0u) {
+        let uv = textureSample(chroma_texture, video_sampler, in.tex_coord).rg;
+        rgb = ycbcr_to_rgb(rgb.r, uv);
+    }
+    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (uniforms.source_transfer != uniforms.target_transfer) {
+        let gamma = select(2.4 / 2.2, 2.2 / 2.4, uniforms.source_transfer == 1u);
+        rgb = pow(rgb, vec3<f32>(gamma));
+    }
+    return vec4<f32>(rgb, 1.0);
+}
+
+// Sampling, SR, RPU reshaping and alpha always run at pixel resolution.
+fn video_signal(in: VertexOut) -> vec4<f32> {
     let input_mode = uniforms.input_mode & 255u;
     let packed_alpha = (uniforms.input_mode & 256u) != 0u;
     var color_coord = in.tex_coord;
+    var chroma_coord = in.tex_coord;
+    var alpha_coord = in.tex_coord;
     if (packed_alpha) {
-        color_coord.x *= 0.5;
+        // The two halves share a texture. Clamp each plane to its last
+        // color / first alpha texel center so filtering cannot cross the seam.
+        let y_half_texel = 0.5 / f32(textureDimensions(luma_texture, 0).x);
+        let uv_half_texel = 0.5 / f32(textureDimensions(chroma_texture, 0).x);
+        color_coord.x = min(in.tex_coord.x * 0.5, 0.5 - y_half_texel);
+        chroma_coord.x = min(in.tex_coord.x * 0.5, 0.5 - uv_half_texel);
+        alpha_coord.x = max(0.5 + in.tex_coord.x * 0.5, 0.5 + y_half_texel);
     }
-    let alpha_coord = vec2<f32>(0.5 + in.tex_coord.x * 0.5, in.tex_coord.y);
     let p010_bytes = (uniforms.input_mode & 512u) != 0u;
     let y_texel = textureSample(luma_texture, video_sampler, color_coord);
+    // Android hardware import and Vulkan RGB frames already have all
+    // three channels here. Avoid touching the chroma and P010 samplers.
+    if (input_mode == 1u && !packed_alpha) {
+        return vec4<f32>(y_texel.rgb, 1.0);
+    }
     var y_sample = y_texel.r;
     if (uniforms.is_p010 != 0u && input_mode == 0u) {
         y_sample = sample_p010(luma_texture, color_coord, p010_bytes).x;
@@ -675,15 +735,13 @@ fn erika_video_fragment(in: VertexOut) -> @location(0) vec4<f32> {
     if (input_mode == 2u) {
         y_sample = sample_packed_luma(color_coord);
     }
-    let uv_texel = textureSample(chroma_texture, video_sampler, color_coord);
+    let uv_texel = textureSample(chroma_texture, video_sampler, chroma_coord);
     var cbcr_sample = uv_texel.rg;
     if (uniforms.is_p010 != 0u) {
-        cbcr_sample = sample_p010(chroma_texture, color_coord, p010_bytes);
+        cbcr_sample = sample_p010(chroma_texture, chroma_coord, p010_bytes);
     }
     var rgb: vec3<f32>;
-    let dovi_enabled = uniforms.dovi_flags.x != 0.0;
-    let dovi_ycbcr_input = dovi_enabled && (input_mode == 0u || input_mode == 2u || input_mode == 4u);
-    if (dovi_ycbcr_input) {
+    if (has_dovi_reshaping()) {
         // The base layer carries the raw 12-bit DV signal (10-bit container,
         // full range); range expansion and the YCbCr matrix are replaced by
         // the RPU reshaping + ycc_to_rgb path.
@@ -693,9 +751,9 @@ fn erika_video_fragment(in: VertexOut) -> @location(0) vec4<f32> {
         }
         rgb = dovi_signal_to_pq_rgb(sig);
     } else if (input_mode == 1u) {
-        rgb = textureSample(luma_texture, video_sampler, color_coord).rgb;
+        rgb = y_texel.rgb;
     } else if (input_mode == 3u || input_mode == 5u) {
-        let original_rgb = textureSample(chroma_texture, video_sampler, color_coord).rgb;
+        let original_rgb = uv_texel.rgb;
         let original_luma = dot(uniforms.luma_coefficients.xyz, original_rgb);
         var enhanced_luma = y_texel.r;
         if (input_mode == 3u) {
@@ -703,26 +761,8 @@ fn erika_video_fragment(in: VertexOut) -> @location(0) vec4<f32> {
         }
         rgb = original_rgb + vec3<f32>(enhanced_luma - original_luma);
     } else {
-        let expanded = expand_ycbcr_range(y_sample, cbcr_sample);
-        let y = expanded.y;
-        let cbcr = expanded.cbcr;
-
-        let kr = uniforms.luma_coefficients.x;
-        let kg = max(uniforms.luma_coefficients.y, 0.000001);
-        let kb = uniforms.luma_coefficients.z;
-        rgb.r = y + 2.0 * (1.0 - kr) * cbcr.y;
-        rgb.b = y + 2.0 * (1.0 - kb) * cbcr.x;
-        rgb.g = (y - kr * rgb.r - kb * rgb.b) / kg;
+        rgb = ycbcr_to_rgb(y_sample, cbcr_sample);
     }
-    rgb = transfer_to_source_reference_linear(rgb);
-    if (dovi_ycbcr_input) {
-        rgb = dovi_lms_to_rgb(rgb);
-    }
-    rgb = source_reference_to_nits(rgb);
-    rgb = tone_map_nits(rgb);
-    rgb = target_nits_to_reference_linear(rgb);
-    rgb = gamut_compress(rgb);
-    rgb = target_reference_linear_to_output(rgb);
     var alpha = 1.0;
     if (packed_alpha) {
         let alpha_texel = textureSample(luma_texture, video_sampler, alpha_coord);
@@ -736,7 +776,35 @@ fn erika_video_fragment(in: VertexOut) -> @location(0) vec4<f32> {
             alpha = clamp(expand_ycbcr_range(alpha_sample, vec2<f32>(0.5)).y, 0.0, 1.0);
         }
     }
-    return final_output(rgb, alpha);
+    return vec4<f32>(rgb, alpha);
+}
+
+// This is also the function evaluated at each point of the 3D color table.
+fn signal_to_nits(signal: vec3<f32>) -> vec3<f32> {
+    var rgb = transfer_to_source_reference_linear(signal);
+    if (has_dovi_reshaping()) {
+        rgb = dovi_lms_to_rgb(rgb);
+    }
+    return source_reference_to_nits(rgb);
+}
+
+fn output_color(mapped_nits: vec3<f32>) -> vec3<f32> {
+    var rgb = target_nits_to_reference_linear(mapped_nits);
+    rgb = gamut_compress(rgb);
+    return target_reference_linear_to_output(rgb);
+}
+
+@fragment
+fn erika_video_fragment(in: VertexOut) -> @location(0) vec4<f32> {
+    let signal = video_signal(in);
+    // Already PQ in the display primaries. Preserve the decoded codes and
+    // skip the EOTF/matrix/OETF round trip for direct HDR10 presentation.
+    if (uniforms.target_transfer == 3u && uniforms.source_transfer == 3u
+        && uniforms.scene_linear == 0u && !has_dovi_reshaping()
+        && (uniforms._gamut_primaries >> 8u) == (uniforms._gamut_primaries & 255u)) {
+        return final_output(signal.rgb, signal.a);
+    }
+    return final_output(output_color(tone_map_nits(signal_to_nits(signal.rgb))), signal.a);
 }
 
 // The cache has the same size and format as the composite target, including
@@ -744,4 +812,12 @@ fn erika_video_fragment(in: VertexOut) -> @location(0) vec4<f32> {
 @fragment
 fn erika_cached_video_fragment(in: VertexOut) -> @location(0) vec4<f32> {
     return textureLoad(luma_texture, vec2<i32>(in.position.xy), 0);
+}
+
+// Encode only after linear-light blending. The HDR10 surface is opaque.
+@fragment
+fn erika_hdr10_encode_fragment(in: VertexOut) -> @location(0) vec4<f32> {
+    let scene = textureLoad(luma_texture, vec2<i32>(in.position.xy), 0).rgb;
+    let nits = scene * 203.0;
+    return vec4<f32>(pq_code(nits.r), pq_code(nits.g), pq_code(nits.b), 1.0);
 }

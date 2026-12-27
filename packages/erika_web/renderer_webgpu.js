@@ -1,15 +1,16 @@
+import { DanmakuBatch, DANMAKU_INSTANCE_BYTES } from "./danmaku_batch.js";
+import { clearSubtitleImages, updateSubtitleImages } from "./subtitle_images.js";
+
 // WebGPU presentation + GPU-compute super-resolution (ArtCNN, Anime4K, FSR 1.0,
 // and custom .esr / mpv hook shaders).
 //
-// VideoFrame stays on the GPU via copyExternalImageToTexture. Video, libass
+// The browser uploads decoded pictures via copyExternalImageToTexture. Video, libass
 // subtitles, single-draw instanced danmaku, and color emoji composite in one
 // render pass; neural/spatial SR runs in a cached compute pass ahead of it.
 
 const FRAME_UNIFORM_BYTES = 48;
 const SUBTITLE_UNIFORM_BYTES = 32;
 const SR_PARAMS_BYTES = 1104;
-const DANMAKU_INSTANCE_FLOATS = 20; // 80 bytes per comment group
-const DANMAKU_INSTANCE_BYTES = DANMAKU_INSTANCE_FLOATS * 4;
 const BT709_LUMA = [0.2126, 0.7152, 0.0722];
 
 const BUF = globalThis.GPUBufferUsage ?? {
@@ -113,7 +114,7 @@ const SUBTITLE_WGSL = /* wgsl */ `
 struct FrameUniforms {
   resolution: vec2<f32>,
   sr_mode: u32,
-  _pad0: u32,
+  output_subtitles: u32,
   luma_coeff: vec4<f32>,
   canvas_resolution: vec2<f32>,
   _pad1: vec2<f32>,
@@ -136,15 +137,17 @@ struct VertexOut {
 fn vs_main(@builtin(vertex_index) vid: u32) -> VertexOut {
   let unit = vec2<f32>(f32(vid & 1u), f32((vid >> 1u) & 1u));
   let p = sub.rect.xy + unit * sub.rect.zw;
-  let res = max(frame.resolution, vec2<f32>(1.0));
+  let size = select(frame.resolution, frame.canvas_resolution, frame.output_subtitles != 0u);
+  let res = max(size, vec2<f32>(1.0));
   let ndc = vec2<f32>(p.x / res.x * 2.0 - 1.0, 1.0 - p.y / res.y * 2.0);
   return VertexOut(vec4<f32>(ndc, 0.0, 1.0), unit);
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-  let m = textureSampleLevel(mask_tex, mask_sampler, in.uv, 0.0).r;
-  let a = sub.color.a * m;
+  let pixel = textureSampleLevel(mask_tex, mask_sampler, in.uv, 0.0);
+  if (sub.color.a < 0.0) { return pixel; }
+  let a = sub.color.a * pixel.r;
   return vec4<f32>(sub.color.rgb * a, a);
 }
 `;
@@ -168,7 +171,6 @@ struct FrameUniforms {
 
 struct VertexOut {
   @builtin(position) position: vec4<f32>,
-  @location(0) pixel: vec2<f32>,
   @location(1) @interpolate(flat) fill_color: vec4<f32>,
   @location(2) @interpolate(flat) outline_color: vec4<f32>,
   @location(3) @interpolate(flat) shadow: vec4<f32>,
@@ -190,7 +192,6 @@ fn vs_main(
   let ndc = vec2<f32>(pixel.x / res.x * 2.0 - 1.0, 1.0 - pixel.y / res.y * 2.0);
   return VertexOut(
     vec4<f32>(ndc, 0.0, 1.0),
-    pixel,
     fill_color,
     outline_color,
     shadow,
@@ -210,13 +211,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (box_r.z <= 0.0 || box_r.w <= 0.0) {
       continue;
     }
-    let local = (in.pixel - box_r.xy) / box_r.zw;
+    let local = (in.position.xy - box_r.xy) / box_r.zw;
     if (all(local >= vec2<f32>(0.0)) && all(local <= vec2<f32>(1.0))) {
       let uv = tex_r.xy + local * tex_r.zw;
       max_fill = max(max_fill, textureSampleLevel(fill_tex, mask_sampler, uv, 0.0).r);
       max_outline = max(max_outline, textureSampleLevel(outline_tex, mask_sampler, uv, 0.0).r);
     }
-    let shadow_local = (in.pixel - (box_r.xy + in.shadow.xy)) / box_r.zw;
+    let shadow_local = (in.position.xy - (box_r.xy + in.shadow.xy)) / box_r.zw;
     if (all(shadow_local >= vec2<f32>(0.0)) && all(shadow_local <= vec2<f32>(1.0))) {
       let suv = tex_r.xy + shadow_local * tex_r.zw;
       max_shadow = max(max_shadow, textureSampleLevel(outline_tex, mask_sampler, suv, 0.0).r);
@@ -505,6 +506,8 @@ export class WebGpuRenderer {
     this.videoHeight = 0;
     this.hasVideo = false;
     this.videoFrameSerial = 0;
+    this.needsVideoCanvas = false;
+    this.videoContext = null;
 
     this.uploads = 0;
     this.frames = 0;
@@ -549,9 +552,7 @@ export class WebGpuRenderer {
     this.glyphCapacity = 0;
     this.groupBuffer = null;
     this.groupCapacity = 0;
-    this.groupScratch = new ArrayBuffer(0);
-    this.groupScratchF32 = new Float32Array(0);
-    this.groupScratchU32 = new Uint32Array(0);
+    this.danmakuBatch = new DanmakuBatch();
     this.pictureBuffer = null;
     this.pictureCapacity = 0;
 
@@ -882,6 +883,8 @@ export class WebGpuRenderer {
   }
 
   size(w, h, vw, vh) {
+    this.pictureWidth = vw;
+    this.pictureHeight = vh;
     const cw = Math.max(1, Math.round(w));
     const ch = Math.max(1, Math.round(h));
     this.canvas.width = cw;
@@ -920,13 +923,58 @@ export class WebGpuRenderer {
       this.srBindGroups = null;
       this.srFramePlanKey = "";
     }
-    this.device.queue.copyExternalImageToTexture(
-      { source: frame },
-      { texture: this.videoTexture },
-      { width: w, height: h },
-    );
+    this.copyVideo(frame, w, h);
     this.hasVideo = true;
     this.videoFrameSerial++;
+  }
+
+  copyVideo(frame, width, height) {
+    const dest = { texture: this.videoTexture };
+    const size = { width, height };
+    if (!this.needsVideoCanvas) {
+      try {
+        this.device.queue.copyExternalImageToTexture({ source: frame }, dest, size);
+        return;
+      } catch (error) {
+        // Some implementations accept a canvas but reject VideoFrame during
+        // WebIDL source conversion. Never retry device or frame state errors.
+        if (!(error instanceof TypeError) || typeof OffscreenCanvas !== "function") throw error;
+        this.needsVideoCanvas = true;
+      }
+    }
+    this.videoContext ??= new OffscreenCanvas(width, height).getContext("2d");
+    const ctx = this.videoContext;
+    if (!ctx) throw new Error("Cannot create a video upload canvas");
+    const source = ctx.canvas;
+    if (source.width !== width) source.width = width;
+    if (source.height !== height) source.height = height;
+    ctx.globalCompositeOperation = "copy";
+    ctx.drawImage(frame, 0, 0, width, height);
+    this.device.queue.copyExternalImageToTexture({ source }, dest, size);
+  }
+
+  // A source may close without destroying the player. Keep compiled models
+  // and the upload capability decision, but release frame-sized allocations.
+  clearVideo() {
+    this.hasVideo = false;
+    if (this.videoContext) {
+      this.videoContext.canvas.width = 0;
+      this.videoContext = null;
+    }
+    if (this.videoTexture !== this.dummyRgbaTexture) this.videoTexture?.destroy();
+    this.videoTexture = this.dummyRgbaTexture;
+    this.videoView = null;
+    this.videoBindGroup = null;
+    this.videoWidth = this.videoHeight = 0;
+    this.srOutputTexture?.destroy();
+    this.srArenaBuffer?.destroy();
+    this.srParamsBuffer?.destroy();
+    this.srOutputTexture = this.srOutputView = null;
+    this.srOutputWidth = this.srOutputHeight = 0;
+    this.srArenaBuffer = this.srParamsBuffer = null;
+    this.srArenaCapacity = this.srParamsCapacity = 0;
+    this.srFramePlan = this.srBindGroups = null;
+    this.srFramePlanKey = this.srLastCacheKey = "";
   }
 
   async loadUpscalerModel(name, bytes) {
@@ -1393,8 +1441,9 @@ export class WebGpuRenderer {
     }
   }
 
-  begin() {
+  begin(subtitleLayout = "picture") {
     if (this.lost || !this.context) return;
+    this.outputSubtitles = subtitleLayout === "output";
     if (this.pass) {
       this.pass.end();
       this.pass = null;
@@ -1405,7 +1454,7 @@ export class WebGpuRenderer {
     this.frameUniformF32[0] = this.width;
     this.frameUniformF32[1] = this.height;
     this.frameUniformU32[2] = srMode;
-    this.frameUniformU32[3] = 0;
+    this.frameUniformU32[3] = this.outputSubtitles ? 1 : 0;
     this.frameUniformF32[4] = BT709_LUMA[0];
     this.frameUniformF32[5] = BT709_LUMA[1];
     this.frameUniformF32[6] = BT709_LUMA[2];
@@ -1440,79 +1489,56 @@ export class WebGpuRenderer {
     this.frames++;
   }
 
-  updateSubtitles(module, head, scale) {
-    this.clearSubtitles();
-    if (this.lost) return;
-    this.subtitleImages = [];
-    let count = 0;
-    for (let i = head; i && count++ < 8192; i = module._erika_image_next(i)) {
-      const w = module._erika_image_width(i);
-      const h = module._erika_image_height(i);
-      const stride = module._erika_image_stride(i);
-      if (w <= 0 || h <= 0) continue;
-      const ptr = module._erika_image_data(i);
-      const length = stride * (h - 1) + w;
-      if (ptr + length > module.HEAPU8.length) {
-        throw new Error("Invalid libass bitmap");
-      }
-      const packed = new Uint8Array(w * h);
-      for (let y = 0; y < h; y++) {
-        packed.set(
-          module.HEAPU8.subarray(ptr + y * stride, ptr + y * stride + w),
-          y * w,
-        );
-      }
-      const texture = this.makeTexture(
-        w,
-        h,
-        "r8unorm",
-        TEX.TEXTURE_BINDING | TEX.COPY_DST,
-      );
-      this.device.queue.writeTexture(
-        { texture },
-        packed,
-        { bytesPerRow: w, rowsPerImage: h },
-        { width: w, height: h },
-      );
-      const c = module._erika_image_color(i) >>> 0;
-      const uniformData = new Float32Array([
-        module._erika_image_x(i) / scale,
-        module._erika_image_y(i) / scale,
-        w / scale,
-        h / scale,
-        (c >>> 24) / 255,
-        ((c >>> 16) & 255) / 255,
-        ((c >>> 8) & 255) / 255,
-        1 - (c & 255) / 255,
-      ]);
-      const uniformBuffer = this.device.createBuffer({
-        size: SUBTITLE_UNIFORM_BYTES,
-        usage: BUF.UNIFORM | BUF.COPY_DST,
-      });
-      this.device.queue.writeBuffer(uniformBuffer, 0, uniformData);
-      const bindGroup = this.device.createBindGroup({
-        layout: this.subtitleBgl,
-        entries: [
-          { binding: 0, resource: { buffer: uniformBuffer } },
-          { binding: 1, resource: texture.createView() },
-          { binding: 2, resource: this.linearSampler },
-        ],
-      });
-      this.subtitleImages.push({ texture, uniformBuffer, bindGroup });
-    }
+  updateSubtitles(module, head, scale, change = 2) {
+    if (!this.lost) updateSubtitleImages(this, module, head, scale, change);
+  }
+
+  createSubtitleImage(image) {
+    image.texture = this.makeTexture(
+      image.width, image.height, image.rgba ? "rgba8unorm" : "r8unorm", TEX.TEXTURE_BINDING | TEX.COPY_DST,
+    );
+    image.uniformBuffer = this.device.createBuffer({
+      size: SUBTITLE_UNIFORM_BYTES,
+      usage: BUF.UNIFORM | BUF.COPY_DST,
+    });
+    image.bindGroup = this.device.createBindGroup({
+      layout: this.subtitleBgl,
+      entries: [
+        { binding: 0, resource: { buffer: image.uniformBuffer } },
+        { binding: 1, resource: image.texture.createView() },
+        { binding: 2, resource: this.linearSampler },
+      ],
+    });
+  }
+
+  uploadSubtitlePixels(image, bytes, stride) {
+    this.device.queue.writeTexture(
+      { texture: image.texture },
+      bytes,
+      { bytesPerRow: stride, rowsPerImage: image.height },
+      { width: image.width, height: image.height },
+    );
+  }
+
+  updateSubtitleParams(image) {
+    this.device.queue.writeBuffer(image.uniformBuffer, 0, image.params);
+  }
+
+  releaseSubtitleImage(image) {
+    image.texture?.destroy?.();
+    image.uniformBuffer?.destroy?.();
   }
 
   clearSubtitles() {
-    for (const image of this.subtitleImages || []) {
-      image.texture?.destroy?.();
-      image.uniformBuffer?.destroy?.();
-    }
-    this.subtitleImages = [];
+    clearSubtitleImages(this);
   }
 
   subtitles() {
     if (!this.pass || !this.subtitleImages?.length) return;
-    this.pass.setViewport(this.x, this.y, this.width, this.height, 0, 1);
+    if (this.outputSubtitles)
+      this.pass.setViewport(0, 0, this.canvas.width, this.canvas.height, 0, 1);
+    else
+      this.pass.setViewport(this.x, this.y, this.width, this.height, 0, 1);
     this.pass.setPipeline(this.subtitlePipeline);
     this.pass.setBindGroup(0, this.frameBindGroup);
     for (const image of this.subtitleImages) {
@@ -1642,71 +1668,9 @@ export class WebGpuRenderer {
         });
       }
 
-      const maxGroups = plan.groups.length / 16;
-      const neededBytes = maxGroups * DANMAKU_INSTANCE_BYTES;
-      if (this.groupScratch.byteLength < neededBytes) {
-        this.groupScratch = new ArrayBuffer(Math.max(neededBytes, 4096));
-        this.groupScratchF32 = new Float32Array(this.groupScratch);
-        this.groupScratchU32 = new Uint32Array(this.groupScratch);
-      }
-      const f32 = this.groupScratchF32;
-      const u32 = this.groupScratchU32;
       const w = this.canvas.width;
       const h = this.canvas.height;
-      let instanceCount = 0;
-
-      for (let n = 0; n < plan.groups.length; n += 16) {
-        const start = plan.groups[n] | 0;
-        const count = plan.groups[n + 1] | 0;
-        if (count <= 0) continue;
-        const sx = plan.groups[n + 14];
-        const sy = plan.groups[n + 15];
-        let minX = w;
-        let minY = h;
-        let maxX = 0;
-        let maxY = 0;
-        const end = (start + count) * 8;
-        for (let j = start * 8; j < end; j += 8) {
-          const gx = plan.glyphs[j];
-          const gy = plan.glyphs[j + 1];
-          const gw = plan.glyphs[j + 2];
-          const gh = plan.glyphs[j + 3];
-          minX = Math.min(minX, gx, gx + sx);
-          minY = Math.min(minY, gy, gy + sy);
-          maxX = Math.max(maxX, gx + gw, gx + gw + sx);
-          maxY = Math.max(maxY, gy + gh, gy + gh + sy);
-        }
-        const rx = Math.max(0, Math.floor(minX));
-        const ry = Math.max(0, Math.floor(minY));
-        const rr = Math.min(w, Math.ceil(maxX));
-        const rb = Math.min(h, Math.ceil(maxY));
-        if (rr <= rx || rb <= ry) continue;
-
-        const base = instanceCount * DANMAKU_INSTANCE_FLOATS;
-        f32[base + 0] = rx;
-        f32[base + 1] = ry;
-        f32[base + 2] = rr - rx;
-        f32[base + 3] = rb - ry;
-        f32[base + 4] = plan.groups[n + 2];
-        f32[base + 5] = plan.groups[n + 3];
-        f32[base + 6] = plan.groups[n + 4];
-        f32[base + 7] = plan.groups[n + 5];
-        f32[base + 8] = plan.groups[n + 6];
-        f32[base + 9] = plan.groups[n + 7];
-        f32[base + 10] = plan.groups[n + 8];
-        f32[base + 11] = plan.groups[n + 9];
-        f32[base + 12] = sx;
-        f32[base + 13] = sy;
-        f32[base + 14] =
-          plan.groups[n + 5] > 0 ? plan.groups[n + 13] / plan.groups[n + 5] : 0;
-        f32[base + 15] = 0;
-        u32[base + 16] = start >>> 0;
-        u32[base + 17] = count >>> 0;
-        u32[base + 18] = 0;
-        u32[base + 19] = 0;
-        instanceCount++;
-      }
-
+      const instanceCount = this.danmakuBatch.build(plan, w, h);
       if (instanceCount > 0) {
         const uploadBytes = instanceCount * DANMAKU_INSTANCE_BYTES;
         this.ensureBuffer(
@@ -1715,7 +1679,7 @@ export class WebGpuRenderer {
           uploadBytes,
           BUF.VERTEX | BUF.COPY_DST,
         );
-        d.queue.writeBuffer(this.groupBuffer, 0, this.groupScratch, 0, uploadBytes);
+        d.queue.writeBuffer(this.groupBuffer, 0, this.danmakuBatch.buffer, 0, uploadBytes);
         this.pass.setViewport(0, 0, w, h, 0, 1);
         this.pass.setPipeline(this.danmakuPipeline);
         this.pass.setBindGroup(0, this.frameBindGroup);
@@ -1775,6 +1739,7 @@ export class WebGpuRenderer {
     }
     this.encoder = null;
     this.clearSubtitles();
+    this.clearVideo();
     for (const entry of this.srCache.values()) {
       this.disposeSrEntry(entry);
     }
@@ -1784,11 +1749,9 @@ export class WebGpuRenderer {
     this.srPlanner = null;
 
     const textures = new Set([
-      this.videoTexture,
       this.fillTexture,
       this.outlineTexture,
       this.emojiTexture,
-      this.srOutputTexture,
       this.dummyRgbaTexture,
       this.dummyR8Texture,
       this.dummySrTexture,
@@ -1800,8 +1763,6 @@ export class WebGpuRenderer {
       this.glyphBuffer,
       this.groupBuffer,
       this.pictureBuffer,
-      this.srArenaBuffer,
-      this.srParamsBuffer,
     ]) {
       buf?.destroy?.();
     }
