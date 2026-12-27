@@ -51,8 +51,11 @@ export class VideoFrames {
     return !this.length && !depth && now - this.#lastSubmit >= IDLE_RETRY_MS;
   }
 
-  submitted(now) {
+  submitted(now, codec, data) {
     this.#lastSubmit = now;
+    // VP8 alternate references with show_frame clear are decoded but never
+    // delivered to output(). decodeQueueSize still bounds their input.
+    if (codec === "vp8" && data.length >= 3 && !(data[0] & 0x10)) return;
     this.#inFlight = Math.min(DECODER_BUDGET, this.#inFlight + 1);
   }
 

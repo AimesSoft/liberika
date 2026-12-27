@@ -19,17 +19,19 @@ typedef struct {
 struct ErikaTransport {
     AVFormatContext *format;
     int64_t origin;
+    int require_idr;
     unsigned count, next;
     Entry entries[ENTRY_COUNT];
 };
 
-ErikaTransport *erika_transport_create(AVFormatContext *format) {
+ErikaTransport *erika_transport_create(AVFormatContext *format, int require_idr) {
     if (!format || !format->iformat || strcmp(format->iformat->name, "mpegts") != 0 ||
         !format->pb || !(format->pb->seekable & AVIO_SEEKABLE_NORMAL))
         return NULL;
     ErikaTransport *ts = av_mallocz(sizeof(*ts));
     if (ts) {
         ts->format = format;
+        ts->require_idr = require_idr;
         ts->origin = format->start_time == AV_NOPTS_VALUE ? 0 : format->start_time;
     }
     return ts;
@@ -60,7 +62,8 @@ static Entry *remember(ErikaTransport *ts, const AVPacket *p) {
     if (s->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) return NULL;
     int64_t pts = p->pts == AV_NOPTS_VALUE ? p->dts : p->pts;
     if (pts == AV_NOPTS_VALUE) return NULL;
-    if (s->codecpar->codec_id == AV_CODEC_ID_H264 && !has_idr(p->data, p->size))
+    if (ts->require_idr && s->codecpar->codec_id == AV_CODEC_ID_H264 &&
+        !has_idr(p->data, p->size))
         return NULL;
     for (unsigned i = 0; i < ts->count; ++i) {
         Entry *e = &ts->entries[i];
