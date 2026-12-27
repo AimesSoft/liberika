@@ -127,7 +127,7 @@ int erika_open(double size, const char *name) {
     if (code < 0) return fail(code);
     code = avformat_find_stream_info(format, NULL);
     if (code < 0) return fail(code);
-    transport = erika_transport_create(format);
+    transport = erika_transport_create(format, 1);
     packet = av_packet_alloc();
     if (!packet) return fail(AVERROR(ENOMEM));
     origin = format->start_time == AV_NOPTS_VALUE ? 0 : (double)format->start_time / AV_TIME_BASE;

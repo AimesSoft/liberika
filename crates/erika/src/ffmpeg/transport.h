@@ -6,8 +6,9 @@
 typedef struct ErikaTransport ErikaTransport;
 
 /* Only seekable, standalone MPEG-TS inputs need this state. The caller owns
- * the format and must free the index before closing the input. */
-ErikaTransport *erika_transport_create(AVFormatContext *format);
+ * the format and must free the index before closing the input. Set require_idr
+ * for WebCodecs. Native decoding also accepts AVC recovery points. */
+ErikaTransport *erika_transport_create(AVFormatContext *format, int require_idr);
 void erika_transport_free(ErikaTransport *ts);
 void erika_transport_observe(ErikaTransport *ts, const AVPacket *packet);
 

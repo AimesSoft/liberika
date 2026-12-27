@@ -5,7 +5,8 @@ use std::ptr::NonNull;
 use std::time::Duration;
 
 unsafe extern "C" {
-    fn erika_transport_create(format: *mut sys::AVFormatContext) -> *mut c_void;
+    fn erika_transport_create(format: *mut sys::AVFormatContext, require_idr: c_int)
+    -> *mut c_void;
     fn erika_transport_free(index: *mut c_void);
     fn erika_transport_observe(index: *mut c_void, packet: *const sys::AVPacket);
     fn erika_transport_seek(index: *mut c_void, video: c_int, position_us: i64) -> c_int;
@@ -18,7 +19,7 @@ impl FormatContext {
     pub(super) fn init_transport(&mut self) {
         // The input lives at a stable address. FormatContext drops the index
         // before closing that input. Other containers allocate nothing.
-        self.transport = NonNull::new(unsafe { erika_transport_create(self.ptr) }).map(Index);
+        self.transport = NonNull::new(unsafe { erika_transport_create(self.ptr, 0) }).map(Index);
     }
 
     pub(super) fn observe_transport_packet(&mut self, packet: &Packet) {

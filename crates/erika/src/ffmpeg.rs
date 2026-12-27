@@ -5897,6 +5897,18 @@ mod tests {
     }
 
     #[test]
+    fn transport_seek_accepts_h264_recovery_points_for_native_decoding() {
+        // Only the first picture is an IDR. FFmpeg can start at later recovery points.
+        let fixture = crate::test_manifest_dir().join("testdata/transport/open-gop.mpegts");
+        let mut demuxer = Demuxer::open_path(&fixture).unwrap();
+        demuxer.seek(Duration::from_secs(5)).unwrap();
+        let packet = demuxer.read_packet().unwrap().expect("video packet");
+        assert!(packet.is_key());
+        let pts = packet.pts().unwrap().seconds();
+        assert!((4.0..=5.0).contains(&pts), "seek landed at {pts}s");
+    }
+
+    #[test]
     fn transport_seek_uses_verified_keyframes_and_honors_source_cancellation() {
         let (mut demuxer, failure) = controlled_demuxer_for("testdata/transport/bframes.mpegts");
         let at = Duration::from_secs;
