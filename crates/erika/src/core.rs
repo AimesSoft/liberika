@@ -2202,6 +2202,16 @@ impl Player {
         self.send_playback_command(PlaybackCommand::SetPlaybackRate(rate))
     }
 
+    // The output thread must keep delivering PCM even if the decoder's
+    // bounded command queue is full. It can retry on the next audio cycle.
+    pub(crate) fn try_set_playback_rate(&self, rate: f64) -> bool {
+        self.optional_playback_commands().is_some_and(|commands| {
+            commands
+                .try_send(PlaybackCommand::SetPlaybackRate(rate))
+                .is_ok()
+        })
+    }
+
     pub fn add_external_subtitle(&self, uri: impl Into<String>) -> Result<SubtitleTrackConfig> {
         self.ensure_not_closed()?;
         let uri = uri.into();
@@ -4460,6 +4470,24 @@ mod tests {
             worker: None,
         });
         receiver
+    }
+
+    #[test]
+    fn audio_rate_commit_retries_without_blocking_a_full_command_queue() {
+        let player = Player::new(PlayerConfig::default());
+        let commands = install_test_runtime(&player, 1);
+        assert!(player.try_set_playback_rate(1.5));
+        assert!(!player.try_set_playback_rate(2.0));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(PlaybackCommand::SetPlaybackRate(1.5))
+        ));
+        assert!(player.try_set_playback_rate(2.0));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(PlaybackCommand::SetPlaybackRate(2.0))
+        ));
+        assert!(commands.is_empty());
     }
 
     fn play_with_test_commit(

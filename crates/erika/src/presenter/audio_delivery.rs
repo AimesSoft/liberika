@@ -29,6 +29,7 @@ pub(super) struct Snapshot {
     pub clock: Option<AudioClockSnapshot>,
     pub pushed: u64,
     pub failures: u64,
+    pub rate_committed: bool,
 }
 
 impl Default for Snapshot {
@@ -42,6 +43,7 @@ impl Default for Snapshot {
             clock: None,
             pushed: 0,
             failures: 0,
+            rate_committed: false,
         }
     }
 }
@@ -76,6 +78,7 @@ enum Command {
     Reset,
     Volume(f32),
     Rate { rate: f64, transition: bool },
+    TakeRate,
 }
 impl Command {
     fn parks(self) -> bool {
@@ -221,9 +224,17 @@ impl AudioDelivery {
         self.settings.volume
     }
 
-    /// The queue and device latency must be captured on the output owner
-    /// alongside the rate change. The display thread commits the player rate
-    /// when that bridge has elapsed.
+    /// Serialize a foreground commit or cancellation with the output owner's
+    /// deadline. Once acknowledged, only the caller can send an unsent rate.
+    pub fn take_rate(&mut self, player: &Player) -> bool {
+        let (state, _) = self.control(player, Command::TakeRate);
+        if state.rate_committed {
+            self.settings.transition = false;
+        }
+        state.rate_committed
+    }
+
+    /// Capture queue and device latency on the output owner alongside the rate change.
     pub fn rate(
         &mut self,
         player: &Player,
