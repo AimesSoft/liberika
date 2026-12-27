@@ -104,3 +104,16 @@ test("a partial packet can recover, but a wholly invalid stream still fails", as
     }
   }
 });
+
+test("a damaged DivX 3 picture header is skippable, with a bounded error budget", async () => {
+  const quiet = await createSoftware({ wasmBinary, printErr() {} });
+  const track = { type: "video", codec: "msmpeg4v3", width: 320, height: 180, extra: new Uint8Array() };
+  const decoder = new SoftwareDecoder(quiet, track, () => assert.fail("unexpected video output"));
+  const packet = { data: new Uint8Array(32).fill(0xff), pts: 0, dts: 0, duration: 42000, type: "key" };
+  try {
+    for (let i = 0; i < 8; i++) decoder.decode(packet);
+    assert.throws(() => decoder.decode(packet), /FFmpeg WASM/);
+  } finally {
+    decoder.close();
+  }
+});

@@ -108,7 +108,12 @@ EMSCRIPTEN_KEEPALIVE uint8_t *decoder_reserve(Decoder *d, int size) {
 /* Seeking in interleaved AVI can leave a partial audio frame before the
  * first complete one. Tolerate isolated bad packets, but fail broken streams. */
 static int recoverable(Decoder *d, int rc) {
-    return rc == AVERROR_INVALIDDATA && ++d->invalid_packets <= 8;
+    // FFmpeg 8.1.2's Microsoft MPEG-4 header parser uses plain -1 for
+    // damaged pictures. Only interpret that return code for these codecs.
+    enum AVCodecID id = d->codec->codec_id;
+    int bad_header = rc == -1 && (id == AV_CODEC_ID_MSMPEG4V1 ||
+        id == AV_CODEC_ID_MSMPEG4V2 || id == AV_CODEC_ID_MSMPEG4V3);
+    return (rc == AVERROR_INVALIDDATA || bad_header) && ++d->invalid_packets <= 8;
 }
 
 EMSCRIPTEN_KEEPALIVE int decoder_submit(Decoder *d, double pts, double dts,
