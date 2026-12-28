@@ -1,4 +1,5 @@
 import { AudioSession } from "./audio.js";
+import { AudioOutput } from "./audio_output.js";
 export { AudioSession } from "./audio.js";
 export { rankAudioTracks, rankSubtitleTracks } from "./track_selection.js";
 
@@ -52,16 +53,19 @@ export class Player extends EventTarget {
     const player = new Player(canvas, volume, audioSession, workerURL);
     const offscreen = canvas.transferControlToOffscreen();
     try {
-      const initResult = await player.request(
-        "init",
-        {
-          canvas: offscreen,
-          ...player.size(),
-          font: fallbackFont,
-          renderer,
-        },
-        [offscreen],
-      );
+      const [initResult] = await Promise.all([
+        player.request(
+          "init",
+          {
+            canvas: offscreen,
+            ...player.size(),
+            font: fallbackFont,
+            renderer,
+          },
+          [offscreen],
+        ),
+        player.audioOutput.ready,
+      ]);
       player.renderer = initResult?.renderer || "webgl2";
       player.observe();
       return player;
@@ -77,7 +81,6 @@ export class Player extends EventTarget {
     this.pending = new Map();
     this.nextId = 1;
     this.generation = 0;
-    this.sources = new Set();
     this.rate = 1;
     this.playing = false;
     this.disposed = false;
@@ -85,12 +88,13 @@ export class Player extends EventTarget {
     this.info = null;
     this.renderer = "webgl2";
     this.stats = {};
-    this.audioBufferedUntil = 0;
     this.eof = false;
     this.audio = audioSession ?? new AudioSession();
     this.context = this.audio.context;
     this.audio.addEventListener("statechange", () => {
-      if (this.disposed || this.playing === this.audio.playing) return;
+      if (this.disposed) return;
+      this.audioOutput.setPlaying(this.audio.playing);
+      if (this.playing === this.audio.playing) return;
       if (!this.audio.playing) this.position = this.currentTime;
       this.playing = this.audio.playing;
       this.dispatchEvent(new Event(this.playing ? "play" : "pause"));
@@ -103,6 +107,13 @@ export class Player extends EventTarget {
     this.gain = this.context.createGain();
     this.gain.gain.value = this._volume;
     this.gain.connect(this.context.destination);
+    this.audioOutput = new AudioOutput({
+      context: this.context,
+      destination: this.gain,
+      workerURL,
+      onLog: (message) =>
+        this.dispatchEvent(new CustomEvent("log", { detail: message })),
+    });
     this.resetClock(0);
     this.worker.onmessage = (event) => this.message(event.data);
     this.worker.onerror = (event) => {
@@ -181,6 +192,7 @@ export class Player extends EventTarget {
     }
     if (data.type === "eof" && data.generation === this.generation) {
       this.eof = true;
+      this.audioOutput.markEof();
       return;
     }
     if (data.type === "error") {
@@ -196,122 +208,43 @@ export class Player extends EventTarget {
     this.pending.clear();
     this.dispatchEvent(new CustomEvent("error", { detail: error }));
   }
+  get audioAnchor() {
+    return this.audioOutput.audioAnchor;
+  }
+  set audioAnchor(value) {
+    this.audioOutput.audioAnchor = value;
+  }
+  get audioBufferedUntil() {
+    return this.audioOutput.audioBufferedUntil;
+  }
+  set audioBufferedUntil(value) {
+    this.audioOutput.audioBufferedUntil = value;
+  }
+  get audioBackend() {
+    return this.audioOutput.mode;
+  }
   resetClock(seconds) {
-    for (const source of this.sources) {
-      try {
-        source.stop();
-      } catch {}
-      source.disconnect();
-    }
-    this.sources.clear();
     this.position = seconds;
     this.stats = {};
     this.mediaAnchor = seconds;
-    // Startup cushion grows mildly with rate: consumption is rate×
-    // wall-clock while decoder/stretcher warm-up latency is wall-clock
-    // constant, so a fixed 100 ms cushion runs dry at 4x before supply
-    // resumes.
-    this.audioAnchor =
-      this.context.currentTime +
-      0.1 +
-      0.05 * Math.max(0, Math.min(this.rate || 1, 4) - 1);
-    this.audioBufferedUntil = this.videoBufferedUntil = seconds;
-    this.nextAudioStart = null;
+    this.videoBufferedUntil = seconds;
     this.eof = false;
+    this.audioOutput.reset(seconds, this.rate, this.generation);
   }
-  scheduleAudio({ timestamp, sampleRate, planes, mediaDuration, mediaEnd }) {
-    // Stretch blocks arrive already tempo-adjusted by the worker: they
-    // play at rate 1 (pitch preserved). Their payload is a continuous
-    // stream whose block boundaries do not line up with media
-    // timestamps (SoundTouch emits in bursty grains), so they are
-    // butt-joined onto the previous block's end instead of being
-    // re-anchored per block — per-block anchoring overlaps and gaps
-    // buffers audibly. The media clock advances to mediaEnd (input
-    // already fed to the stretcher), ahead of the payload actually
-    // committed for playback.
-    const stretched = Number.isFinite(mediaDuration);
-    if (stretched)
-      this.audioBufferedUntil = Math.max(
-        this.audioBufferedUntil,
-        Number.isFinite(mediaEnd) ? mediaEnd : timestamp + mediaDuration,
-      );
-    if (!planes.length || !planes[0].length) return;
-    const buffer = this.context.createBuffer(
-      planes.length,
-      planes[0].length,
-      sampleRate,
-    );
-    planes.forEach((p, i) => buffer.copyToChannel(p, i));
-    const source = this.context.createBufferSource();
-    source.buffer = buffer;
-    source.playbackRate.value = stretched ? 1 : this.rate;
-    source.connect(this.gain);
-    let start = this.audioAnchor + (timestamp - this.mediaAnchor) / this.rate;
-    let chained = false;
-    if (
-      stretched &&
-      this.nextAudioStart != null &&
-      Math.abs(start - this.nextAudioStart) < 0.25
-    ) {
-      // Butt-join; on underrun (chain already ended) restart at once
-      // instead of letting the late guard insert a silence hole, and
-      // shift the anchor with it so the media clock does not drift
-      // ahead of the audio (which would eventually break the chain
-      // and schedule early on top of the still-playing buffer).
-      if (this.context.currentTime > this.nextAudioStart) {
-        this.audioAnchor += this.context.currentTime - this.nextAudioStart;
-        start = this.context.currentTime;
-      } else {
-        start = this.nextAudioStart;
-      }
-      chained = true;
-    }
-    if (!chained && start < this.context.currentTime) {
-      const shift = this.context.currentTime + 0.04 - start;
-      this.audioAnchor += shift;
-      start += shift;
-    }
-    this.sources.add(source);
-    source.onended = () => {
-      this.sources.delete(source);
-      source.disconnect();
-    };
-    source.start(start);
-    this.nextAudioStart = stretched ? start + buffer.duration : null;
-    if (!stretched)
-      this.audioBufferedUntil = Math.max(
-        this.audioBufferedUntil,
-        timestamp + buffer.duration,
-      );
+  scheduleAudio(chunk) {
+    this.audioOutput.push(chunk);
   }
   get currentTime() {
     if (!this.playing) return this.position;
-    let clock = this.context.currentTime;
-    // Even without an audio track the context is our running clock. Its
-    // currentTime may change less frequently than the display refreshes.
-    const stamp = this.context.getOutputTimestamp?.();
-    if (stamp?.contextTime > 0 && stamp.performanceTime > 0) {
-      clock = Math.min(
-        clock,
-        stamp.contextTime +
-          Math.max(0, performance.now() - stamp.performanceTime) / 1000,
-      );
-    }
-    let time = Math.max(
-      this.mediaAnchor,
-      this.mediaAnchor + (clock - this.audioAnchor) * this.rate,
-    );
-    if (this.info)
-      time = Math.min(
-        time,
-        Math.max(
-          this.audioBufferedUntil,
-          this.videoBufferedUntil,
-          this.stats.videoBufferedUntil || this.mediaAnchor,
-        ),
-      );
-    if (this.info?.duration > 0) time = Math.min(time, this.info.duration);
-    return time;
+    return this.audioOutput.getCurrentTime({
+      hasInfo: Boolean(this.info),
+      hasAudioTrack: this.info?.audioTrack != null,
+      videoBufferedUntil: Math.max(
+        this.videoBufferedUntil || 0,
+        this.stats.videoBufferedUntil || 0,
+      ),
+      duration: this.info?.duration || 0,
+    });
   }
   async open(input, options = {}) {
     await this.pause();
@@ -337,11 +270,13 @@ export class Player extends EventTarget {
   }
   async play() {
     if (!this.info) throw new Error("Open media before playing");
+    this.audioOutput.setPlaying(true);
     this.audio.play();
   }
   async pause() {
     this.position = this.currentTime;
     this.playing = false;
+    this.audioOutput.setPlaying(false);
     await this.audio.pause();
     this.dispatchEvent(new Event("pause"));
   }
@@ -461,14 +396,30 @@ export class Player extends EventTarget {
   get muted() {
     return this._muted;
   }
+  _applyGain(target) {
+    const param = this.gain?.gain;
+    if (!param) return;
+    const now = this.context.currentTime || 0;
+    if (typeof param.cancelScheduledValues === "function") {
+      param.cancelScheduledValues(now);
+    }
+    if (this.playing && typeof param.setTargetAtTime === "function") {
+      param.setTargetAtTime(target, now, 0.005);
+    } else {
+      if (typeof param.setValueAtTime === "function") {
+        param.setValueAtTime(target, now);
+      }
+      param.value = target;
+    }
+  }
   setVolume(volume) {
     if (!Number.isFinite(volume)) throw new Error("Invalid volume");
     this._volume = Math.max(0, Math.min(1, volume));
-    this.gain.gain.value = this._muted ? 0 : this._volume;
+    this._applyGain(this._muted ? 0 : this._volume);
   }
   setMuted(muted) {
     this._muted = Boolean(muted);
-    this.gain.gain.value = this._muted ? 0 : this._volume;
+    this._applyGain(this._muted ? 0 : this._volume);
   }
   getVolume() {
     return { volume: this._volume, muted: this._muted };
@@ -504,6 +455,7 @@ export class Player extends EventTarget {
       if (!this.broken) await this.request("destroy");
     } finally {
       this.disposed = true;
+      this.audioOutput.destroy();
       this.worker.terminate();
       for (const p of this.pending.values())
         p.reject(new Error("Player disposed"));

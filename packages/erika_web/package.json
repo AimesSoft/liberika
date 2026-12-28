@@ -34,6 +34,7 @@
       "import": "./index.js"
     },
     "./worker.js": "./worker.js",
+    "./audio_worklet.js": "./audio_worklet.js",
     "./erika_core_bg.wasm": "./erika_core_bg.wasm",
     "./media.wasm": "./media.wasm",
     "./package.json": "./package.json"
