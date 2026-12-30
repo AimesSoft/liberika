@@ -12,7 +12,7 @@ See the [changelog](CHANGELOG.md) for what changed in each version.
 
 ```yaml
 dependencies:
-  erika_flutter: ^0.3.9
+  erika_flutter: ^0.4.0
 ```
 
 The native runtime is downloaded during the build on every platform except
@@ -182,7 +182,7 @@ This applies to `ErikaVideoView` and `ErikaWindowOverlayVideoView`;
 ### Linux
 
 Download the Linux archive from the
-[0.3.9 release](https://github.com/AimesSoft/liberika/releases/tag/v0.3.9): x64
+[0.4.0 release](https://github.com/AimesSoft/liberika/releases/tag/v0.4.0): x64
 or ARM64, `bundled` (includes FFmpeg) or `system` (uses the system FFmpeg 8).
 Set `ERIKA_LIBRARY_DIR` to its `lib/` directory before `flutter build linux`.
 Hardware decoding uses NVDEC on NVIDIA and VA-API on Intel and AMD. See the

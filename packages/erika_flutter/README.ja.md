@@ -13,7 +13,7 @@ HarmonyOS、Web で動作します。
 
 ```yaml
 dependencies:
-  erika_flutter: ^0.3.9
+  erika_flutter: ^0.4.0
 ```
 
 Linux と Web 以外では、ビルド時にネイティブランタイムが自動でダウンロードされます（
@@ -171,7 +171,7 @@ if (gpu != null) await ErikaPlayer.setPreferredGraphicsAdapter(gpu.luid);
 
 ### Linux
 
-[0.3.9 リリース](https://github.com/AimesSoft/liberika/releases/tag/v0.3.9) から Linux 用
+[0.4.0 リリース](https://github.com/AimesSoft/liberika/releases/tag/v0.4.0) から Linux 用
 アーカイブをダウンロードします。x64 または ARM64、`bundled`（FFmpeg 同梱）または
 `system`（システムの FFmpeg 8 を使用）を選んでください。`flutter build linux` の前に、
 `ERIKA_LIBRARY_DIR` をその `lib/` ディレクトリに設定します。ハードウェアデコードは

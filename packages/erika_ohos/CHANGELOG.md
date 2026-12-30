@@ -1,9 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 - 2026-12-31
 
 - `ErikaOpenOptions.httpProxy` (`'http://host:port'`) sends an open's HTTP(S)
   requests through a proxy. Loopback hosts are never proxied.
+- `ErikaPlayer.setSubtitleLayout(ErikaSubtitleLayout.Output)` places subtitles
+  relative to the full output, including black bars.
+- The native runtime opens HLS playlists over HTTP(S), including URLs without a
+  file extension, ranks the initial audio and subtitle tracks by language and
+  role, and keeps audio playing while rendering stalls.
 
 ## 0.3.9 - 2026-12-09
 

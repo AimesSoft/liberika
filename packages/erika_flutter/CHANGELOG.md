@@ -1,11 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 - 2026-12-31
 
 - `ErikaPlayer.open(httpProxy: 'http://host:port')` sends that open's HTTP(S)
   requests through a proxy. Loopback hosts are never proxied.
 - Web support on `@aimessoft/liberika-web`. HDR, GPU selection, HTTP headers
   and proxies, and frame export are not available on Web.
+- `ErikaPlayer.setSubtitleLayout()` can place subtitles relative to the full
+  output, including black bars.
+- `ErikaOutputFallbackReason` has three new HDR10 values. Exhaustive switches
+  need to handle them.
+- Android can present opaque HDR video as HDR10. SDR remains the default.
+- On Windows, audio follows a change of the default output device, and HDR10 is
+  used only when the desktop output is in HDR mode.
+- The native runtime opens HLS playlists over HTTP(S), including URLs without a
+  file extension, ranks the initial audio and subtitle tracks by language and
+  role, and keeps audio playing while rendering stalls.
 
 ## 0.3.9 - 2026-12-09
 

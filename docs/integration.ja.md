@@ -17,6 +17,17 @@ liberika が decode・timing・audio・overlay・presentation を所有し、ホ
 [`examples/windows_native_demo`](../examples/windows_native_demo)（Win32 + `HWND`）。これらは
 Rust の `PresenterRuntime` を直接駆動します。以下の C ABI 呼び出しは 1:1 の等価物です。
 
+## 0.4.0 への移行要点
+
+- **HDR のフォールバック理由**：`ErikaOutputFallbackReason` の末尾に値 9–11 を追加しました。既存の値は
+  変わりません。網羅的に処理するホストには新しい分岐が必要です。
+- **初期トラック**：メディアを開くときに言語タグ、役割、形式で音声と字幕の順位を決めるため、既定の選択が
+  0.3.9 と異なる場合があります。特定のトラックが必要なホストは、開いた後に明示的に選択してください。
+- **字幕の位置**：`erika_presenter_set_subtitle_layout` で黒帯を含む出力全体を使えます。既定では従来どおり
+  映像に合わせます。
+- **HTTP プロキシ**：`ErikaOpenOptions.http_proxy` は従来の予約フィールドを使い、構造体のレイアウトは
+  変わりません。構造体をゼロ初期化しているホストの変更は不要です。
+
 ## 0.3.5–0.3.7 の移行要点
 
 - **外部字幕（0.3.5）**：先頭の重複 UTF-8 BOM を正規化します。追加失敗は呼び出し元に
