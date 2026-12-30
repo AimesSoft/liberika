@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use ab_glyph::{
@@ -1268,7 +1268,8 @@ impl TextLayoutCacheKey {
 pub struct DanmakuTextRasterizer {
     shaper: TextShaper,
     supersampling: bool,
-    primary_font: Option<DanmakuFontFace>,
+    // The planner and capture path share the first lookup, including a missing face.
+    primary_font: Arc<OnceLock<Option<DanmakuFontFace>>>,
     selected_fonts: Arc<[DanmakuFontFace]>,
     selected_before_primary: bool,
     fallback_fonts: Arc<Mutex<SystemFontFallback>>,
@@ -1293,7 +1294,7 @@ impl DanmakuTextRasterizer {
         Self {
             shaper,
             supersampling: true,
-            primary_font: load_default_font().map(|font| DanmakuFontFace::new(0, font)),
+            primary_font: Arc::new(OnceLock::new()),
             selected_fonts: Arc::from([]),
             selected_before_primary: false,
             fallback_fonts: Arc::new(Mutex::new(SystemFontFallback::new(1))),
@@ -1311,26 +1312,41 @@ impl DanmakuTextRasterizer {
         selection: &DanmakuFontSelection,
     ) -> Self {
         let shaper = TextShaper::default();
-        let primary_font = load_configured_font(
-            &config.custom_font_family,
-            &config.custom_font_file_path,
-            config.custom_font_face_index,
-        )
-        .map(|font| DanmakuFontFace::new(0, font));
-        let first_selected_id = u32::from(primary_font.is_some());
-        let selected_fonts = load_selected_fonts(&selection.fonts, first_selected_id);
-        let next_font_id = first_selected_id.saturating_add(selected_fonts.len() as u32);
+        let selected_before_primary =
+            config.custom_font_family.is_empty() && config.custom_font_file_path.is_empty();
+        // Resolve explicit choices at configuration time as before. Finding a
+        // default face can scan every installed font on desktop systems.
+        let primary_font = if selected_before_primary {
+            OnceLock::new()
+        } else {
+            OnceLock::from(
+                load_configured_font(
+                    &config.custom_font_family,
+                    &config.custom_font_file_path,
+                    config.custom_font_face_index,
+                )
+                .map(|font| DanmakuFontFace::new(0, font)),
+            )
+        };
+        // Reserve ID zero even before we know whether a primary face exists.
+        let selected_fonts = load_selected_fonts(&selection.fonts, 1);
+        let next_font_id = 1u32.saturating_add(selected_fonts.len() as u32);
         Self {
             shaper,
             supersampling: config.supersampling,
-            primary_font,
+            primary_font: Arc::new(primary_font),
             selected_fonts: Arc::from(selected_fonts),
-            selected_before_primary: config.custom_font_family.is_empty()
-                && config.custom_font_file_path.is_empty(),
+            selected_before_primary,
             fallback_fonts: Arc::new(Mutex::new(SystemFontFallback::new(next_font_id))),
             glyph_cache: Arc::new(Mutex::new(GlyphCache::new())),
             text_layout_cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn primary_font(&self) -> Option<&DanmakuFontFace> {
+        self.primary_font
+            .get_or_init(|| load_default_font().map(|font| DanmakuFontFace::new(0, font)))
+            .as_ref()
     }
 
     pub fn measure(&self, text: &str, font_size: f32) -> TextMeasure {
@@ -1366,7 +1382,7 @@ impl DanmakuTextRasterizer {
     }
 
     fn measure_line(&self, text: &str, font_size: f32) -> TextMeasure {
-        if self.primary_font.is_none() {
+        if !text.is_empty() && self.primary_font().is_none() {
             let metrics = self.shaper.measure(text, font_size);
             return TextMeasure {
                 width: metrics.width.max(1.0),
@@ -1381,8 +1397,7 @@ impl DanmakuTextRasterizer {
     fn recycle_caches_if_needed(&mut self) {
         let restart_fonts = self.fallback_fonts.is_poisoned();
         if restart_fonts {
-            let next_id = u32::from(self.primary_font.is_some())
-                .saturating_add(self.selected_fonts.len() as u32);
+            let next_id = 1u32.saturating_add(self.selected_fonts.len() as u32);
             self.fallback_fonts = Arc::new(Mutex::new(SystemFontFallback::new(next_id)));
         }
         let over_budget = restart_fonts
@@ -1411,7 +1426,7 @@ impl DanmakuTextRasterizer {
             #[cfg(target_arch = "wasm32")]
             if color_glyph::is_emoji(ch) {
                 width += font_size * BROWSER_EMOJI_ADVANCE;
-                if let Some(primary) = &self.primary_font {
+                if let Some(primary) = self.primary_font() {
                     let line = primary
                         .font
                         .as_scaled(px_scale_for_em(primary.font.as_ref(), font_size));
@@ -1441,8 +1456,7 @@ impl DanmakuTextRasterizer {
             width += scaled.h_advance(glyph_id).max(0.0);
             // A comment of emoji alone keeps the height of a line of text.
             let line_face = self
-                .primary_font
-                .as_ref()
+                .primary_font()
                 .filter(|_| color_glyph::is_emoji(ch))
                 .unwrap_or(&face);
             let line = line_face
@@ -1584,7 +1598,7 @@ impl DanmakuTextRasterizer {
         {
             return Some(face);
         }
-        if let Some(font) = &self.primary_font {
+        if let Some(font) = self.primary_font() {
             if font.has_glyph(ch) {
                 return Some(font.clone());
             }
@@ -2579,8 +2593,7 @@ mod tests {
             .filter_map(char::from_u32)
             .filter(|&ch| {
                 rasterizer
-                    .primary_font
-                    .as_ref()
+                    .primary_font()
                     .is_some_and(|face| face.has_glyph(ch))
             })
             .take(1536)
@@ -3424,6 +3437,27 @@ mod tests {
         assert_eq!(reference, Duration::from_secs(10));
         assert_eq!(wide, Duration::from_secs(13));
         assert_eq!(retina_reference, reference);
+    }
+
+    #[test]
+    fn default_font_waits_for_text_and_is_shared_with_the_planner() {
+        let mut engine =
+            DfmLayoutEngine::new(DanmakuTimeline::default(), DanmakuLayoutConfig::default());
+        let viewport = DanmakuViewport::new(640, 360);
+        assert!(engine.prepare(viewport, 1).items().is_empty());
+        let mut planner = engine.detached();
+        planner.rasterizer.measure("", 24.0);
+        assert!(engine.rasterizer.primary_font.get().is_none());
+        assert!(planner.rasterizer.primary_font.get().is_none());
+
+        planner.set_timeline(
+            DanmakuTimeline::new(vec![item(0.0, "hello", DanmakuMode::Top)]).unwrap(),
+        );
+        assert_eq!(planner.prepare(viewport, 2).items().len(), 1);
+        assert!(matches!(
+            engine.rasterizer.primary_font.get(),
+            Some(Some(_))
+        ));
     }
 
     #[test]

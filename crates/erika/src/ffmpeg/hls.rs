@@ -7,6 +7,65 @@ use super::*;
 use crate::source::SourceCancellation;
 use std::collections::HashMap;
 
+// HTTP custom IO has no MIME type to give FFmpeg. Its HLS probe rejects
+// extensionless URLs even when these playlist tags are present. A plain M3U
+// channel list shares the header and EXTINF, but has no HLS-specific tags.
+fn is_playlist(prefix: &[u8]) -> bool {
+    let mut lines = prefix.split(|&byte| byte == b'\n');
+    matches!(lines.next(), Some(b"#EXTM3U" | b"#EXTM3U\r"))
+        && lines.any(|line| {
+            line.starts_with(b"#EXT-X-STREAM-INF:")
+                || line.starts_with(b"#EXT-X-TARGETDURATION:")
+                || line.starts_with(b"#EXT-X-MEDIA-SEQUENCE:")
+        })
+}
+
+/// Peek inside the existing AVIO buffer before opening a fresh HTTP input.
+/// Start with FFmpeg's first probe size. Stay within the AVIO seek-back
+/// window even when many alternate renditions precede the first variant.
+pub(super) unsafe fn input_format(pb: *mut sys::AVIOContext) -> Result<*const sys::AVInputFormat> {
+    let mut prefix = [0u8; 2048];
+    let n = unsafe { sys::avio_read(pb, prefix.as_mut_ptr(), prefix.len() as c_int) };
+    if n <= 0 {
+        // Leave EOF or a source error intact for avformat_open_input.
+        return Ok(ptr::null());
+    }
+    let mut hls = is_playlist(&prefix[..n as usize]);
+    if !hls && n as usize == prefix.len() && prefix.starts_with(b"#EXTM3U") {
+        let mut extended = vec![0; CustomAvio::BUFFER_SIZE / 2];
+        extended[..prefix.len()].copy_from_slice(&prefix);
+        let rest = &mut extended[prefix.len()..];
+        let extra = unsafe { sys::avio_read(pb, rest.as_mut_ptr(), rest.len() as c_int) };
+        if extra > 0 {
+            hls = is_playlist(&extended[..prefix.len() + extra as usize]);
+        }
+    }
+    check(
+        unsafe { sys::avio_seek(pb, 0, SEEK_SET) } as c_int,
+        "avio_seek(probe)",
+    )?;
+    if hls {
+        // A build without HLS returns null, preserving normal auto-detection.
+        return Ok(unsafe { sys::av_find_input_format(c"hls".as_ptr()) });
+    }
+    Ok(ptr::null())
+}
+
+#[test]
+fn only_hls_playlists_get_a_format_hint() {
+    assert!(is_playlist(b"#EXTM3U\r\n#EXT-X-TARGETDURATION:6\r\n"));
+    assert!(is_playlist(
+        b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MEDIA-SEQUENCE:42\n"
+    ));
+    assert!(!is_playlist(
+        b"#EXTM3U\n#EXTINF:-1,TV\nhttps://example.org/ch1\n"
+    ));
+    assert!(!is_playlist(
+        b"#EXTM3U\n#EXTINF:-1,#EXT-X-STREAM-INF:news\n"
+    ));
+    assert!(!is_playlist(b"other\n#EXT-X-TARGETDURATION:6\n"));
+}
+
 type Open = unsafe extern "C" fn(
     *mut sys::AVFormatContext,
     *mut *mut sys::AVIOContext,

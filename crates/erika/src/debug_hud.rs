@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use ab_glyph::{Font, FontArc, Glyph, PxScale, ScaleFont, point};
@@ -72,7 +73,7 @@ pub struct DebugHudSnapshot {
 #[derive(Debug)]
 pub struct DebugHud {
     enabled: bool,
-    font: Option<FontArc>,
+    font: OnceLock<Option<FontArc>>,
     last_refresh: Option<Instant>,
     previous_sample: Option<(Instant, u64, u64)>,
     plane: Option<SubtitleBitmapPlane>,
@@ -82,7 +83,7 @@ impl DebugHud {
     pub fn new() -> Self {
         Self {
             enabled: false,
-            font: crate::danmaku::load_default_font(),
+            font: OnceLock::new(),
             last_refresh: None,
             previous_sample: None,
             plane: None,
@@ -124,6 +125,7 @@ impl DebugHud {
         let lines = hud_lines(&snapshot, decoded_fps, rendered_fps);
         self.plane = self
             .font
+            .get_or_init(crate::danmaku::load_default_font)
             .as_ref()
             .and_then(|font| render_lines(font, &lines, viewport_width, viewport_height));
         self.last_refresh = Some(now);
@@ -473,6 +475,7 @@ mod tests {
         let mut hud = DebugHud::new();
         let now = Instant::now();
         assert!(hud.update(now, 1920, 1080, snapshot(1, 1)).is_none());
+        assert!(hud.font.get().is_none());
         hud.set_enabled(true);
         let first = hud.update(now, 1920, 1080, snapshot(1, 1)).cloned();
         let second = hud
