@@ -247,10 +247,10 @@ Cargo 不会继承依赖仓库里的 `[patch.crates-io]`。Vulkan 直接导入�
 
 ```toml
 [dependencies]
-erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.7", features = ["wgpu"] }
+erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.4.0", features = ["wgpu"] }
 
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.7" }
+wgpu-hal = { git = "https://github.com/AimesSoft/liberika", tag = "v0.4.0" }
 ```
 
 使用本地 checkout 时，把补丁替换为

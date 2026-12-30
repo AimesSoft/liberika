@@ -126,10 +126,10 @@ Vulkan の直接インポートでは外部画像の初期化済み内容を保�
 
 ```toml
 [dependencies]
-erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.7", features = ["wgpu"] }
+erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.4.0", features = ["wgpu"] }
 
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.7" }
+wgpu-hal = { git = "https://github.com/AimesSoft/liberika", tag = "v0.4.0" }
 ```
 
 ローカル checkout ではパッチを

@@ -2,7 +2,18 @@
 
 [English](CHANGELOG.md) · [日本語](CHANGELOG.ja.md)
 
-## Unreleased
+## 0.4.0 - 2026-12-31
+
+### 升级说明
+
+- `OutputFallbackReason` 和 Dart 的 `ErikaOutputFallbackReason` 新增三个 HDR10 相关取值，穷举匹配需要补上对应分支。
+- 用结构体字面量构造 `MediaRequest` 的 Rust 代码需要补上新字段，也可改用 `MediaRequest::new(uri)`。
+- C 函数签名、结构体布局和已有枚举值保持不变。
+
+### Windows
+
+- Windows 10 1607 及以上版本中，原输出设备仍连接时，播放也会跟随系统默认输出设备切换（#275）。
+- 仅当桌面输出处于 HDR 模式时才以 HDR10 呈现（#315）。
 
 ### 渲染
 
@@ -23,6 +34,12 @@
 - Android 和鸿蒙共用音频回调、变速及设备恢复逻辑。批量搬运 PCM 降低队列开销，分批读取时媒体时间不再累积取整误差。
 - 原生音频输出与时钟反馈可在渲染停顿时继续工作。纯音频和后台播放无需等待首帧。自然结束时先播完最后的 PCM，包括短片尾和变速处理保留的音频。
 - Linux 在 PulseAudio 断线后最多重连 5 次，保留队列内容及暂停状态。
+- 打开媒体时按语言、用途和格式选择音轨与字幕。Rust 宿主可设置 `MediaRequest::preferred_audio_languages` 和 `preferred_subtitle_languages`，Web 的 `player.open` 支持 `preferredAudioLanguages` 和 `preferredSubtitleLanguages`（#319）。
+- Rust 宿主可通过 `MediaRequest::external_subtitles` 随媒体一起打开外挂字幕，使其参与初始选轨。
+- 位图字幕的画布高于视频画面时不再被裁切，例如 2.39:1 视频搭配 16:9 的 PGS 字幕（#312）。
+- 系统字体改为在弹幕或调试 HUD 首次需要文字时才枚举，不再拖慢桌面端启动（#317）。
+- 原生后端切换播放速度时不再出现爆音或断流。
+- Linux 为 PulseAudio 输出增加预缓冲，不再要求服务器压低设备延迟，首次断流后会请求更大的缓冲区，用于改善 PipeWire 上的爆音（#316）。
 
 ### HTTP 来源
 
@@ -30,6 +47,8 @@
 - 单次打开的 HTTP(S) 请求可以经 `http://host:port` 代理发出（`ErikaOpenOptions.http_proxy`、
   JSON 参数 `httpProxy`、`ErikaPlayer.open(httpProxy:)`、ArkTS 的 `ErikaOpenOptions.httpProxy`）。
   回环地址不走代理。
+- 可打开 URL 不带扩展名的 HLS 播放列表和分片（#318）。
+- 复用首个 HTTP 响应和已验证的区间，缩短起播和跳转等待（#310）。
 
 ### 弹幕
 
@@ -49,6 +68,8 @@
 - 适配浏览器对 H.264 传输流的封装要求，WebGPU 无法直接上传视频帧时复用画布中转。浏览器测试增加 Firefox 和 WebKit。
 - 跳转时隐藏预解码的中间帧，解码队列腾出空间后及时恢复送帧。截图会等待新位置的画面，`stats.presentedVideoTime` 提供实际显示时间戳。
 - 调整播放速度时保持音调。worker 用编译进 `media.wasm` 的 SoundTouch 处理音频，与原生后端一致，高倍速下音频不再断续（#306）。
+- 音频改为连续重采样，经 AudioWorklet 播放以消除杂音，不支持 AudioWorklet 时回退到无缝拼接的缓冲源。音轨中没有数据的区间也能继续播放，例如音频早于视频结束时（#323）。
+- Flutter 插件支持 Web（#301）。
 
 ## 0.3.9 - 2026-12-09
 

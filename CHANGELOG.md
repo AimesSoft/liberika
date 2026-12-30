@@ -2,7 +2,18 @@
 
 [中文](CHANGELOG.zh.md) · [日本語](CHANGELOG.ja.md)
 
-## Unreleased
+## 0.4.0 - 2026-12-31
+
+### Upgrading
+
+- `OutputFallbackReason` and Dart's `ErikaOutputFallbackReason` have three new HDR10 values. Exhaustive matches need to handle them.
+- Rust code that builds `MediaRequest` with a struct literal needs the new fields. `MediaRequest::new(uri)` fills them in.
+- C function signatures, struct layouts and existing enum values are unchanged.
+
+### Windows
+
+- On Windows 10 1607 and later, playback follows a change of the default output device while the previous device stays connected (#275).
+- HDR10 is presented only when the desktop output is in HDR mode (#315).
 
 ### Renderer
 
@@ -23,6 +34,12 @@
 - Android and HarmonyOS now share audio callbacks, rate conversion and recovery. Bulk PCM transfers reduce queue overhead and keep timestamps independent of callback size.
 - Native audio delivery and clock feedback continue between display ticks. Audio-only and background playback start without a video frame. Natural completion waits for the final PCM, including short clips and SoundTouch tails at non-unit speeds.
 - Linux retries a lost PulseAudio connection up to five times, preserving queued audio and pause state.
+- Opening media ranks audio and subtitle tracks by language, role and format. Rust hosts set `MediaRequest::preferred_audio_languages` and `preferred_subtitle_languages`; Web takes `preferredAudioLanguages` and `preferredSubtitleLanguages` in `player.open` (#319).
+- Rust hosts can open external subtitles together with the media through `MediaRequest::external_subtitles`, so that they take part in the initial choice.
+- Bitmap subtitles authored on a taller canvas than the picture, such as 16:9 PGS on a 2.39:1 video, are no longer cropped (#312).
+- System fonts are enumerated when danmaku or the debug HUD first needs text instead of during presenter creation, which shortens desktop startup (#317).
+- Changing the playback rate no longer causes clicks or underruns on native backends.
+- Linux prebuffers PulseAudio output, no longer asks the server to shrink the device latency, and requests a larger buffer after the first underrun. This targets crackling on PipeWire (#316).
 
 ### HTTP sources
 
@@ -31,6 +48,8 @@
   (`ErikaOpenOptions.http_proxy`, the `httpProxy` JSON argument,
   `ErikaPlayer.open(httpProxy:)`, ArkTS `ErikaOpenOptions.httpProxy`). Loopback
   hosts are never proxied.
+- HLS playlists and segments open from URLs without a file extension (#318).
+- Reuse the initial HTTP response and verified ranges to reduce startup and seek latency (#310).
 
 ### Danmaku
 
@@ -50,6 +69,8 @@
 - Adapt H.264 transport streams for WebCodecs and reuse a canvas when WebGPU cannot copy a frame directly. Browser regression now also runs on Firefox and WebKit.
 - Keep preroll off screen during seeks and resume decoding as soon as there is room. PNG capture waits for a picture at the new position. `stats.presentedVideoTime` reports the displayed timestamp.
 - Playback-rate changes preserve pitch. The worker time-stretches audio with SoundTouch compiled into `media.wasm`, like the native backends, and audio no longer gaps at high rates (#306).
+- Audio is resampled as one continuous stream and played through an AudioWorklet to remove crackling. Without AudioWorklet support it falls back to joined buffer sources. Playback also continues where the audio track has no packets, such as when it ends before the video (#323).
+- The Flutter plugin supports Web (#301).
 
 ## 0.3.9 - 2026-12-09
 

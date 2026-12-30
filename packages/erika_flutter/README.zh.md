@@ -12,7 +12,7 @@ macOS、Windows、Linux、tvOS、HarmonyOS 和 Web。
 
 ```yaml
 dependencies:
-  erika_flutter: ^0.3.9
+  erika_flutter: ^0.4.0
 ```
 
 除 Linux 和 Web 外，各平台都会在构建时自动下载原生运行库（见 [Linux](#linux) 和 [Web](#web)）。
@@ -162,7 +162,7 @@ if (gpu != null) await ErikaPlayer.setPreferredGraphicsAdapter(gpu.luid);
 
 ### Linux
 
-从 [0.3.9 Release](https://github.com/AimesSoft/liberika/releases/tag/v0.3.9) 下载 Linux
+从 [0.4.0 Release](https://github.com/AimesSoft/liberika/releases/tag/v0.4.0) 下载 Linux
 压缩包：选择 x64 或 ARM64，`bundled`（内置 FFmpeg）或 `system`（使用系统的 FFmpeg 8）。
 运行 `flutter build linux` 之前，把 `ERIKA_LIBRARY_DIR` 设为其中的 `lib/` 目录。
 硬件解码在 NVIDIA 上使用 NVDEC，在 Intel 和 AMD 上使用 VA-API。依赖见

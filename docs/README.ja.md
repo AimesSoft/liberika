@@ -2,15 +2,13 @@
 
 # liberika ドキュメント
 
-現在の導入ガイドは **0.3.7** を基準としています。まず使用する SDK のインストールと
+現在の導入ガイドは **0.4.0** を基準としています。まず使用する SDK のインストールと
 利用ガイドを読み、描画ホストの作成やカーネルの開発には以下の資料を参照してください。
 
-ブラウザー / WASM バックエンドは Erika Web に統合され、MKV の ASS 字幕と添付フォント、libass、Rust 弾幕、WebGL2 合成、WebCodecs デコードに対応します。完全なランタイムはソースからビルドするか Release の Web アーカイブをダウンロードできます。構築と配置は [Web ガイド](web.ja.md) を参照してください。npm には未公開です。
+ブラウザー / WASM バックエンドは Erika Web に統合され、MKV の ASS 字幕と添付フォント、libass、Rust 弾幕、WebGPU または WebGL2 での合成に対応します。映像と音声は WebCodecs でデコードし、未対応のトラックでは FFmpeg WASM を必要に応じて読み込みます。npm の `@aimessoft/liberika-web`、Release の Web アーカイブ、ソースからのビルドのいずれでも導入できます。詳細は [Web ガイド](web.ja.md) を参照してください。
 
-0.3.5 の Windows / 外部字幕修正、0.3.6 のフォントとカラー Emoji、0.3.7 の Linux
-アーカイブ、mode 7 と dma-buf 出力は[更新履歴](../CHANGELOG.ja.md)に記載しています。
-2026-11-16 時点で Flutter、Swift SDK、OHPM はいずれも 0.3.7 を公開済みです。
-未リリースの変更は更新履歴の Unreleased に分けています。
+各バージョンの変更と移行方法は[更新履歴](../CHANGELOG.ja.md)に、未リリースの変更は
+その Unreleased に記載しています。
 
 ## 導入
 

@@ -18,6 +18,18 @@ Two runnable references accompany this guide:
 (Win32 + `HWND`). They drive the Rust `PresenterRuntime` directly; the C-ABI
 calls below are the 1:1 equivalents.
 
+## Upgrading to 0.4.0
+
+- **HDR fallback reasons:** `ErikaOutputFallbackReason` gains values 9–11 at the
+  end. Existing values are unchanged. Hosts with exhaustive handling need the new cases.
+- **Initial tracks:** opening media ranks audio and subtitle tracks by language
+  tag, role and format, so the default choice can differ from 0.3.9. Select a
+  track explicitly after opening if the host needs a fixed one.
+- **Subtitle placement:** `erika_presenter_set_subtitle_layout` can use the full
+  output including black bars. Subtitles still follow the picture by default.
+- **HTTP proxy:** `ErikaOpenOptions.http_proxy` takes the former reserved slot and
+  leaves the struct layout unchanged. Hosts that zero the struct need no change.
+
 ## Upgrading through 0.3.5–0.3.7
 
 - **External subtitles (0.3.5):** repeated leading UTF-8 BOMs are normalized.

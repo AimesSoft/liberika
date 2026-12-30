@@ -227,10 +227,10 @@ Pin the dependency and patch to the **same tag or commit**, for example:
 
 ```toml
 [dependencies]
-erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.7", features = ["wgpu"] }
+erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.4.0", features = ["wgpu"] }
 
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.7" }
+wgpu-hal = { git = "https://github.com/AimesSoft/liberika", tag = "v0.4.0" }
 ```
 
 For a local checkout, replace the patch with
