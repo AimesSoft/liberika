@@ -69,6 +69,7 @@ static void disconnect_server(ErikaPulse *output) {
     if (output->stream) {
         pa_stream_set_state_callback(output->stream, NULL, NULL);
         pa_stream_set_write_callback(output->stream, NULL, NULL);
+        pa_stream_set_underflow_callback(output->stream, NULL, NULL);
         pa_stream_disconnect(output->stream);
         pa_stream_unref(output->stream);
         output->stream = NULL;
@@ -100,24 +101,34 @@ static void write_audio(pa_stream *stream, size_t requested, void *data) {
     ErikaPulse *output = data;
     if (output->state != READY || requested == 0)
         return;
-    void *buffer = NULL;
-    size_t length = requested;
-    if (pa_stream_begin_write(stream, &buffer, &length) < 0) {
-        lost(output, context_error(output));
-        return;
+    const size_t frame_bytes = pa_frame_size(&output->spec);
+    requested -= requested % frame_bytes;
+    /* begin_write can return less than the server requested. Submit each
+       complete chunk before reserving another, without splitting frames. */
+    while (requested > 0 && output->state == READY) {
+        void *buffer = NULL;
+        size_t length = requested;
+        if (pa_stream_begin_write(stream, &buffer, &length) < 0) {
+            lost(output, context_error(output));
+            return;
+        }
+        if (!buffer || length > requested) {
+            pa_stream_cancel_write(stream);
+            lost(output, PA_ERR_INVALID);
+            return;
+        }
+        length -= length % frame_bytes;
+        if (length == 0) {
+            pa_stream_cancel_write(stream);
+            return;
+        }
+        output->fill(output->userdata, buffer, length / sizeof(float));
+        if (pa_stream_write(stream, buffer, length, NULL, 0, PA_SEEK_RELATIVE) < 0) {
+            lost(output, context_error(output));
+            return;
+        }
+        requested -= length;
     }
-    if (length == 0) {
-        pa_stream_cancel_write(stream);
-        return;
-    }
-    if (!buffer || length % pa_frame_size(&output->spec) != 0) {
-        pa_stream_cancel_write(stream);
-        lost(output, PA_ERR_INVALID);
-        return;
-    }
-    output->fill(output->userdata, buffer, length / sizeof(float));
-    if (pa_stream_write(stream, buffer, length, NULL, 0, PA_SEEK_RELATIVE) < 0)
-        lost(output, context_error(output));
 }
 
 static void control_completed(pa_stream *stream, int success, void *data) {
@@ -162,6 +173,34 @@ static void stream_changed(pa_stream *stream, void *data) {
         pa_threaded_mainloop_signal(output->loop, 0);
 }
 
+static pa_buffer_attr playback_buffer(const pa_sample_spec *spec, pa_usec_t target) {
+    return (pa_buffer_attr){
+        .maxlength = (uint32_t)-1,
+        .tlength = (uint32_t)pa_usec_to_bytes(target, spec),
+        .prebuf = (uint32_t)pa_usec_to_bytes(target / 2, spec),
+        .minreq = (uint32_t)-1,
+        .fragsize = (uint32_t)-1,
+    };
+}
+
+/* The media clock follows callback consumption. Keep the initial queue
+   short on healthy sinks and double it at most once per stream if it runs
+   dry. Failure to negotiate more space need not interrupt playback. */
+static void underflow(pa_stream *stream, void *data) {
+    ErikaPulse *output = data;
+    if (output->state != READY || !output->running)
+        return;
+    pa_stream_set_underflow_callback(stream, NULL, NULL);
+    pa_buffer_attr attr = playback_buffer(&output->spec, 80000);
+    /* A large sink quantum may already require a longer server queue. */
+    const pa_buffer_attr *current = pa_stream_get_buffer_attr(stream);
+    if (!current || current->tlength >= attr.tlength)
+        return;
+    pa_operation *op = pa_stream_set_buffer_attr(stream, &attr, NULL, NULL);
+    if (op)
+        pa_operation_unref(op);
+}
+
 static void context_changed(pa_context *context, void *data) {
     ErikaPulse *output = data;
     pa_context_state_t state = pa_context_get_state(context);
@@ -179,16 +218,12 @@ static void context_changed(pa_context *context, void *data) {
     }
     pa_stream_set_state_callback(output->stream, stream_changed, output);
     pa_stream_set_write_callback(output->stream, write_audio, output);
-    pa_buffer_attr attr = {
-        .maxlength = (uint32_t)-1,
-        .tlength = (uint32_t)pa_usec_to_bytes(40000, &output->spec),
-        .prebuf = 0,
-        .minreq = (uint32_t)pa_usec_to_bytes(10000, &output->spec),
-        .fragsize = (uint32_t)-1,
-    };
+    pa_stream_set_underflow_callback(output->stream, underflow, output);
+    /* Specify server buffering separately from the device latency. */
+    pa_buffer_attr attr = playback_buffer(&output->spec, 40000);
     if (pa_stream_connect_playback(output->stream, NULL, &attr,
             PA_STREAM_START_CORKED | PA_STREAM_INTERPOLATE_TIMING |
-            PA_STREAM_AUTO_TIMING_UPDATE | PA_STREAM_ADJUST_LATENCY,
+            PA_STREAM_AUTO_TIMING_UPDATE,
             NULL, NULL) < 0)
         lost(output, context_error(output));
 }
