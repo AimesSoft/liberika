@@ -11,9 +11,13 @@ import { WebGpuRenderer } from "./renderer_webgpu.js";
 import { Source } from "./source.js";
 import { AudioCoverage, PacketQueue, READ_PACKET } from "./packet_queue.js";
 import { VideoFrames } from "./video_frames.js";
-import { supportedAudio, supportedVideo, videoPacketGate } from "./codecs.js";
+import { videoPacketGate } from "./codecs.js";
+import { decoderSelector, SoftwareDecoder } from "./software_decoder.js";
+import createSoftware from "./software.js";
 import { rankAudioTracks, rankSubtitleTracks } from "./track_selection.js";
 
+const selectDecoder = decoderSelector(createSoftware);
+const backend = (config) => config?.software ? "ffmpeg-wasm" : "webcodecs";
 let fallbackFamily = "";
 let emojiCanvas;
 
@@ -334,7 +338,7 @@ function makeDecoders() {
     schedulePump();
   };
   acceptVideoPacket = videoPacketGate(videoTrack, videoConfig);
-  video = new VideoDecoder({
+  const videoInit = {
     output(frame) {
       if (epoch !== generation) {
         frame.close();
@@ -348,11 +352,16 @@ function makeDecoders() {
       if (epoch !== generation) return;
       failDecoding(error, `Video decoder: ${error}`);
     },
-  });
-  video.ondequeue = resume;
-  video.configure(videoConfig);
+  };
+  if (videoConfig.software) {
+    video = new SoftwareDecoder(videoConfig.software, videoTrack, videoInit.output);
+  } else {
+    video = new VideoDecoder(videoInit);
+    video.ondequeue = resume;
+    video.configure(videoConfig);
+  }
   if (audioTrack) {
-    audio = new AudioDecoder({
+    const audioInit = {
       output(data) {
         try {
           if (epoch !== generation) return;
@@ -368,6 +377,10 @@ function makeDecoders() {
           if (count <= 0) return;
           const planes = [];
           for (let ch = 0; ch < data.numberOfChannels; ch++) {
+            if (data.planes) {
+              planes.push(data.planes[ch].slice(skip, skip + count));
+              continue;
+            }
             const plane = new Float32Array(count);
             data.copyTo(plane, {
               planeIndex: ch,
@@ -409,58 +422,35 @@ function makeDecoders() {
           }
           stats.decodedAudio++;
         } finally {
-          data.close();
+          data.close?.();
         }
       },
       error(error) {
         if (epoch !== generation) return;
         failDecoding(error, `Audio decoder: ${error}`);
       },
-    });
-    audio.ondequeue = resume;
-    audio.configure(audioConfig);
+    };
+    if (audioConfig.software) {
+      audio = new SoftwareDecoder(audioConfig.software, audioTrack, audioInit.output);
+    } else {
+      audio = new AudioDecoder(audioInit);
+      audio.ondequeue = resume;
+      audio.configure(audioConfig);
+    }
   }
 }
-async function selectTracks(videoId, audioId, preferredAudioLanguages = []) {
-  const videos = info.tracks.filter(
-    (t) => t.type === "video" && (videoId == null || t.id === videoId),
-  );
-  let errors = [];
-  videoTrack = null;
-  for (const t of videos) {
+async function chooseTrack(candidates, required = false) {
+  const errors = [];
+  for (const track of candidates) {
     try {
-      videoConfig = await supportedVideo(t, globalThis.VideoDecoder, hardwareDecode);
-      videoTrack = t;
-      break;
+      return [track, await selectDecoder(track, hardwareDecode)];
     } catch (e) {
       errors.push(String(e));
     }
   }
-  if (!videoTrack) throw new Error(errors.join("; ") || "No video track");
-  audioTrack = null;
-  if (
-    audioId != null &&
-    audioId !== -1 &&
-    !info.tracks.some((t) => t.type === "audio" && t.id === audioId)
-  )
-    throw new Error("Unknown audio track");
-  const audios =
-    audioId == null
-      ? rankAudioTracks(info.tracks, preferredAudioLanguages)
-      : info.tracks.filter((t) => t.type === "audio" && t.id === audioId);
-  errors = [];
-  if (audioId !== -1)
-    for (const t of audios) {
-      try {
-        audioConfig = await supportedAudio(t);
-        audioTrack = t;
-        break;
-      } catch (e) {
-        errors.push(String(e));
-      }
-    }
-  if (audioId !== -1 && audios.length && !audioTrack)
-    throw new Error(errors.join("; "));
+  if (errors.length) throw new Error(errors.join("; "));
+  if (required) throw new Error("No video track");
+  return [null, null];
 }
 function schedulePump() {
   if (scheduled || !loaded || (flushed && !scanning) || decodeError) return;
@@ -502,10 +492,13 @@ async function pump() {
   const feed = (p) => {
     if (p.stream === videoTrack.id) {
       if (!acceptVideoPacket(p)) return;
+      // Synchronous decode needs no in-flight credits. A non-coded VOP
+      // may never produce a picture to return a credit.
+      if (videoConfig.software) return video.decode(p);
       const chunk = { timestamp: p.timestamp, type: p.type, data: p.data };
       if (p.duration > 0) chunk.duration = p.duration;
-      video.decode(new EncodedVideoChunk(chunk));
       frames.submitted(performance.now(), videoTrack.codec, p.data);
+      video.decode(new EncodedVideoChunk(chunk));
     } else if (audio) {
       // The demuxer read back for video keyframes and subtitles. Don't
       // spend decoder time on audio that ends well before the seek
@@ -514,6 +507,7 @@ async function pump() {
       // blocks and opens a startup gap.
       if (p.timestamp + (p.duration || 100000) < (seekTarget - 0.1) * 1e6) return;
       audioCoverage.fed = Math.max(audioCoverage.fed, (p.timestamp + p.duration) / 1e6);
+      if (audioConfig.software) return audio.decode(p);
       const chunk = { timestamp: p.timestamp, type: "key", data: p.data };
       if (p.duration > 0) chunk.duration = p.duration;
       audio.decode(new EncodedAudioChunk(chunk));
@@ -555,6 +549,10 @@ async function pump() {
     const ptr = media._erika_packet_data();
     const packet = pendingPackets.accept({
       stream,
+      ...((isVideo ? videoConfig : audioConfig).software && {
+        pts: Math.round(media._erika_packet_pts()),
+        dts: Math.round(media._erika_packet_dts()),
+      }),
       timestamp: Math.round(media._erika_packet_time()),
       duration: Math.max(0, Math.round(media._erika_packet_duration())),
       type: media._erika_packet_key() ? "key" : "delta",
@@ -745,7 +743,8 @@ const methods = {
       }
       bytesCall("erika_add_font", fallback, "fallback");
     }
-    await selectTracks(null, null, preferredAudioLanguages);
+    [videoTrack, videoConfig] = await chooseTrack(info.tracks.filter((t) => t.type === "video" && !t.attachedPic), true);
+    [audioTrack, audioConfig] = await chooseTrack(rankAudioTracks(info.tracks, preferredAudioLanguages));
     makeDecoders();
     // Rank only playable tracks. A failed optional decoder should not
     // prevent opening another candidate or playing the video.
@@ -783,9 +782,10 @@ const methods = {
       audioTrack: audioTrack?.id ?? null,
       subtitleTrack: sub?.id ?? null,
       decoder: videoConfig.codec,
-      backend: "webcodecs",
+      backend: backend(videoConfig),
+      audioBackend: audioTrack ? backend(audioConfig) : null,
       renderer: renderer.backend,
-      hardwarePreference: videoConfig.hardwareAcceleration,
+      hardwarePreference: videoConfig.hardwareAcceleration ?? "prefer-software",
     };
   },
   async setRate({ rate }) {
@@ -818,9 +818,18 @@ const methods = {
     schedulePump();
   },
   async audioTrack({ id, seconds, epoch }) {
-    await selectTracks(videoTrack.id, id);
+    const track = info.tracks.find((t) => t.type === "audio" && t.id === id);
+    if (id !== -1 && !track) throw new Error("Unknown audio track");
+    try {
+      [audioTrack, audioConfig] = await chooseTrack(track ? [track] : []);
+    } catch (error) {
+      // The host already reset its audio clock. Re-prime the previous track
+      // with the new epoch even if the requested decoder could not be loaded.
+      await methods.seek({ seconds, epoch });
+      return { selectionError: String(error) };
+    }
     await methods.seek({ seconds, epoch });
-    return audioTrack?.id ?? null;
+    return { audioTrack: audioTrack?.id ?? null, audioBackend: audioTrack ? backend(audioConfig) : null };
   },
   async subtitleTrack({ id, seconds, epoch }) {
     send("log", { message: "web subtitle select" });

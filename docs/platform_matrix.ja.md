@@ -13,13 +13,13 @@
 | Android | 8 / API 26 | MediaCodec / ソフトウェア + wgpu | AAudio | 4 ABI；Flutter |
 | OpenHarmony | API 18 | AVCodec / ソフトウェア + wgpu | OHAudio | arm64；Flutter / ArkTS OHPM |
 | Linux（実験的） | glibc 2.35；system は FFmpeg 8 共有ライブラリも必要 | NVDEC / VA-API / ソフトウェア + wgpu | PulseAudio / pipewire-pulse | x64 / ARM64 × bundled / system；Rust / C ABI / Flutter |
-| ブラウザ | HTTPS / localhost、WebCodecs 動画・音声、OffscreenCanvas、WebGPU または WebGL2、Web Audio | WebCodecs + WebGPU / WebGL2 | Web Audio | npm `@aimessoft/liberika-web`、Release アーカイブ、または JS / WASM ソースビルド |
+| ブラウザ | HTTPS / localhost、`VideoFrame`、OffscreenCanvas、WebGPU または WebGL2、Web Audio | WebCodecs / FFmpeg WASM + WebGPU / WebGL2 | Web Audio | npm `@aimessoft/liberika-web`、Release アーカイブ、または JS / WASM ソースビルド |
 
 ネイティブプラットフォームは C ABI Presenter を提供し、ブラウザは JavaScript / TypeScript の `Player` を使用します。ハードウェアデコードの可否はコーデック、デバイス、ドライバに依存し、ブラウザのコーデック設定は実行時に対応を確認します。
 
 ## ブラウザ再生
 
-音声と映像は WebCodecs がデコードします。FFmpeg WASM は MPEG-TS の Annex B H.264 / HEVC と ADTS AAC を読み取れます。WebGPU を優先し、使えない場合は WebGL2 で描画します。Rust DFM の弾幕と libass の字幕には個別に 2 倍のスーパーサンプリングを使えます。埋め込み ASS/SSA と添付フォント、SubRip、WebVTT、UTF-8 テキスト、MP4 時刻付きテキストと埋め込み PGS、DVD（VobSub）、DVB 字幕に対応します。外部字幕には ASS/SSA、SRT、WebVTT が使えます。大きなリモートファイルには HTTP Range が必要です。
+音声と映像はトラックごとに WebCodecs を優先し、非対応の場合は FFmpeg WASM を読み込みます。FFmpeg WASM は MPEG-TS の Annex B H.264 / HEVC と ADTS AAC を読み取れます。WebGPU を優先し、使えない場合は WebGL2 で描画します。Rust DFM の弾幕と libass の字幕には個別に 2 倍のスーパーサンプリングを使えます。埋め込み ASS/SSA と添付フォント、SubRip、WebVTT、UTF-8 テキスト、MP4 時刻付きテキストと埋め込み PGS、DVD（VobSub）、DVB 字幕に対応します。外部字幕には ASS/SSA、SRT、WebVTT が使えます。大きなリモートファイルには HTTP Range が必要です。
 
 出力は SDR です。WebGPU は ArtCNN、Anime4K、FSR 1.0 とカスタム超解像モデルに対応し、WebGL2 は元の解像度で描画します。ブラウザー版は HDR/EDR と Dolby Vision 処理に未対応です。コーデックの要件とシークの制限は[ブラウザーガイド](web.ja.md)を参照してください。
 

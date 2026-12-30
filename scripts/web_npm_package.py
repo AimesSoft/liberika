@@ -18,7 +18,7 @@ RUNTIME = ['index.js', 'index.d.ts', 'worker.js', 'renderer.js', 'renderer_webgp
            'codecs.js', 'track_selection.js', 'annexb.js', 'video_frames.js', 'packet_queue.js',
            'subtitle_images.js', 'danmaku_batch.js',
            'erika_core.js', 'erika_core.d.ts', 'erika_core_bg.wasm', 'erika_core_bg.wasm.d.ts',
-           'media.js', 'media.wasm']
+           'media.js', 'media.wasm', 'software_decoder.js', 'software.js', 'software.wasm']
 GUIDES = [(f'WEB-GUIDE{lang}.md', f'web{lang}.md') for lang in ('', '.zh', '.ja')]
 DOCUMENTS = ['README.md', 'LICENSE', *(name for name, _ in GUIDES)]
 NOFONT_NOTE = ('> This is the build without the fallback font. Hand one over with\n'

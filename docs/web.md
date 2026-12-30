@@ -49,7 +49,7 @@ the current setting.
 | Stage | Browser implementation |
 |---|---|
 | Read and demux | Worker reads File/Blob chunks or HTTP ranges; FFmpeg WASM extracts packets, tracks, chapters and attachments |
-| Decode audio/video | Browser WebCodecs receives compressed packets |
+| Decode audio/video | WebCodecs first, then FFmpeg WASM per unsupported track |
 | Render subtitles | Patched libass + FreeType/HarfBuzz/FriBidi in WASM, including MKV font attachments |
 | Render danmaku | Native Rust DFM engine compiled to WASM |
 | Synchronize and present | Web Audio output and media clock; WebGPU (with automatic WebGL2 fallback) composes video, compute super-resolution, subtitles and danmaku |
@@ -58,8 +58,13 @@ Codec configuration is checked at runtime, including profile and dimensions.
 `open(source, { hardwareDecode: false })` requests `prefer-software`; the default
 tries `prefer-hardware`, then `no-preference`. These are browser preferences;
 `info.hardwarePreference` reports the request, not the selected hardware.
-Unsupported codecs produce an explicit error. The WASM build contains no
-audio/video software decoder or server-transcoding fallback.
+If a track has no WebCodecs mapping or fails the capability check, the worker
+loads `software.wasm` on demand (about 2.9 MiB before compression) and reuses it
+across opens. A supported video track can stay on WebCodecs while FFmpeg decodes
+the audio. `info.backend` and `info.audioBackend` report `webcodecs` or
+`ffmpeg-wasm` for video and audio respectively. With audio disabled,
+`info.audioBackend` is `null`. Playback fails if neither decoder supports a
+required track. Errors during playback do not trigger a decoder switch.
 
 ## Build
 
@@ -108,7 +113,7 @@ npm install @aimessoft/liberika-web
 import { Player } from '@aimessoft/liberika-web';
 ```
 
-Vite builds and serves it without configuration: the worker and both WASM
+Vite builds and serves it without configuration: the worker and all three WASM
 files are referenced through `new URL(..., import.meta.url)`, which other
 bundlers that follow that form also pick up. `@aimessoft/liberika-web-nofont` is the
 same package without the fallback font.
@@ -220,7 +225,7 @@ Network transfer approaches the compressed size when the server enables gzip;
 these figures are package sizes, not runtime memory usage.
 
 - Serve the runtime over HTTPS or localhost, with JavaScript module MIME types
-  and `application/wasm` for `.wasm`. Keep the JS, both WASM modules, workers
+  and `application/wasm` for `.wasm`. Keep the JS, all three WASM modules, workers
   and `licenses/` together. The generated `index.html` is an optional demo.
 - Give the canvas a nonzero CSS width and height. `Player` observes its size
   and updates its drawing surface automatically.
@@ -259,7 +264,7 @@ above directly; Bern is only needed for the Erika host integration.
   must expose `Content-Range` for cross-origin requests. The FFmpeg/libass WASM
   module's memory is capped at 512 MiB. No complete-video copy into a virtual
   filesystem is needed.
-- FFmpeg sends compressed packets to WebCodecs. The renderer uploads each selected
+- On the WebCodecs path, FFmpeg passes through compressed packets. The renderer uploads each selected
   `VideoFrame` to WebGPU or WebGL2 without reading video pixels back into WASM.
   The browser controls the underlying copy path. If WebGPU rejects the frame
   type, the renderer reuses a 2D `OffscreenCanvas` for the upload. Closing media
@@ -303,14 +308,19 @@ above directly; Bern is only needed for the Erika host integration.
 ## Current scope
 
 Serve the player over HTTPS or localhost. It uses one worker per player and
-requires WebCodecs video and audio decoders, OffscreenCanvas, Web Audio and
+requires `VideoFrame`, OffscreenCanvas, Web Audio and
 either WebGPU or WebGL2. SharedArrayBuffer and cross-origin isolation are optional.
 
 ### Containers and seeking
 
-The demuxer reads MP4/MOV, Matroska/WebM, MPEG-TS, AVI, FLV and Ogg. The adapters
-handle H.264, HEVC, VP8, VP9, AV1, AAC, Opus, Vorbis, MP3, FLAC and ALAC. Codec
-support depends on the browser's runtime query and the stream configuration.
+The demuxer reads MP4/MOV, Matroska/WebM, MPEG-TS, AVI, FLV and Ogg. The WebCodecs
+adapters handle H.264, HEVC, VP8, VP9, AV1, AAC, Opus, Vorbis, MP3, FLAC and ALAC.
+The software module supports these codecs except AV1, plus MPEG-4 Part 2
+(Xvid/DivX), Microsoft MPEG-4 v1–v3, MJPEG, MPEG-1/2 video, MP2, common PCM formats,
+AC-3, E-AC-3 and DTS. Software decoding uses CPU time to produce RGBA frames
+and downmixes multichannel audio to stereo.
+
+On the WebCodecs path, the worker adapts compressed packets as needed.
 For MPEG-TS, the worker builds `avcC` from H.264 Annex B parameter sets and sends
 length-prefixed units when possible. It tries Annex B if the record cannot be
 built or WebCodecs reports no support. HEVC keeps Annex B framing and ADTS AAC

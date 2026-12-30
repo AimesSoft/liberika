@@ -133,8 +133,9 @@ export async function supportedAudio(track, Decoder = globalThis.AudioDecoder) {
  * VideoToolbox decoder. Subsequent GOPs are decoded normally. */
 export function videoPacketGate(track, config) {
   let waitingForKey = true, leading = false;
-  const hevc = track.codec === "hevc";
-  if ((hevc || track.codec === "h264") && isAnnexB(track.extra)) {
+  // FFmpeg needs the demuxer's original packet framing and handles RASL itself.
+  const hevc = !config?.software && track.codec === "hevc";
+  if ((hevc || (!config?.software && track.codec === "h264")) && isAnnexB(track.extra)) {
     if (!hevc && config?.description) return avcPacketGate();
     return annexBPacketGate(track.extra, hevc);
   }

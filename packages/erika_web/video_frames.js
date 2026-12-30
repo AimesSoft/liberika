@@ -3,6 +3,7 @@
 // the last picture held while waiting for a seek to finish.
 const EARLY_US = 8000;
 const DISPLAY_TARGET = 16;
+const RGBA_BUDGET = 64 * 1024 * 1024;
 const FRAME_LIMIT = 32;
 const DECODER_BUDGET = 24;
 const IDLE_RETRY_MS = 200;
@@ -39,7 +40,16 @@ export class VideoFrames {
   }
 
   get length() { return this.pending.length; }
-  get full() { return this.length >= DISPLAY_TARGET; }
+  get full() {
+    // A 4K software frame alone takes ~32 MiB. Use the decoded dimensions
+    // because some containers report no size until the first picture.
+    const first = this.pending[0];
+    if (first?.format === "RGBA") {
+      const bytes = first.codedWidth * first.codedHeight * 4;
+      if ((this.length + 1) * bytes > RGBA_BUDGET) return true;
+    }
+    return this.length >= DISPLAY_TARGET;
+  }
 
   // decodeQueueSize drops when the codec accepts a chunk, often long
   // before output(). Budget accepted chunks as well as decoded pictures.

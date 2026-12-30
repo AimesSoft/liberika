@@ -14,14 +14,14 @@
 | Android | 8 / API 26 | MediaCodec / 软解 + wgpu | AAudio | 四个 ABI；Flutter |
 | OpenHarmony | API 18 | AVCodec / 软解 + wgpu | OHAudio | arm64；Flutter / ArkTS OHPM |
 | Linux（实验性） | glibc 2.35；system 另需 FFmpeg 8 共享库 | NVDEC / VA-API / 软解 + wgpu | PulseAudio / pipewire-pulse | x64 / ARM64 × bundled / system；Rust / C ABI / Flutter |
-| 浏览器 | HTTPS / localhost；WebCodecs 视频与音频、OffscreenCanvas、WebGPU 或 WebGL2、Web Audio | WebCodecs + WebGPU / WebGL2 | Web Audio | npm `@aimessoft/liberika-web`、Release 预编译归档或源码构建 JS / WASM |
+| 浏览器 | HTTPS / localhost；`VideoFrame`、OffscreenCanvas、WebGPU 或 WebGL2、Web Audio | WebCodecs / FFmpeg WASM + WebGPU / WebGL2 | Web Audio | npm `@aimessoft/liberika-web`、Release 预编译归档或源码构建 JS / WASM |
 
 原生平台提供 C ABI Presenter；浏览器通过 JavaScript / TypeScript `Player` 接入。
 硬件解码能力取决于编码格式、设备及驱动；浏览器会在运行时检查编码配置支持。
 
 ## 浏览器播放
 
-浏览器通过 WebCodecs 解码音视频。FFmpeg WASM 支持读取 MPEG-TS 中的 Annex B H.264 或 HEVC，以及 ADTS AAC。优先使用 WebGPU，必要时回退到 WebGL2。Rust DFM 弹幕和 libass 字幕可分别启用双倍采样。支持内嵌 ASS/SSA 及字体附件、SubRip、WebVTT、UTF-8 纯文本和 MP4 定时文本，内嵌位图字幕支持 PGS、DVD（VobSub）和 DVB。外挂字幕可用 ASS/SSA、SRT 和 WebVTT。大文件远程播放需要 HTTP Range。
+音视频轨道分别优先使用 WebCodecs，不支持时按需加载 FFmpeg WASM 软解。FFmpeg WASM 支持读取 MPEG-TS 中的 Annex B H.264 或 HEVC，以及 ADTS AAC。优先使用 WebGPU，必要时回退到 WebGL2。Rust DFM 弹幕和 libass 字幕可分别启用双倍采样。支持内嵌 ASS/SSA 及字体附件、SubRip、WebVTT、UTF-8 纯文本和 MP4 定时文本，内嵌位图字幕支持 PGS、DVD（VobSub）和 DVB。外挂字幕可用 ASS/SSA、SRT 和 WebVTT。大文件远程播放需要 HTTP Range。
 
 输出为 SDR。WebGPU 支持 ArtCNN、Anime4K、FSR 1.0 和自定义超分模型，WebGL2 按原始分辨率绘制。浏览器后端暂不支持 HDR/EDR 和 Dolby Vision 处理。编码要求与跳转限制见[浏览器指南](web.zh.md)。
 

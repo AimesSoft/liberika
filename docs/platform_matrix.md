@@ -13,13 +13,13 @@ These platforms use 0.3.9 as their baseline. The browser backend is integrated i
 | Android | 8 / API 26 | MediaCodec / software + wgpu | AAudio | Four ABIs; Flutter |
 | OpenHarmony | API 18 | AVCodec / software + wgpu | OHAudio | arm64; Flutter / ArkTS OHPM |
 | Linux (experimental) | glibc 2.35; system mode also needs FFmpeg 8 shared libraries | NVDEC / VA-API / software + wgpu | PulseAudio / pipewire-pulse | x64 / ARM64 × bundled / system; Rust / C ABI / Flutter |
-| Browser | HTTPS / localhost; WebCodecs video and audio, OffscreenCanvas, WebGPU or WebGL2, Web Audio | WebCodecs + WebGPU / WebGL2 | Web Audio | npm `@aimessoft/liberika-web`, prebuilt Release archive, or JS / WASM source build |
+| Browser | HTTPS / localhost; `VideoFrame`, OffscreenCanvas, WebGPU or WebGL2, Web Audio | WebCodecs / FFmpeg WASM + WebGPU / WebGL2 | Web Audio | npm `@aimessoft/liberika-web`, prebuilt Release archive, or JS / WASM source build |
 
 Native platforms provide a C ABI Presenter; browsers use the JavaScript / TypeScript `Player`. Hardware decode depends on the codec, device and driver; browser codec configuration support is checked at runtime.
 
 ## Browser playback
 
-WebCodecs decodes audio and video. FFmpeg WASM reads containers including MPEG-TS with Annex B H.264 or HEVC and ADTS AAC. The renderer uses WebGPU when available and falls back to WebGL2. Rust DFM danmaku and libass subtitles can each use 2× supersampling. Embedded ASS/SSA with attached fonts, SubRip, WebVTT, UTF-8 text and MP4 timed text are supported. Embedded bitmap formats include PGS, DVD (VobSub) and DVB. External scripts can be ASS/SSA, SRT or WebVTT. Large remote files require HTTP Range.
+Each track uses WebCodecs when supported and falls back to FFmpeg WASM on demand. FFmpeg WASM reads containers including MPEG-TS with Annex B H.264 or HEVC and ADTS AAC. The renderer uses WebGPU when available and falls back to WebGL2. Rust DFM danmaku and libass subtitles can each use 2× supersampling. Embedded ASS/SSA with attached fonts, SubRip, WebVTT, UTF-8 text and MP4 timed text are supported. Embedded bitmap formats include PGS, DVD (VobSub) and DVB. External scripts can be ASS/SSA, SRT or WebVTT. Large remote files require HTTP Range.
 
 Output is SDR. WebGPU supports ArtCNN, Anime4K, FSR 1.0 and custom upscalers. WebGL2 renders at native resolution. HDR/EDR and Dolby Vision processing are outside the browser backend's scope. See the [browser guide](web.md) for codec requirements and seek limitations.
 

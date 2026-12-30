@@ -41,6 +41,7 @@
 
 ### Browser
 
+- Load FFmpeg WASM only for tracks unsupported by WebCodecs. Play AVI files with MPEG-4 Part 2, MJPEG, MPEG-2 video, PCM, AC-3 and DTS.
 - Batch danmaku masks in WebGPU and WebGL2, reuse upload buffers and update active animations without rebuilding later comments.
 - Play embedded PGS, DVD and DVB bitmap subtitles. Reuse GPU textures for recurring ASS masks and update colors during fades.
 - Play embedded SubRip, WebVTT, UTF-8 and MP4 timed text. Use `track.subtitleSupported` to list usable subtitle tracks.

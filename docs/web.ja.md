@@ -25,12 +25,14 @@ mode 8 のコード弾幕と mode 9 の BAS は読み飛ばします。[弾幕�
 | 段階 | ブラウザーでの実装 |
 |---|---|
 | 読み込みと分離 | Worker が File/Blob のチャンクまたは HTTP Range を読み、FFmpeg WASM がパケット、トラック、チャプター、添付ファイルを抽出 |
-| 音声・映像デコード | 圧縮パケットをブラウザーの WebCodecs に渡す |
+| 音声・映像デコード | WebCodecs を優先し、未対応のトラックは FFmpeg WASM でデコード |
 | 字幕描画 | パッチ済み libass + FreeType/HarfBuzz/FriBidi を WASM で実行し、MKV 添付フォントも使用 |
 | 弾幕描画 | ネイティブ Rust DFM エンジンを WASM にコンパイル |
 | 同期と表示 | Web Audio による音声出力とメディアクロック、WebGPU または WebGL2 による映像・字幕・弾幕の合成 |
 
-コーデック構成はプロファイルと寸法を含め実行時に確認します。`open(source, { hardwareDecode: false })` は `prefer-software` を要求し、既定では `prefer-hardware`、続いて `no-preference` を試します。これはブラウザーへの希望であり、`info.hardwarePreference` は要求値を示し、実際に選択されたハードウェアは示しません。非対応コーデックでは明示的にエラーになります。WASM ビルドには音声・映像のソフトウェアデコーダーやサーバートランスコードへのフォールバックは含まれません。
+コーデック構成はプロファイルと寸法を含め実行時に確認します。`open(source, { hardwareDecode: false })` は `prefer-software` を要求し、既定では `prefer-hardware`、続いて `no-preference` を試します。これはブラウザーへの希望であり、`info.hardwarePreference` は要求値を示し、実際に選択されたハードウェアは示しません。
+
+WebCodecs に対応する設定がない場合やブラウザーの対応判定に失敗した場合、Worker は必要に応じて `software.wasm`（圧縮前で約 2.9 MiB）を読み込み、次のファイルでも再利用します。映像と音声は個別に選択します。`info.backend`（映像）と `info.audioBackend`（音声）は `webcodecs` または `ffmpeg-wasm` を返します。音声を無効にすると後者は `null` になります。どちらも必要なトラックに対応していない場合はエラーになります。再生中のデコードエラーによる自動切り替えは行いません。
 
 ## ビルド
 
@@ -63,7 +65,7 @@ npm install @aimessoft/liberika-web
 import { Player } from '@aimessoft/liberika-web';
 ```
 
-Vite は設定なしでビルド・開発できます。Worker と両 WASM は `new URL(..., import.meta.url)` で参照しており、この書き方を解釈する他のバンドラーでも同様です。`@aimessoft/liberika-web-nofont` はフォールバックフォントを含まない同じパッケージです。
+Vite は設定なしでビルド・開発できます。Worker と 3 つの WASM は `new URL(..., import.meta.url)` で参照しており、この書き方を解釈する他のバンドラーでも同様です。`@aimessoft/liberika-web-nofont` はフォールバックフォントを含まない同じパッケージです。
 
 バンドラーを使わない場合は、生成したランタイム、またはインストールしたパッケージのディレクトリを、相対パスを保ってサイトの `liberika/` ディレクトリにコピーします。以下はユーザーがローカル MKV を選択し再生するページです。埋め込み ASS と添付フォントは自動で読み込まれます。
 
@@ -146,7 +148,7 @@ await player.configureSubtitles({ scale: 1, supersampling: true });
 
 2026-10-22 のリリースビルドでは再生ランタイムがファイル合計 **10.93 MiB**、各ファイルを gzip レベル 9 で圧縮した合計が **4.56 MiB** でした。両 WASM モジュール、JavaScript ランタイム、完全な組み込みフォールバックフォントを含み、ホスト UI、デモ、ドキュメント、メディアは含みません。重複したフォントコピーを削除する前はそれぞれ 17.00 MiB、7.30 MiB でした。サーバーが gzip を有効にすると転送量は圧縮サイズに近づきます。これらはパッケージサイズであり、実行時メモリ使用量ではありません。
 
-- HTTPS または localhost で配信し、JavaScript モジュールの MIME type と `.wasm` 用の `application/wasm` を設定します。JS、両 WASM モジュール、Worker、`licenses/` を一緒に配置します。生成された `index.html` は任意のデモです。
+- HTTPS または localhost で配信し、JavaScript モジュールの MIME type と `.wasm` 用の `application/wasm` を設定します。JS、3 つの WASM モジュール、Worker、`licenses/` を一緒に配置します。生成された `index.html` は任意のデモです。
 - ホストが提供可能なフォントのバイト列を持っている場合は、`liberika-web-nofont` パッケージか `web build --without-fallback-font` で約 6 MB 削り、`Player.create({ canvas, fallbackFont: { data, index } })` でフォントを渡せます。
 - Canvas にゼロでない CSS 幅と高さを指定します。`Player` はサイズを監視し描画面を自動更新します。
 - リモートメディアはブラウザーからのリクエストを許可する必要があります。8 MiB を超えるファイルには、総サイズが既知の有効な HTTP `206` バイト範囲応答が必要です。クロスオリジンサーバーは `Access-Control-Expose-Headers` で `Content-Range` を公開します。`scripts/serve_web.py` はローカルテスト用に Range をサポートします。
@@ -163,7 +165,7 @@ await player.configureSubtitles({ scale: 1, supersampling: true });
 ## データフローと性能
 
 - ローカル Blob は Worker 内で小さなチャンクとして読みます。リモートファイルは上限 2 MiB の Range キャッシュを使用。8 MiB 超では HTTP Range が必要で、クロスオリジンでは `Content-Range` を公開します。FFmpeg/libass WASM モジュールのメモリ上限は 512 MiB。動画全体を仮想ファイルシステムにコピーする必要はありません。
-- FFmpeg WASM が圧縮パケットを WebCodecs に渡します。選んだ `VideoFrame` を WebGPU または WebGL2 にアップロードし、動画の画素を WASM に読み戻しません。
+- WebCodecs の場合、FFmpeg WASM が圧縮パケットをブラウザーに渡します。選んだ `VideoFrame` を WebGPU または WebGL2 にアップロードし、動画の画素を WASM に読み戻しません。
 - WebGPU が `VideoFrame` を直接コピーできない場合、2D の `OffscreenCanvas` を再利用して転送します。メディアを閉じると映像テクスチャーと超解像の作業領域を解放し、読み込んだモデルは保持します。
 - 音声と映像で別々にデコード順を維持し、合計 32 パケットまたは 16 MiB に達すると先読みを止めます。最後のパケットでバイト数を超えることがあります。通常は表示待ち 16 枚、デコード中を含めて 24 件で投入を止めます。一度に多数の画像を受け取る場合は表示時刻が近い順に最大 32 枚を保持します。表示の更新ごとにバッファー済み映像の終端時刻を返し、高速再生や映像のみの再生が統計の更新を待たずに進みます。
 - seek / open / dispose 時に古いフレームを閉じます。seek は generation により非同期出力を無効化します。ASS パケットと添付フォントは同じデマルチプレクサーで抽出します。
@@ -174,11 +176,13 @@ await player.configureSubtitles({ scale: 1, supersampling: true });
 
 ## 現在の対応範囲
 
-HTTPS または localhost で配信します。WebCodecs の映像・音声デコーダー、OffscreenCanvas、Web Audio と WebGPU または WebGL2 が必要です。プレーヤーごとに Worker を一つ使います。SharedArrayBuffer とクロスオリジン分離は不要です。
+HTTPS または localhost で配信します。`VideoFrame`、OffscreenCanvas、Web Audio と WebGPU または WebGL2 が必要です。プレーヤーごとに Worker を一つ使います。SharedArrayBuffer とクロスオリジン分離は不要です。
 
 ### コンテナーとシーク
 
-MP4/MOV、Matroska/WebM、MPEG-TS、AVI、FLV、Ogg を読み取ります。H.264、HEVC、VP8、VP9、AV1、AAC、Opus、Vorbis、MP3、FLAC、ALAC の再生可否はブラウザーの実行時判定とストリーム設定に依存します。MPEG-TS では Annex B の H.264 / HEVC パラメーターセットと ADTS 形式の AAC を扱います。H.264 はパラメーターセットから `avcC` を作成し、長さを付けて送ります。作成できない場合やブラウザーが非対応と判定した場合は Annex B を試します。HEVC は Annex B のまま、MP4 はコンテナー内のデコーダー設定を使用します。
+MP4/MOV、Matroska/WebM、MPEG-TS、AVI、FLV、Ogg を読み取ります。WebCodecs は H.264、HEVC、VP8、VP9、AV1、AAC、Opus、Vorbis、MP3、FLAC、ALAC に対応します。ソフトウェアデコーダーは AV1 を除くこれらの形式に加え、MPEG-4 Part 2（Xvid/DivX）、Microsoft MPEG-4 v1–v3、MJPEG、MPEG-1/2 映像、MP2、主な PCM 形式、AC-3、E-AC-3、DTS を扱います。CPU で RGBA 画像を生成し、マルチチャンネル音声をステレオにダウンミックスします。
+
+WebCodecs での MPEG-TS 再生では Annex B の H.264 / HEVC パラメーターセットと ADTS 形式の AAC を扱います。H.264 はパラメーターセットから `avcC` を作成し、長さを付けて送ります。作成できない場合やブラウザーが非対応と判定した場合は Annex B を試します。HEVC は Annex B のまま、MP4 はコンテナー内のデコーダー設定を使用します。
 
 シークできる単体の MPEG-TS ファイルではネイティブ版と Web 版が同じ処理を使います。時刻だけで検索すると参照画像が必要なフレームに着くことがあるため、選択した映像トラックのパケットを確認し、検証済みの開始位置を最大 128 件保持します。キャッシュにない場合は最大 64 秒さかのぼります。追加の走査は 8,192 パケットまたはペイロード 32 MiB が上限です。適切な位置を特定できなければ通常のシークを使います。ブラウザー向けの HLS クライアントは含みません。
 

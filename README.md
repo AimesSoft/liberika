@@ -17,7 +17,7 @@
 
 **浏览器也能直接播放 MKV，并保留随片 ASS 字幕和字体附件。** [打开在线演示](https://liberika.aimes-soft.com/demo/)，
 或 `npm install @aimessoft/liberika-web`。当前源码提供
-[Web / WASM 后端](docs/web.zh.md)，已接入 Erika Web：浏览器 WebCodecs 解码音视频，
+[Web / WASM 后端](docs/web.zh.md)，已接入 Erika Web：优先用 WebCodecs 解码音视频，按需回退到 FFmpeg WASM，
 WASM 内的 libass 还原字幕字体、定位、描边与特效，Rust 弹幕与字幕按同一播放时钟
 交给 WebGPU 或 WebGL2 合成。网站可以保留自己的界面，服务器提供原文件和 HTTP Range，
 无需先在服务端拆出字幕或烧录进画面。
@@ -77,7 +77,7 @@ cargo run -p xtask -- web build
 python3 scripts/serve_web.py
 ```
 
-音视频编码由浏览器 WebCodecs 支持范围决定。
+音视频分别优先使用 WebCodecs，不支持的轨道按需加载 FFmpeg WASM 软解。
 构建依赖、完整示例和 Erika 接入说明见 [浏览器指南](docs/web.zh.md)。
 
 ### Flutter
@@ -129,11 +129,11 @@ Linux Rust 宿主还需启用 `wgpu`，并在消费者 workspace 根 manifest �
 | Android 8+ | MediaCodec / 软解 | wgpu Vulkan / GLES | AAudio | 四个 ABI 预编译、Flutter |
 | OpenHarmony API 18+ | AVCodec / 软解 | wgpu | OHAudio | arm64 预编译、Flutter、OHPM |
 | Linux（实验性） | NVDEC / VA-API / 软解 | wgpu X11 / Wayland | PulseAudio / pipewire-pulse | x64 / ARM64 × bundled / system 发布构建；Rust、C ABI、Flutter |
-| 浏览器 | WebCodecs | WebGPU / WebGL2 | Web Audio | npm、Release Web 归档或源码构建 |
+| 浏览器 | WebCodecs / FFmpeg WASM | WebGPU / WebGL2 | Web Audio | npm、Release Web 归档或源码构建 |
 
 各平台的视频表面和 HDR 路径在 [平台矩阵](docs/platform_matrix.zh.md) 中汇总。
 浏览器后端当前输出 SDR，已在 Chrome 验证；需要 HTTPS 或 localhost，以及
-WebCodecs 视频／音频解码、OffscreenCanvas、WebGPU 或 WebGL2 和 Web Audio。
+`VideoFrame`、OffscreenCanvas、WebGPU 或 WebGL2 和 Web Audio。
 
 ## 开发
 

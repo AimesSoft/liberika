@@ -34,6 +34,7 @@ const FFMPEG_PATCHES: &[&str] = &[
     "third_party/patches/ffmpeg-8.1.2/0003-hls-custom-http.patch",
     "third_party/patches/ffmpeg-8.1.2/0004-mediacodec-h264-start-codes.patch",
     "third_party/patches/ffmpeg-8.1.2/0005-require-sve-for-sve2.patch",
+    "third_party/patches/ffmpeg-8.1.2/0006-avi-dts-block-align.patch",
 ];
 
 const DAV1D_PATCHES: &[&str] = &[

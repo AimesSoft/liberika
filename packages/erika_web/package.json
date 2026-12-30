@@ -1,11 +1,12 @@
 {
   "name": "@aimessoft/liberika-web",
   "version": "0.0.0",
-  "description": "Play MKV in the browser with ASS subtitles, attached fonts and danmaku: WebCodecs, libass and a Rust danmaku engine in WASM",
+  "description": "Play MKV and AVI with WebCodecs, on-demand FFmpeg WASM decoding, ASS subtitles, attached fonts and danmaku",
   "keywords": [
     "video",
     "player",
     "mkv",
+    "avi",
     "matroska",
     "ass",
     "ssa",
@@ -37,6 +38,7 @@
     "./audio_worklet.js": "./audio_worklet.js",
     "./erika_core_bg.wasm": "./erika_core_bg.wasm",
     "./media.wasm": "./media.wasm",
+    "./software.wasm": "./software.wasm",
     "./package.json": "./package.json"
   },
   "files": [

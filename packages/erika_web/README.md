@@ -8,7 +8,7 @@ npm install @aimessoft/liberika-web
 ```
 
 Vite and other bundlers that follow `new URL(..., import.meta.url)` pick up the
-worker and both WASM files without configuration. Without a bundler, serve the
+worker and all three WASM files without configuration. Without a bundler, serve the
 package directory unchanged and import its `index.js`; from another origin, such
 as a CDN, the worker is started through a same-origin blob, so a page with a
 Content-Security-Policy needs `worker-src blob:`. A host that serves `worker.js`
@@ -26,7 +26,10 @@ is not deployable.
 
 The package includes the native Rust danmaku engine, portable WGSL
 super-resolution planner, patched libass, text libraries and FFmpeg demuxer as
-WASM. Browser WebCodecs decodes audio/video. Web Audio supplies audio output
+WASM. The worker checks WebCodecs support for each track and loads
+`software.wasm` only when needed. This enables AVI playback with MPEG-4 Part 2
+(Xvid/DivX), MJPEG, MPEG-2 video, PCM, AC-3 and DTS. Check `player.info.backend`
+and `player.info.audioBackend` for the selected decoders. Web Audio supplies audio output
 and the clock; WebGPU composites video, GPU-compute super-resolution (ArtCNN,
 Anime4K, FSR 1.0, and custom `.esr` / mpv hook shaders), subtitles and danmaku
 into one canvas, automatically falling back to WebGL2 where WebGPU is
@@ -85,7 +88,7 @@ picture's timestamp in seconds.
 
 Serve over HTTPS or localhost. Remote media needs CORS when cross-origin;
 large files need HTTP Range and an exposed `Content-Range`. Playback requires
-WebCodecs video/audio decoding, OffscreenCanvas, WebGPU or WebGL2, and Web Audio.
+`VideoFrame`, OffscreenCanvas, WebGPU or WebGL2, and Web Audio.
 The standalone player was tested in Chrome, Playwright Firefox and WebKit on
 macOS. HEVC coverage includes Chrome and WebKit. Browser codec support varies.
 The worker can reframe H.264 from TS for WebCodecs and reuse a 2D canvas if

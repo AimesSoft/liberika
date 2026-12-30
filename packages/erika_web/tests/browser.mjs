@@ -16,9 +16,11 @@ const browser = await playwright[engine].launch({
 const page = await browser.newPage({ viewport: { width: 1280, height: 900 } }),
   errors = [],
   requests = [],
+  softwareRequests = [],
   fontRequests = [];
 page.on("pageerror", (e) => errors.push(String(e)));
 page.on("request", (r) => {
+  if (new URL(r.url()).pathname.endsWith("/software.wasm")) softwareRequests.push(r.url());
   if (new URL(r.url()).pathname.endsWith("/subfont.ttf"))
     fontRequests.push(r.url());
   if (r.url().includes("/fixtures/"))
@@ -51,6 +53,8 @@ try {
   await page.locator("#file").setInputFiles("target/web/fixtures/test.mkv");
   await page.waitForFunction(() => player.info, null, { timeout: 30000 });
   assert.equal(await page.evaluate(() => player.info.backend), "webcodecs");
+  assert.equal(await page.evaluate(() => player.info.audioBackend), "webcodecs");
+  assert.equal(softwareRequests.length, 0, "native playback must not fetch software.wasm");
   const activeRenderer = await page.evaluate(() => player.renderer);
   assert.ok(
     activeRenderer === "webgpu" || activeRenderer === "webgl2",
@@ -401,6 +405,56 @@ try {
     await page.evaluate(() => player.selectSubtitle(null));
     await page.waitForFunction(() => player.stats.subtitleImages === 0);
   }
+  console.log("stage: software decoding");
+  report.software = {};
+  for (const file of ["xvid.avi", "mjpeg.avi", "mpeg2.avi", "mp2.avi", "dts.avi", "mixed-audio.mkv"]) {
+    console.log("fallback", file);
+    const mixed = file === "mixed-audio.mkv";
+    const info = await page.evaluate(async (url) => {
+      const info = await player.open(await (await fetch(url)).blob());
+      await player.setRate(1);
+      await player.play();
+      return { video: info.backend, audio: info.audioBackend };
+    }, base + "/fixtures/" + file);
+    assert.equal(info.video, mixed ? "webcodecs" : "ffmpeg-wasm");
+    assert.equal(info.audio, file === "xvid.avi" ? "webcodecs" : "ffmpeg-wasm");
+    await page.waitForFunction(() => player.currentTime > 0.5 && player.stats.hasVideo &&
+      player.stats.decodedVideo > 6 && player.stats.decodedAudio > 12, null, { timeout: 10000 });
+    const result = await page.evaluate(async (mixed) => {
+      await player.pause();
+      await player.seek(1.5);
+      const image = await createImageBitmap(await player.capture(160));
+      const ctx = new OffscreenCanvas(1, 1).getContext("2d");
+      ctx.drawImage(image, 0, 0, 1, 1);
+      image.close();
+      const rgb = Array.from(ctx.getImageData(0, 0, 1, 1).data.slice(0, 3));
+      const backends = [];
+      if (mixed) {
+        const unsupported = player.info.tracks.find((t) => t.codec === "wavpack").id;
+        let rejected = false;
+        try { await player.selectAudio(unsupported); } catch { rejected = true; }
+        if (!rejected) throw new Error("Unsupported audio track was selected");
+        await player.capture(160);
+        const pcm = player.info.audioTrack;
+        const aac = player.info.tracks.find((t) => t.codec === "aac").id;
+        for (const id of [aac, null, pcm]) {
+          await player.selectAudio(id);
+          backends.push(player.info.audioBackend);
+        }
+      }
+      await player.play();
+      return { rgb, backends };
+    }, mixed);
+    assert.ok(result.rgb.some((value) => value > 20), file + " captured a black frame");
+    if (mixed) assert.deepEqual(result.backends, ["webcodecs", null, "ffmpeg-wasm"]);
+    await page.waitForFunction(() => player.currentTime > 1.8 && player.stats.presentedVideoTime >= 1.5,
+      null, { timeout: 10000 });
+    await page.evaluate(() => player.pause());
+    report.software[file] = { ...info, ...result };
+  }
+  await assert.rejects(page.evaluate(async (url) => player.open(await (await fetch(url)).blob()),
+    base + "/fixtures/cover.m4a"), /No video track/);
+  assert.equal(softwareRequests.length, 1, "reuse the decoder module across tracks and opens");
   console.log("stage: MPEG-TS");
   report.transportStreams = [];
   const transport = ["avc-adts.ts", "long-gop.ts", "open-gop.ts"];
