@@ -1,5 +1,7 @@
 import { AudioSession } from "./audio.js";
+import { AudioOutput } from "./audio_output.js";
 export { AudioSession } from "./audio.js";
+export { rankAudioTracks, rankSubtitleTracks } from "./track_selection.js";
 
 // A page may only construct a worker from its own origin, so a worker script on
 // another origin (a CDN copy of this package) is started through a same-origin
@@ -51,16 +53,19 @@ export class Player extends EventTarget {
     const player = new Player(canvas, volume, audioSession, workerURL);
     const offscreen = canvas.transferControlToOffscreen();
     try {
-      const initResult = await player.request(
-        "init",
-        {
-          canvas: offscreen,
-          ...player.size(),
-          font: fallbackFont,
-          renderer,
-        },
-        [offscreen],
-      );
+      const [initResult] = await Promise.all([
+        player.request(
+          "init",
+          {
+            canvas: offscreen,
+            ...player.size(),
+            font: fallbackFont,
+            renderer,
+          },
+          [offscreen],
+        ),
+        player.audioOutput.ready,
+      ]);
       player.renderer = initResult?.renderer || "webgl2";
       player.observe();
       return player;
@@ -76,7 +81,6 @@ export class Player extends EventTarget {
     this.pending = new Map();
     this.nextId = 1;
     this.generation = 0;
-    this.sources = new Set();
     this.rate = 1;
     this.playing = false;
     this.disposed = false;
@@ -84,12 +88,13 @@ export class Player extends EventTarget {
     this.info = null;
     this.renderer = "webgl2";
     this.stats = {};
-    this.audioBufferedUntil = 0;
     this.eof = false;
     this.audio = audioSession ?? new AudioSession();
     this.context = this.audio.context;
     this.audio.addEventListener("statechange", () => {
-      if (this.disposed || this.playing === this.audio.playing) return;
+      if (this.disposed) return;
+      this.audioOutput.setPlaying(this.audio.playing);
+      if (this.playing === this.audio.playing) return;
       if (!this.audio.playing) this.position = this.currentTime;
       this.playing = this.audio.playing;
       this.dispatchEvent(new Event(this.playing ? "play" : "pause"));
@@ -102,6 +107,13 @@ export class Player extends EventTarget {
     this.gain = this.context.createGain();
     this.gain.gain.value = this._volume;
     this.gain.connect(this.context.destination);
+    this.audioOutput = new AudioOutput({
+      context: this.context,
+      destination: this.gain,
+      workerURL,
+      onLog: (message) =>
+        this.dispatchEvent(new CustomEvent("log", { detail: message })),
+    });
     this.resetClock(0);
     this.worker.onmessage = (event) => this.message(event.data);
     this.worker.onerror = (event) => {
@@ -128,7 +140,7 @@ export class Player extends EventTarget {
       const time = this.currentTime;
       if (!this.tickInFlight) {
         this.tickInFlight = true;
-        this.worker.postMessage({ type: "tick", time });
+        this.worker.postMessage({ type: "tick", time, audioTime: this.audioOutput.consumedUntil });
       }
       this.dispatchEvent(new CustomEvent("timeupdate", { detail: time }));
       if (
@@ -155,6 +167,8 @@ export class Player extends EventTarget {
   message(data) {
     if (data.type === "ticked") {
       this.tickInFlight = false;
+      if (data.generation === this.generation && data.videoBufferedUntil > this.videoBufferedUntil)
+        this.videoBufferedUntil = data.videoBufferedUntil;
       return;
     }
     if (data.type === "reply") {
@@ -170,13 +184,20 @@ export class Player extends EventTarget {
       if (data.generation === this.generation) this.scheduleAudio(data);
       return;
     }
+    if (data.type === "audioHole") {
+      if (data.generation === this.generation)
+        this.audioOutput.fillHole(data.until);
+      return;
+    }
     if (data.type === "stats") {
+      if (data.generation != null && data.generation !== this.generation) return;
       this.stats = data.stats;
       this.dispatchEvent(new CustomEvent("stats", { detail: data.stats }));
       return;
     }
     if (data.type === "eof" && data.generation === this.generation) {
       this.eof = true;
+      this.audioOutput.markEof();
       return;
     }
     if (data.type === "error") {
@@ -192,78 +213,43 @@ export class Player extends EventTarget {
     this.pending.clear();
     this.dispatchEvent(new CustomEvent("error", { detail: error }));
   }
+  get audioAnchor() {
+    return this.audioOutput.audioAnchor;
+  }
+  set audioAnchor(value) {
+    this.audioOutput.audioAnchor = value;
+  }
+  get audioBufferedUntil() {
+    return this.audioOutput.audioBufferedUntil;
+  }
+  set audioBufferedUntil(value) {
+    this.audioOutput.audioBufferedUntil = value;
+  }
+  get audioBackend() {
+    return this.audioOutput.mode;
+  }
   resetClock(seconds) {
-    for (const source of this.sources) {
-      try {
-        source.stop();
-      } catch {}
-      source.disconnect();
-    }
-    this.sources.clear();
     this.position = seconds;
     this.stats = {};
     this.mediaAnchor = seconds;
-    this.audioAnchor = this.context.currentTime + 0.1;
-    this.audioBufferedUntil = seconds;
+    this.videoBufferedUntil = seconds;
     this.eof = false;
+    this.audioOutput.reset(seconds, this.rate, this.generation);
   }
-  scheduleAudio({ timestamp, sampleRate, planes }) {
-    if (!planes.length || !planes[0].length) return;
-    const buffer = this.context.createBuffer(
-      planes.length,
-      planes[0].length,
-      sampleRate,
-    );
-    planes.forEach((p, i) => buffer.copyToChannel(p, i));
-    const source = this.context.createBufferSource();
-    source.buffer = buffer;
-    source.playbackRate.value = this.rate;
-    source.connect(this.gain);
-    let start = this.audioAnchor + (timestamp - this.mediaAnchor) / this.rate;
-    if (start < this.context.currentTime) {
-      const shift = this.context.currentTime + 0.04 - start;
-      this.audioAnchor += shift;
-      start += shift;
-    }
-    this.sources.add(source);
-    source.onended = () => {
-      this.sources.delete(source);
-      source.disconnect();
-    };
-    source.start(start);
-    this.audioBufferedUntil = Math.max(
-      this.audioBufferedUntil,
-      timestamp + buffer.duration,
-    );
+  scheduleAudio(chunk) {
+    this.audioOutput.push(chunk);
   }
   get currentTime() {
     if (!this.playing) return this.position;
-    let clock = this.context.currentTime;
-    const stamp =
-      this.info?.audioTrack != null
-        ? this.context.getOutputTimestamp?.()
-        : null;
-    if (stamp?.contextTime > 0 && stamp.performanceTime > 0) {
-      clock = Math.min(
-        clock,
-        stamp.contextTime +
-          Math.max(0, performance.now() - stamp.performanceTime) / 1000,
-      );
-    }
-    let time = Math.max(
-      this.mediaAnchor,
-      this.mediaAnchor + (clock - this.audioAnchor) * this.rate,
-    );
-    if (this.info)
-      time = Math.min(
-        time,
-        Math.max(
-          this.audioBufferedUntil,
-          this.stats.videoBufferedUntil || this.mediaAnchor,
-        ),
-      );
-    if (this.info?.duration > 0) time = Math.min(time, this.info.duration);
-    return time;
+    return this.audioOutput.getCurrentTime({
+      hasInfo: Boolean(this.info),
+      hasAudioTrack: this.info?.audioTrack != null,
+      videoBufferedUntil: Math.max(
+        this.videoBufferedUntil || 0,
+        this.stats.videoBufferedUntil || 0,
+      ),
+      duration: this.info?.duration || 0,
+    });
   }
   async open(input, options = {}) {
     await this.pause();
@@ -271,18 +257,31 @@ export class Player extends EventTarget {
     this.resetClock(0);
     this.info = null;
     this.stats = {};
-    const info = await this.request("open", { input, epoch: this.generation, hardwareDecode: options.hardwareDecode !== false });
+    const info = await this.request("open", {
+      input,
+      epoch: this.generation,
+      hardwareDecode: options.hardwareDecode !== false,
+      rate: this.rate,
+      preferredAudioLanguages: Array.isArray(options.preferredAudioLanguages)
+        ? options.preferredAudioLanguages
+        : [],
+      preferredSubtitleLanguages: Array.isArray(options.preferredSubtitleLanguages)
+        ? options.preferredSubtitleLanguages
+        : [],
+    });
     this.info = info;
     this.dispatchEvent(new CustomEvent("loaded", { detail: info }));
     return info;
   }
   async play() {
     if (!this.info) throw new Error("Open media before playing");
+    this.audioOutput.setPlaying(true);
     this.audio.play();
   }
   async pause() {
     this.position = this.currentTime;
     this.playing = false;
+    this.audioOutput.setPlaying(false);
     await this.audio.pause();
     this.dispatchEvent(new Event("pause"));
   }
@@ -300,6 +299,9 @@ export class Player extends EventTarget {
     if (playing) await this.play();
   }
   async selectAudio(id) {
+    if (!this.info) throw new Error("Open media before selecting audio");
+    if (id != null && id !== -1 && !this.info.tracks.some((t) => t.type === "audio" && t.id === id))
+      throw new Error("Unknown audio track");
     const playing = this.audio.wanted,
       seconds = this.currentTime;
     await this.pause();
@@ -310,10 +312,18 @@ export class Player extends EventTarget {
       seconds,
       epoch: this.generation,
     });
-    this.info.audioTrack = selected;
+    if (selected.selectionError) {
+      if (playing) await this.play();
+      throw new Error(selected.selectionError);
+    }
+    Object.assign(this.info, selected);
     if (playing) await this.play();
   }
   async selectSubtitle(id) {
+    if (!this.info) throw new Error("Open media before selecting subtitles");
+    if (id === -1) id = null;
+    if (id != null && !this.info.tracks.some((t) => t.id === id && t.subtitleSupported))
+      throw new Error("Unknown or unsupported subtitle track");
     const playing = this.audio.wanted,
       seconds = this.currentTime;
     await this.pause();
@@ -369,7 +379,13 @@ export class Player extends EventTarget {
   configureDanmaku(config) {
     return this.request("configure", { config });
   }
+  setSubtitleLayout(layout) {
+    return this.configureSubtitles({ layout });
+  }
   configureSubtitles(config) {
+    if (config?.layout !== undefined && !["picture", "output"].includes(config.layout)) {
+      throw new Error("Invalid subtitle layout");
+    }
     if (config && Number.isFinite(config.delay)) {
       this._subtitleDelay = Math.max(-600, Math.min(600, config.delay));
     }
@@ -392,14 +408,30 @@ export class Player extends EventTarget {
   get muted() {
     return this._muted;
   }
+  _applyGain(target) {
+    const param = this.gain?.gain;
+    if (!param) return;
+    const now = this.context.currentTime || 0;
+    if (typeof param.cancelScheduledValues === "function") {
+      param.cancelScheduledValues(now);
+    }
+    if (this.playing && typeof param.setTargetAtTime === "function") {
+      param.setTargetAtTime(target, now, 0.005);
+    } else {
+      if (typeof param.setValueAtTime === "function") {
+        param.setValueAtTime(target, now);
+      }
+      param.value = target;
+    }
+  }
   setVolume(volume) {
     if (!Number.isFinite(volume)) throw new Error("Invalid volume");
     this._volume = Math.max(0, Math.min(1, volume));
-    this.gain.gain.value = this._muted ? 0 : this._volume;
+    this._applyGain(this._muted ? 0 : this._volume);
   }
   setMuted(muted) {
     this._muted = Boolean(muted);
-    this.gain.gain.value = this._muted ? 0 : this._volume;
+    this._applyGain(this._muted ? 0 : this._volume);
   }
   getVolume() {
     return { volume: this._volume, muted: this._muted };
@@ -407,7 +439,22 @@ export class Player extends EventTarget {
   async setRate(rate) {
     if (!Number.isFinite(rate) || rate < 0.25 || rate > 4)
       throw new Error("Playback rate must be between 0.25 and 4");
+    if (this.disposed) throw new Error("Player is disposed");
+    // Reapplying the current rate would flush both decoders and seek. Allow
+    // a request restoring it while a previous rate change is still in flight.
+    if (!this.pending.size && rate === this.rate) return;
+    if (!this.pending.size && !this.info) {
+      this.rate = rate;
+      return;
+    }
     const time = this.currentTime;
+    try {
+      // Older custom workers lack the tempo bridge; their blocks then
+      // arrive unstretched and the playbackRate path below still applies.
+      // Assign rate only after the RPC: a tick recomputing currentTime
+      // with the new rate against the old anchor would jump.
+      await this.request("setRate", { rate });
+    } catch {}
     this.rate = rate;
     await this.seek(time);
   }
@@ -420,6 +467,7 @@ export class Player extends EventTarget {
       if (!this.broken) await this.request("destroy");
     } finally {
       this.disposed = true;
+      this.audioOutput.destroy();
       this.worker.terminate();
       for (const p of this.pending.values())
         p.reject(new Error("Player disposed"));

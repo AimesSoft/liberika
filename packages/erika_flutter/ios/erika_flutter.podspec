@@ -60,6 +60,11 @@ Pod::Spec.new do |s|
   # produced defines (erika_optional_ldflags.rsp). They move to
   # erika_cabi_symbols in the release whose artifacts ship them.
   erika_cabi_optional_symbols = %w[
+    erika_presenter_open_with_options
+    erika_presenter_open_with_options_cancellable
+    erika_cold_open_cancellation_create
+    erika_cold_open_cancellation_interrupt
+    erika_cold_open_cancellation_release
     erika_presenter_clear_upscaler_model
     erika_presenter_load_upscaler_model
     erika_export_frame
@@ -70,13 +75,14 @@ Pod::Spec.new do |s|
     erika_log_read_json
     erika_presenter_get_diagnostics_json
     erika_presenter_capture_frame_rgba_with_danmaku
+    erika_presenter_set_subtitle_layout
   ]
   erika_cabi_undefined_flags = erika_cabi_symbols
     .map { |symbol| "-Wl,-u,_#{symbol}" }
     .join(' ')
 
   s.name             = 'erika_flutter'
-  s.version          = '0.3.8'
+  s.version          = '0.3.9'
   s.summary          = 'Flutter embedder glue for the liberika Rust media engine.'
   s.description      = <<-DESC
 Flutter iOS plugin that hosts a CAMetalLayer and drives Erika through its C ABI.

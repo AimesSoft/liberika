@@ -1,6 +1,6 @@
 //! Byte-oriented row kernels for planar 10-bit LE to P010 conversion.
 //!
-//! Keep frame pointers, strides and allocation in `ffmpeg.rs`. These kernels also
+//! Keep frame pointers, strides and allocation in `software_planar_upload`. These kernels also
 //! compile directly with rustc, without FFmpeg, for regression tests and timing.
 
 use std::mem::MaybeUninit;

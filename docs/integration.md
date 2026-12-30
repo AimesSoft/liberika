@@ -35,9 +35,9 @@ calls below are the 1:1 equivalents.
   `PresenterRuntime::export_frame_dmabuf(w, h, scale)` exports composited linear
   RGBA8 dma-bufs using one same-device GPU copy; the C API is unchanged. Follow
   the stride, offset and slot-reuse rules in [texture output](external_textures.md).
-  Bilibili mode 7 supports positioning, linear motion, duration and alpha fades,
-  but not rotation, multiline text or modes 8 / 9. Rust callers constructing
-  ordinary `DanmakuItem` values must add `special: None`; XML / JSON parsers fill it.
+  The current source also supports [mode 7](danmaku_architecture.en.md) multiline
+  text, Z rotation, timed paths and alpha ramps. Import skips modes 8 and 9.
+  Use `special: None` for ordinary Rust `DanmakuItem` values. XML and JSON parsers fill it.
 
 ## 1. Choose a handle family
 
@@ -71,7 +71,7 @@ after closing.
 
 ```c
 ErikaPresenterConfig cfg = {
-    .output_mode  = ErikaPresenterOutputMode_Sdr,   // AppleEdr or Android ExtendedLinear
+    .output_mode  = ErikaPresenterOutputMode_Sdr,   // AppleEdr or Android Auto / ExtendedLinear
     .edr_headroom = 1.0f,                            // requested content-headroom ceiling
     .video_alpha_mode = ErikaVideoAlphaMode_Opaque,
     .luma_upscaler = ErikaLumaUpscalerMode_Off,      // or any ErikaLumaUpscalerMode, e.g. ArtCnnC4F16
@@ -240,9 +240,17 @@ with the matching `ErikaWgpuSurfaceKind` and platform handles.
 `wl_surface*` and `wl_display*`. Both are borrowed until detach completes.
 Build dependencies and examples are in [Linux integration](linux.md).
 
+### Android Auto / HDR10
+
+In Android `Auto` mode an opaque HDR source can select a 10-bit BT.2020/PQ
+swapchain. Pass `extended_linear = true` only for a display reporting HDR10,
+and `direct_composition = true` for a direct `SurfaceView`. Check
+`active_encoding == ErikaActiveOutputEncoding_Hdr10Pq` after rendering.
+The [rendering guide](rendering.md) covers device checks and fallback codes.
+
 ### Android extended-linear scRGB
 
-Android `ExtendedLinear` is FP16 extended-linear scRGB, not HDR10/PQ. A native
+Android `ExtendedLinear` uses FP16 linear scRGB. A native
 host must provide an `ANativeWindow` from a `SurfaceView` that is directly
 composited (the Flutter plugin uses Hybrid Composition) and attach it with the
 probed output capabilities:
@@ -386,6 +394,11 @@ All of these are safe to call live, between ticks:
 - **Tracks:** `erika_presenter_tracks` (counted-array idiom),
   `select_audio_track` / `select_subtitle_track` (id `-1` disables subtitles),
   `add_external_subtitle`, `remove_subtitle_track`, `set_subtitle_scale`.
+- `erika_presenter_set_subtitle_layout` takes `ErikaSubtitleLayout_Picture`
+  (0, default) or `ErikaSubtitleLayout_Output` (1, includes bars).
+  The JSON command `setSubtitleLayout` accepts `{"layout":1}`. The choice
+  applies to subsequent draws, captures and texture exports. Invalid values
+  leave the current setting unchanged.
 - **Subtitle style:** `set_subtitle_font(family, file_path)` and
   `set_subtitle_style(ErikaSubtitleStyle)` (font, colours, metrics, attributes,
   border, alignment and margins). Both are fallbacks — an ASS script keeps its

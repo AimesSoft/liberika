@@ -2276,10 +2276,27 @@ impl NetworkEngine {
         model: Arc<SrModel>,
         kind: EngineKind,
     ) -> Result<Self> {
+        Self::build_cancellable(device, model, kind, &super::Cancellation::default())
+    }
+
+    pub(super) fn build_cancellable(
+        device: &ProtocolObject<dyn MTLDevice>,
+        model: Arc<SrModel>,
+        kind: EngineKind,
+        cancel: &super::Cancellation,
+    ) -> Result<Self> {
+        let check = || {
+            if cancel.cancelled() {
+                Err(PlayerError::Renderer("superseded pipeline build".into()))
+            } else {
+                Ok(())
+            }
+        };
         let plan = Plan::new(&model)?;
         let mut downgrade = None;
         let mut attempt = kind;
         let (library, kind, families, absorb) = loop {
+            check()?;
             let families = layer_families(&plan, attempt);
             let tensor = |family: LayerFamily| {
                 matches!(family, LayerFamily::Tensor | LayerFamily::TensorTransposed)
@@ -2312,6 +2329,7 @@ impl NetworkEngine {
             let tensor_ops = families.iter().any(|family| {
                 matches!(family, LayerFamily::Tensor | LayerFamily::TensorTransposed)
             });
+            check()?;
             match compile(device, &source, tensor_ops) {
                 Ok(library) => break (library, attempt, families, absorb),
                 Err(error) => {
@@ -2335,6 +2353,7 @@ impl NetworkEngine {
         };
         let mut layers = Vec::with_capacity(plan.layers.len());
         for (index, &family) in families.iter().enumerate() {
+            check()?;
             let scalar = pipeline(device, &library, &format!("layer{index}_scalar"))?;
             let matrix = match family {
                 LayerFamily::Scalar => {

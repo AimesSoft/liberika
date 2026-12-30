@@ -30,6 +30,16 @@ void main() {
   }
 
   for (final platform in <String>['ios', 'tvos']) {
+    test('$platform links subtitle layout only when available', () {
+      final podspec = File('$platform/erika_flutter.podspec').readAsStringSync();
+      const symbol = 'erika_presenter_set_subtitle_layout';
+      // The pinned 0.3.9 archive predates this entry point. Forcing it with
+      // -u breaks the link even when the app never changes subtitle layout.
+      expect(declared, contains(symbol));
+      expect(listed(podspec, 'erika_cabi_optional_symbols'), contains(symbol));
+      expect(listed(podspec, 'erika_cabi_symbols'), isNot(contains(symbol)));
+    });
+
     test('$platform names every export and diagnostics function', () {
       final podspec = File('$platform/erika_flutter.podspec').readAsStringSync();
       final forced = listed(podspec, 'erika_cabi_symbols');

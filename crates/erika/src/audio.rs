@@ -2,22 +2,31 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
-use soundtouch::{Setting, SoundTouch};
 use thiserror::Error;
 
 use crate::ffmpeg::{PcmAudioFrame, PcmFormat};
 use crate::trace;
 
 #[cfg(any(target_os = "android", target_env = "ohos", test))]
-pub(crate) mod spsc;
+pub(crate) mod callback;
+#[cfg(test)]
+mod ring_tests;
+#[cfg(any(target_os = "android", target_env = "ohos", test))]
+mod spsc;
+mod tempo;
+mod timeline;
+pub(crate) use tempo::AudioTempoStage;
+use tempo::PreparedAudioFrame;
+use timeline::AudioTimeline;
 
+// Startup prefill can borrow one extra burst for the tempo processor.
+pub(crate) const AUDIO_PREFILL_BURST: Duration = Duration::from_millis(160);
+pub(crate) const AUDIO_OUTPUT_QUEUE_HIGH_WATER: Duration = Duration::from_millis(250);
 // Keep enough old-rate PCM to cover SoundTouch startup and one normal output
 // prefill. The presenter commits the media clock at the end of this bridge.
-pub(crate) const AUDIO_OUTPUT_QUEUE_HIGH_WATER: Duration = Duration::from_millis(250);
 const RATE_CHANGE_AUDIO_BRIDGE: Duration = AUDIO_OUTPUT_QUEUE_HIGH_WATER;
-const SOUNDTOUCH_SEQUENCE_MS: i32 = 25;
-const SOUNDTOUCH_SEEK_WINDOW_MS: i32 = 12;
-const SOUNDTOUCH_OVERLAP_MS: i32 = 6;
+const RATE_CHANGE_CROSSFADE_DURATION: Duration = Duration::from_millis(8);
+const UNDERFLOW_FADE_IN_DURATION: Duration = Duration::from_millis(4);
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum AudioError {
@@ -36,9 +45,32 @@ pub enum AudioError {
 
 pub type Result<T> = std::result::Result<T, AudioError>;
 
+/// Initialize a device-owned output buffer before exposing it as Rust floats.
+/// The platform may hand us fresh, uninitialized memory. A failed read or
+/// poisoned queue therefore also leaves silence in every output channel.
+///
+/// # Safety
+/// The caller must have exclusive access to `len` writable, properly aligned
+/// floats in a single allocation for `'a`, at most `isize::MAX` bytes.
+#[cfg(any(
+    target_os = "android",
+    target_os = "linux",
+    target_env = "ohos",
+    target_os = "windows",
+    target_os = "ios",
+    target_os = "tvos",
+    test
+))]
+pub(crate) unsafe fn device_buffer<'a>(data: *mut f32, len: usize) -> &'a mut [f32] {
+    // SAFETY: guaranteed by the caller. The all-zero bit pattern is +0.0f32.
+    unsafe {
+        data.write_bytes(0, len);
+        std::slice::from_raw_parts_mut(data, len)
+    }
+}
+
 /// Whether another decoded frame may enter an output queue without exceeding
 /// the bounded latency budget used for playback-rate transitions.
-#[cfg(any(test, target_os = "android", target_os = "linux", target_env = "ohos"))]
 pub(crate) fn audio_output_queue_has_capacity(queued_frames: usize, sample_rate: u32) -> bool {
     if sample_rate == 0 {
         return true;
@@ -97,7 +129,7 @@ pub struct AudioReadResult {
     pub underflow_frames: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AudioClockSnapshot {
     pub media_time: Option<Duration>,
     pub queued_duration: Option<Duration>,
@@ -200,8 +232,8 @@ fn decode_recovery_state(state: u8) -> AudioRecoveryState {
 ///
 /// A backend's render thread records state transitions while control threads
 /// read [`RecoverySignals::snapshot`] for
-/// [`AudioOutputBackend::runtime_stats`]. The transitions mirror the AAudio
-/// recovery state machine in `android.rs`.
+/// [`AudioOutputBackend::runtime_stats`]. The mobile backends also use
+/// the callback-only transition to signal a disconnect without blocking.
 #[derive(Debug, Default)]
 pub struct RecoverySignals {
     recovery_state: AtomicU8,
@@ -214,11 +246,17 @@ pub struct RecoverySignals {
 
 impl RecoverySignals {
     pub fn mark_disconnected(&self, error_code: i32) -> AudioOutputRuntimeStats {
+        self.set_disconnected_from_callback(error_code);
+        self.snapshot()
+    }
+
+    // A realtime error callback can publish the transition without taking
+    // a diagnostic snapshot or retrying if another state change races it.
+    fn set_disconnected_from_callback(&self, error_code: i32) {
         self.last_error_code.store(error_code, Ordering::Relaxed);
         self.recovery_state
             .store(RECOVERY_STATE_DISCONNECTED, Ordering::Release);
         self.transition_sequence.fetch_add(1, Ordering::Release);
-        self.snapshot()
     }
 
     pub fn begin_recovery(&self) -> AudioOutputRuntimeStats {
@@ -284,117 +322,15 @@ impl RecoverySignals {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct AudioTimelineSegment {
-    start: Option<Duration>,
-    frames: usize,
-    media_frames_per_output_frame: f64,
-}
-
-impl AudioTimelineSegment {
-    fn new(start: Option<Duration>, frames: usize, media_frames_per_output_frame: f64) -> Self {
-        Self {
-            start,
-            frames,
-            media_frames_per_output_frame,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct AudioTempoProcessor {
-    format: PcmFormat,
-    playback_rate: f64,
-    processor: SoundTouch,
-    pending_pts: Option<Duration>,
-    scratch: Vec<f32>,
-}
-
-impl AudioTempoProcessor {
-    fn new(format: PcmFormat, playback_rate: f64) -> Self {
-        let playback_rate = normalize_playback_rate(playback_rate);
-        let mut processor = SoundTouch::new();
-        processor
-            .set_sample_rate(format.sample_rate.max(8_000))
-            .set_channels(format.channels.max(1) as u32)
-            .set_tempo(playback_rate)
-            .set_setting(Setting::UseQuickseek, 1)
-            .set_setting(Setting::SequenceMs, SOUNDTOUCH_SEQUENCE_MS)
-            .set_setting(Setting::SeekwindowMs, SOUNDTOUCH_SEEK_WINDOW_MS)
-            .set_setting(Setting::OverlapMs, SOUNDTOUCH_OVERLAP_MS);
-        Self {
-            format,
-            playback_rate,
-            processor,
-            pending_pts: None,
-            scratch: Vec::new(),
-        }
-    }
-
-    fn matches(&self, format: PcmFormat, playback_rate: f64) -> bool {
-        self.format == format
-            && (self.playback_rate - normalize_playback_rate(playback_rate)).abs() < 0.001
-    }
-
-    fn process(&mut self, mut frame: PcmAudioFrame) -> (Vec<f32>, Option<Duration>, f64) {
-        let channels = self.format.channels.max(1) as usize;
-        let input_frames = frame.samples.len() / channels;
-        if input_frames == 0 {
-            return (Vec::new(), frame.pts, self.playback_rate);
-        }
-        if self.pending_pts.is_none() {
-            self.pending_pts = frame.pts;
-        }
-        self.processor.put_samples(&frame.samples, input_frames);
-        // Reuse the decoder-owned allocation for the transformed output and
-        // keep the SoundTouch scratch buffer on the processor. This path runs
-        // from the display-driven presenter, so avoiding fresh allocations
-        // directly protects the next frame deadline after a rate change.
-        frame.samples.clear();
-        self.receive_available_into(&mut frame.samples);
-        let start = self.pending_pts;
-        let output_frames = frame.samples.len() / channels;
-        if output_frames > 0 {
-            if let Some(start) = self.pending_pts {
-                self.pending_pts = offset_pts_scaled(
-                    start,
-                    output_frames,
-                    self.format.sample_rate,
-                    self.playback_rate,
-                );
-            }
-        }
-        (frame.samples, start, self.playback_rate)
-    }
-
-    fn receive_available_into(&mut self, output: &mut Vec<f32>) {
-        const OUTPUT_FRAMES: usize = 4096;
-        let channels = self.format.channels.max(1) as usize;
-        self.scratch.resize(OUTPUT_FRAMES * channels, 0.0);
-        loop {
-            let frames = self
-                .processor
-                .receive_samples(&mut self.scratch, OUTPUT_FRAMES);
-            if frames == 0 {
-                break;
-            }
-            output.extend_from_slice(&self.scratch[..frames * channels]);
-            if frames < OUTPUT_FRAMES {
-                break;
-            }
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct AudioRingBuffer {
     config: AudioRingBufferConfig,
     format: Option<PcmFormat>,
     samples: VecDeque<f32>,
-    timeline: VecDeque<AudioTimelineSegment>,
-    last_media_time: Option<Duration>,
-    playback_rate: f64,
-    tempo_processor: Option<AudioTempoProcessor>,
+    timeline: AudioTimeline,
+    processor: AudioTempoStage,
+    pending_boundary_fade: bool,
+    pending_underflow_fade_in: bool,
     stats: AudioRingBufferStats,
 }
 
@@ -404,10 +340,10 @@ impl AudioRingBuffer {
             config,
             format: None,
             samples: VecDeque::new(),
-            timeline: VecDeque::new(),
-            last_media_time: None,
-            playback_rate: 1.0,
-            tempo_processor: None,
+            timeline: AudioTimeline::default(),
+            processor: AudioTempoStage::new(),
+            pending_boundary_fade: false,
+            pending_underflow_fade_in: false,
             stats: AudioRingBufferStats::default(),
         }
     }
@@ -442,6 +378,19 @@ impl AudioRingBuffer {
         self.samples.len() / format.channels as usize
     }
 
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    pub(crate) fn can_accept_frame(&self) -> bool {
+        self.format.is_none_or(|format| {
+            let queued = self.queued_frames();
+            queued < self.config.capacity_frames
+                && audio_output_queue_has_capacity(queued, format.sample_rate)
+        })
+    }
+
     pub fn queued_duration(&self) -> Option<Duration> {
         let format = self.format?;
         if format.sample_rate == 0 {
@@ -463,10 +412,8 @@ impl AudioRingBuffer {
     pub fn clock_snapshot(&self) -> AudioClockSnapshot {
         AudioClockSnapshot {
             media_time: self
-                .timeline
-                .front()
-                .and_then(|segment| segment.start)
-                .or(self.last_media_time),
+                .format
+                .and_then(|f| self.timeline.media_time(f.sample_rate)),
             queued_duration: self.queued_duration(),
             queued_frames: self.queued_frames(),
             read_frames: self.stats.read_frames,
@@ -478,24 +425,23 @@ impl AudioRingBuffer {
     pub fn clear(&mut self) {
         self.samples.clear();
         self.timeline.clear();
-        self.last_media_time = None;
-        self.tempo_processor = None;
+        self.processor.reset();
+        self.pending_boundary_fade = false;
+        self.pending_underflow_fade_in = false;
         self.stats.queued_frames = 0;
         self.stats.queued_samples = 0;
     }
 
     pub fn set_playback_rate(&mut self, rate: f64) {
-        let rate = normalize_playback_rate(rate);
-        if (self.playback_rate - rate).abs() <= 0.001 {
+        if !self.processor.set_playback_rate(rate) {
             return;
         }
 
         // Samples already in this queue were processed at the previous rate.
         // Retain a bounded bridge while SoundTouch warms up for the new rate;
         // the presenter changes the media clock when this bridge has played.
-        self.playback_rate = rate;
-        self.tempo_processor = None;
         self.trim_queued_to_front_frames(self.rate_change_bridge_frames());
+        self.pending_boundary_fade = true;
     }
 
     pub fn push_frame(&mut self, frame: PcmAudioFrame) -> Result<AudioPushResult> {
@@ -510,66 +456,113 @@ impl AudioRingBuffer {
             None => self.configure(frame.format)?,
         }
 
-        let format = self.format.expect("audio format exists");
+        let prepared = self.processor.process(frame);
+        Ok(self.enqueue(prepared))
+    }
+
+    /// Queue the delayed output of the final rate-converted block. Idempotent
+    /// until new input is supplied. Never call this for a seek or reset.
+    pub fn finish_input(&mut self) {
+        if let Some(tail) = self.processor.finish() {
+            self.enqueue(tail);
+        }
+    }
+
+    /// Native outputs run SoundTouch before taking the callback's queue lock.
+    pub(crate) fn push_prepared_frame(
+        &mut self,
+        prepared: PreparedAudioFrame,
+    ) -> Result<AudioPushResult> {
+        match self.format {
+            Some(expected) if expected != prepared.format => {
+                return Err(AudioError::FormatChanged {
+                    expected,
+                    actual: prepared.format,
+                });
+            }
+            Some(_) => {}
+            None => self.configure(prepared.format)?,
+        }
+        Ok(self.enqueue(prepared))
+    }
+
+    fn enqueue(&mut self, mut frame: PreparedAudioFrame) -> AudioPushResult {
+        let format = frame.format;
         let channels = format.channels as usize;
-        let original_frames = frame.samples.len() / channels;
-        let mut dropped_frames = 0usize;
-        let frame_pts = frame.pts;
-        let (frame_samples, segment_start, media_frames_per_output_frame) =
-            self.prepare_frame_samples(frame, format);
-        let incoming_frames = frame_samples.len() / channels;
-        if incoming_frames == 0 {
-            return Ok(AudioPushResult {
+        let frame_pts = frame.original_pts;
+        let count = frame.samples.len() / channels;
+        if count == 0 {
+            return AudioPushResult {
                 accepted_frames: 0,
                 dropped_frames: 0,
-            });
+            };
         }
-        let media_frames_per_output_frame = if media_frames_per_output_frame > 0.0 {
-            media_frames_per_output_frame
-        } else {
-            original_frames as f64 / incoming_frames.max(1) as f64
-        };
 
-        if self.config.drop_oldest_on_overflow {
-            while self.queued_frames() + incoming_frames > self.config.capacity_frames {
-                if !self.drop_oldest_frame(channels) {
-                    break;
+        // Keep the old-rate tail on its original timeline. The beginning of
+        // the new segment is already audible in that tail, so advance its
+        // timestamp by the same number of output frames as the overlap.
+        let overlap = if self.pending_boundary_fade {
+            self.pending_boundary_fade = false;
+            self.pending_underflow_fade_in = false;
+            let fade = count.min(duration_to_frames(
+                format.sample_rate,
+                RATE_CHANGE_CROSSFADE_DURATION,
+            ));
+            let overlap = self.queued_frames().min(fade);
+            if overlap != 0 {
+                let tail = self.samples.len() - overlap * channels;
+                for i in 0..overlap {
+                    let weight = cosine_fade_weight(i, overlap);
+                    let offset = i * channels;
+                    for ch in 0..channels {
+                        let dst = &mut self.samples[tail + offset + ch];
+                        let mixed = *dst * (1.0 - weight) + frame.samples[offset + ch] * weight;
+                        *dst = mixed.clamp(-1.0, 1.0);
+                    }
                 }
-                dropped_frames += 1;
+            } else {
+                apply_cosine_fade_in(&mut frame.samples, channels, fade);
             }
-        }
-
-        let skip_incoming_frames = if self.config.drop_oldest_on_overflow {
-            incoming_frames.saturating_sub(self.config.capacity_frames)
+            overlap
         } else {
+            if self.pending_underflow_fade_in {
+                self.pending_underflow_fade_in = false;
+                let fade = count.min(duration_to_frames(
+                    format.sample_rate,
+                    UNDERFLOW_FADE_IN_DURATION,
+                ));
+                apply_cosine_fade_in(&mut frame.samples, channels, fade);
+            }
             0
         };
-        let skipped_incoming_samples = skip_incoming_frames * channels;
-        let free_frames = self
-            .config
-            .capacity_frames
-            .saturating_sub(self.queued_frames());
-        let accepted_frames = incoming_frames
-            .saturating_sub(skip_incoming_frames)
-            .min(free_frames);
-        let accepted_samples = accepted_frames * channels;
-        self.samples.extend(
-            frame_samples
-                .into_iter()
-                .skip(skipped_incoming_samples)
-                .take(accepted_samples),
-        );
-        self.push_timeline_segment(
-            segment_start.and_then(|pts| {
-                offset_pts_scaled(
-                    pts,
-                    skip_incoming_frames,
-                    format.sample_rate,
-                    media_frames_per_output_frame,
+        let incoming_frames = count - overlap;
+        let frame_samples = &frame.samples[overlap * channels..];
+        let position = frame.position.map(|p| p.advanced(overlap));
+        let capacity = self.config.capacity_frames;
+        let queued = self.queued_frames();
+        let (dropped_frames, skip_incoming_frames, accepted_frames) =
+            if self.config.drop_oldest_on_overflow {
+                // Keep the most recent capacity frames of (queued + incoming)
+                // without adding two potentially large counts.
+                let accepted = incoming_frames.min(capacity);
+                (
+                    queued.saturating_sub(capacity - accepted),
+                    incoming_frames - accepted,
+                    accepted,
                 )
-            }),
+            } else {
+                (0, 0, incoming_frames.min(capacity.saturating_sub(queued)))
+            };
+        if dropped_frames > 0 {
+            self.samples.drain(..dropped_frames * channels);
+            self.timeline.consume(dropped_frames);
+        }
+        let start = skip_incoming_frames * channels;
+        let end = start + accepted_frames * channels;
+        self.samples.extend(&frame_samples[start..end]);
+        self.timeline.push(
+            position.map(|p| p.advanced(skip_incoming_frames)),
             accepted_frames,
-            media_frames_per_output_frame,
         );
         self.stats.written_frames += accepted_frames as u64;
         self.stats.dropped_frames +=
@@ -596,17 +589,17 @@ impl AudioRingBuffer {
                 ),
                 self.stats.written_frames,
                 self.stats.dropped_frames,
-                format!("{}", format.sample_rate),
+                format.sample_rate,
                 channels,
                 self.config.capacity_frames,
                 self.config.drop_oldest_on_overflow,
             ));
         }
 
-        Ok(AudioPushResult {
+        AudioPushResult {
             accepted_frames,
             dropped_frames: dropped_frames + incoming_frames.saturating_sub(accepted_frames),
-        })
+        }
     }
 
     pub fn read_interleaved(&mut self, output: &mut [f32]) -> Result<AudioReadResult> {
@@ -617,23 +610,20 @@ impl AudioRingBuffer {
         }
 
         let requested_frames = output.len() / channels;
-        let requested_samples = requested_frames * channels;
-        let mut read_samples = 0usize;
-        for sample in output.iter_mut().take(requested_samples) {
-            if let Some(value) = self.samples.pop_front() {
-                *sample = value;
-                read_samples += 1;
-            } else {
-                *sample = 0.0;
-            }
-        }
-        for sample in output.iter_mut().skip(requested_samples) {
-            *sample = 0.0;
-        }
+        // The deque has at most two contiguous spans. Transfer complete
+        // frames in bulk, then zero only the missing or partial tail.
+        let read_samples = (requested_frames * channels).min(self.samples.len());
+        let (front, back) = self.samples.as_slices();
+        let split = front.len().min(read_samples);
+        output[..split].copy_from_slice(&front[..split]);
+        output[split..read_samples].copy_from_slice(&back[..read_samples - split]);
+        self.samples.drain(..read_samples);
+        output[read_samples..].fill(0.0);
 
         let read_frames = read_samples / channels;
         let underflow_frames = requested_frames.saturating_sub(read_frames);
-        self.advance_timeline(read_frames, format.sample_rate);
+        self.pending_underflow_fade_in |= underflow_frames > 0;
+        self.timeline.consume(read_frames);
         self.stats.read_frames += read_frames as u64;
         self.stats.underflow_frames += underflow_frames as u64;
 
@@ -662,36 +652,6 @@ impl AudioRingBuffer {
         })
     }
 
-    fn prepare_frame_samples(
-        &mut self,
-        frame: PcmAudioFrame,
-        format: PcmFormat,
-    ) -> (Vec<f32>, Option<Duration>, f64) {
-        if (self.playback_rate - 1.0).abs() <= 0.001 {
-            self.tempo_processor = None;
-            return (frame.samples, frame.pts, 1.0);
-        }
-        let processor = self
-            .tempo_processor
-            .get_or_insert_with(|| AudioTempoProcessor::new(format, self.playback_rate));
-        if !processor.matches(format, self.playback_rate) {
-            *processor = AudioTempoProcessor::new(format, self.playback_rate);
-        }
-        processor.process(frame)
-    }
-
-    fn drop_oldest_frame(&mut self, channels: usize) -> bool {
-        if self.samples.len() < channels {
-            self.samples.clear();
-            return false;
-        }
-        for _ in 0..channels {
-            let _ = self.samples.pop_front();
-        }
-        self.advance_timeline(1, self.format.map_or(0, |format| format.sample_rate));
-        true
-    }
-
     fn rate_change_bridge_frames(&self) -> usize {
         self.format.map_or(0, |format| {
             (format.sample_rate as f64 * RATE_CHANGE_AUDIO_BRIDGE.as_secs_f64()).round() as usize
@@ -709,64 +669,7 @@ impl AudioRingBuffer {
         if self.samples.len() > target_samples {
             self.samples.truncate(target_samples);
         }
-        self.trim_timeline_to_front_frames(self.samples.len() / channels.max(1));
-    }
-
-    fn trim_timeline_to_front_frames(&mut self, mut frames: usize) {
-        let mut trimmed = VecDeque::new();
-        while frames > 0 {
-            let Some(mut segment) = self.timeline.pop_front() else {
-                break;
-            };
-            if segment.frames <= frames {
-                frames -= segment.frames;
-                trimmed.push_back(segment);
-            } else {
-                segment.frames = frames;
-                trimmed.push_back(segment);
-                break;
-            }
-        }
-        self.timeline = trimmed;
-    }
-
-    fn push_timeline_segment(
-        &mut self,
-        start: Option<Duration>,
-        frames: usize,
-        media_frames_per_output_frame: f64,
-    ) {
-        if frames == 0 {
-            return;
-        }
-        self.timeline.push_back(AudioTimelineSegment::new(
-            start,
-            frames,
-            media_frames_per_output_frame,
-        ));
-    }
-
-    fn advance_timeline(&mut self, mut frames: usize, sample_rate: u32) {
-        while frames > 0 {
-            let Some(front) = self.timeline.front_mut() else {
-                break;
-            };
-            let consumed = frames.min(front.frames);
-            if let Some(start) = front.start {
-                self.last_media_time = offset_pts_scaled(
-                    start,
-                    consumed,
-                    sample_rate,
-                    front.media_frames_per_output_frame,
-                );
-                front.start = self.last_media_time;
-            }
-            front.frames -= consumed;
-            frames -= consumed;
-            if front.frames == 0 {
-                let _ = self.timeline.pop_front();
-            }
-        }
+        self.timeline.truncate(self.samples.len() / channels);
     }
 }
 
@@ -785,6 +688,12 @@ pub trait AudioOutputBackend {
         true
     }
     fn push(&mut self, frame: PcmAudioFrame) -> Result<AudioPushResult>;
+    /// Publish delayed PCM after the last input block at natural EOF. The
+    /// device remains active to consume it. Backends without a transform
+    /// have nothing to drain.
+    fn finish_input(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn state(&self) -> AudioOutputState;
     fn stats(&self) -> AudioRingBufferStats;
     fn clock_snapshot(&self) -> Option<AudioClockSnapshot> {
@@ -872,6 +781,11 @@ impl AudioOutputBackend for BufferedAudioOutput {
         self.buffer.push_frame(frame)
     }
 
+    fn finish_input(&mut self) -> Result<()> {
+        self.buffer.finish_input();
+        Ok(())
+    }
+
     fn state(&self) -> AudioOutputState {
         self.state
     }
@@ -957,29 +871,38 @@ pub fn apply_volume_ramp(
     reached
 }
 
-fn offset_pts_scaled(
-    pts: Duration,
-    frames: usize,
-    sample_rate: u32,
-    media_frames_per_output_frame: f64,
-) -> Option<Duration> {
+fn duration_to_frames(sample_rate: u32, duration: Duration) -> usize {
     if sample_rate == 0 {
-        return Some(pts);
+        return 0;
     }
-    let media_frames = frames as f64 * media_frames_per_output_frame.max(0.0);
-    Some(pts + Duration::from_secs_f64(media_frames / sample_rate as f64))
+    ((sample_rate as f64 * duration.as_secs_f64()).round() as usize).max(1)
 }
 
-fn normalize_playback_rate(rate: f64) -> f64 {
-    if rate.is_finite() && rate > 0.0 {
-        rate.clamp(0.25, 16.0)
-    } else {
-        1.0
+fn cosine_fade_weight(frame_index: usize, total_frames: usize) -> f32 {
+    let phase = std::f64::consts::PI * (frame_index + 1) as f64 / (total_frames + 1) as f64;
+    (0.5 * (1.0 - phase.cos())) as f32
+}
+
+fn apply_cosine_fade_in(samples: &mut [f32], channels: usize, fade_frames: usize) {
+    if channels == 0 || fade_frames == 0 {
+        return;
+    }
+    for (frame_idx, frame) in samples
+        .chunks_exact_mut(channels)
+        .take(fade_frames)
+        .enumerate()
+    {
+        let gain = cosine_fade_weight(frame_idx, fade_frames);
+        for sample in frame {
+            *sample *= gain;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::tempo::normalize_playback_rate;
+    use super::timeline::Position;
     use super::*;
     use crate::ffmpeg::PcmSampleFormat;
 
@@ -1012,6 +935,96 @@ mod tests {
             pts: Some(pts),
             frames,
             samples: vec![0.0; frames * 2],
+        }
+    }
+
+    #[test]
+    fn ring_time_is_independent_of_callback_size_and_overflow() {
+        let format = PcmFormat::f32_interleaved(44_100, 2);
+        let make = |pts, frames| PcmAudioFrame {
+            format,
+            pts: Some(pts),
+            frames,
+            samples: vec![0.0; frames * 2],
+        };
+        let pts = Duration::from_secs(3);
+        let mut ring = AudioRingBuffer::new(AudioRingBufferConfig {
+            capacity_frames: 44_100,
+            drop_oldest_on_overflow: true,
+        });
+        for step in [1, 17, 64, 144, 441, 1024, 44_100] {
+            ring.clear();
+            ring.push_frame(make(pts, 44_100)).unwrap();
+            let mut output = vec![0.0; step * 2];
+            while ring.queued_frames() > 0 {
+                ring.read_interleaved(&mut output).unwrap();
+            }
+            assert_eq!(
+                ring.clock_snapshot().media_time,
+                Some(pts + Duration::from_secs(1)),
+                "step={step}"
+            );
+        }
+        ring.clear();
+        ring.push_frame(make(pts, 44_100)).unwrap();
+        ring.push_frame(make(pts + Duration::from_secs(1), 22_050))
+            .unwrap();
+        assert_eq!(
+            ring.clock_snapshot().media_time,
+            Some(pts + Duration::from_millis(500))
+        );
+    }
+
+    #[test]
+    #[ignore = "silent PCM enqueue/read and full-queue replacement"]
+    fn bench_audio_ring_callbacks() {
+        use std::{hint::black_box, time::Instant};
+        for (channels, frames, overflow, iterations) in [
+            (2, 128, false, 24_000),
+            (2, 480, false, 16_000),
+            (8, 480, false, 8_000),
+            (2, 1024, true, 2_000),
+            (6, 4800, true, 600),
+        ] {
+            let format = PcmFormat::f32_interleaved(48_000, channels);
+            let make = |frames| PcmAudioFrame {
+                format,
+                frames,
+                pts: Some(Duration::from_secs(1)),
+                samples: vec![0.0; frames * channels as usize],
+            };
+            let capacity = 12_000;
+            let mut ring = AudioRingBuffer::with_format(
+                AudioRingBufferConfig {
+                    capacity_frames: capacity,
+                    drop_oldest_on_overflow: true,
+                },
+                format,
+            )
+            .unwrap();
+            ring.push_frame(make(if overflow { capacity } else { frames + 17 }))
+                .unwrap();
+            let mut dst = vec![0.0; frames * channels as usize];
+            let start = Instant::now();
+            for _ in 0..iterations {
+                let written = ring.push_frame(black_box(make(frames))).unwrap();
+                assert_eq!(written.accepted_frames, frames);
+                if !overflow {
+                    let read = ring.read_interleaved(&mut dst).unwrap();
+                    assert_eq!(read.frames, frames);
+                    black_box(&dst);
+                }
+            }
+            let elapsed = start.elapsed();
+            let stats = ring.stats();
+            assert_eq!(stats.underflow_frames, 0);
+            let total = stats.read_frames + stats.dropped_frames;
+            assert_eq!(total, (frames * iterations) as u64);
+            eprintln!(
+                "ring channels={channels} frames={frames} overflow={overflow} samples={} ns={:.1}",
+                total * u64::from(channels),
+                elapsed.as_secs_f64() * 1e9 / iterations as f64
+            );
         }
     }
 
@@ -1353,6 +1366,213 @@ mod tests {
             buffer.clock_snapshot().media_time,
             Some(Duration::from_nanos(1_000_041_667))
         );
+    }
+
+    #[test]
+    fn ring_buffer_rate_change_crossfades_boundary_without_step_jump_and_preserves_timeline() {
+        let mut buffer = AudioRingBuffer::with_format(
+            AudioRingBufferConfig {
+                capacity_frames: 48_000,
+                drop_oldest_on_overflow: true,
+            },
+            stereo_format(),
+        )
+        .unwrap();
+
+        let old_frames = 1000usize;
+        let old_start = Duration::from_secs(1);
+        buffer
+            .push_frame(PcmAudioFrame {
+                format: stereo_format(),
+                pts: Some(old_start),
+                frames: old_frames,
+                samples: vec![0.8; old_frames * 2],
+            })
+            .unwrap();
+
+        buffer.set_playback_rate(2.0);
+        let overlap = duration_to_frames(48_000, RATE_CHANGE_CROSSFADE_DURATION);
+        assert_eq!(overlap, 384);
+
+        let new_frames = 1000usize;
+        let new_start = old_start + Duration::from_secs_f64(old_frames as f64 / 48_000.0);
+        let push_result = buffer
+            .push_prepared_frame(PreparedAudioFrame {
+                format: stereo_format(),
+                samples: vec![-0.8; new_frames * 2],
+                original_pts: Some(new_start),
+                position: Some(Position::new(new_start, 2.0)),
+            })
+            .unwrap();
+
+        assert_eq!(push_result.dropped_frames, 0);
+        assert_eq!(push_result.accepted_frames, new_frames - overlap);
+        let total_frames = old_frames + new_frames - overlap;
+        assert_eq!(buffer.queued_frames(), total_frames);
+
+        // Read the full old-segment length (including the 8 ms crossfade tail)
+        // and verify there is no step discontinuity across the boundary.
+        let mut first_part = vec![0.0; old_frames * 2];
+        let read_first = buffer.read_interleaved(&mut first_part).unwrap();
+        assert_eq!(read_first.frames, old_frames);
+
+        // Timeline at the boundary must reflect the new segment shifted forward
+        // by `overlap` output frames at 2.0x media speed.
+        let boundary_media_time = buffer.clock_snapshot().media_time.unwrap();
+        let expected_boundary =
+            new_start + Duration::from_secs_f64(overlap as f64 * 2.0 / 48_000.0);
+        assert!(
+            duration_abs_diff(boundary_media_time, expected_boundary) < Duration::from_micros(100),
+            "expected {expected_boundary:?}, got {boundary_media_time:?}"
+        );
+
+        let mut second_part = vec![0.0; (new_frames - overlap) * 2];
+        let read_second = buffer.read_interleaved(&mut second_part).unwrap();
+        assert_eq!(read_second.frames, new_frames - overlap);
+
+        let mut left_channel = Vec::with_capacity(total_frames);
+        left_channel.extend(first_part.iter().step_by(2).copied());
+        left_channel.extend(second_part.iter().step_by(2).copied());
+        assert!((left_channel[0] - 0.8).abs() < 1e-6);
+        assert!((left_channel[total_frames - 1] - (-0.8)).abs() < 1e-6);
+
+        let max_step = left_channel
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_step < 0.02,
+            "8 ms cosine crossfade should eliminate the 1.6 step jump, got max_step={max_step}"
+        );
+    }
+
+    #[test]
+    fn ring_buffer_empty_rate_change_and_underflow_recovery_fade_in_smoothly() {
+        let mut buffer = AudioRingBuffer::with_format(
+            AudioRingBufferConfig {
+                capacity_frames: 48_000,
+                drop_oldest_on_overflow: true,
+            },
+            stereo_format(),
+        )
+        .unwrap();
+
+        // Empty-queue rate change should fade in over 8 ms (384 frames at 48 kHz).
+        buffer.set_playback_rate(1.5);
+        buffer
+            .push_prepared_frame(PreparedAudioFrame {
+                format: stereo_format(),
+                samples: vec![0.8; 600 * 2],
+                original_pts: Some(Duration::ZERO),
+                position: Some(Position::new(Duration::ZERO, 1.5)),
+            })
+            .unwrap();
+        let mut output = vec![0.0; 600 * 2];
+        buffer.read_interleaved(&mut output).unwrap();
+        let left: Vec<f32> = output.iter().step_by(2).copied().collect();
+        assert!(left[0] > 0.0 && left[0] < 0.01);
+        for pair in left[..384].windows(2) {
+            assert!(pair[1] >= pair[0], "fade-in must be monotonic");
+        }
+        assert!((left[384] - 0.8).abs() < 1e-6);
+
+        // Trigger underflow by reading from the now-empty ring, then verify
+        // subsequent audio fades in smoothly over 4 ms (192 frames at 48 kHz).
+        let mut silence = vec![0.0; 64 * 2];
+        let underflow = buffer.read_interleaved(&mut silence).unwrap();
+        assert_eq!(underflow.underflow_frames, 64);
+
+        buffer
+            .push_prepared_frame(PreparedAudioFrame {
+                format: stereo_format(),
+                samples: vec![0.8; 400 * 2],
+                original_pts: Some(Duration::from_secs(1)),
+                position: Some(Position::new(Duration::from_secs(1), 1.5)),
+            })
+            .unwrap();
+        let mut recovered = vec![0.0; 400 * 2];
+        buffer.read_interleaved(&mut recovered).unwrap();
+        let left: Vec<f32> = recovered.iter().step_by(2).copied().collect();
+        assert!(left[0] > 0.0 && left[0] < 0.01);
+        let max_step = left
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_step < 0.02,
+            "4 ms underflow recovery fade-in should avoid click step, got max_step={max_step}"
+        );
+        assert!((left[192] - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tempo_stage_and_ring_buffer_maintain_smooth_waveform_at_fast_and_slow_rates() {
+        let format = stereo_format();
+        let sample_rate = format.sample_rate as f64;
+        let freq_hz = 440.0;
+        let frame_len = 1024usize;
+
+        for rate in [2.0, 0.5] {
+            let mut stage = AudioTempoStage::new();
+            stage.set_playback_rate(rate);
+            let mut ring = AudioRingBuffer::with_format(
+                AudioRingBufferConfig {
+                    capacity_frames: 192_000,
+                    drop_oldest_on_overflow: true,
+                },
+                format,
+            )
+            .unwrap();
+            ring.set_playback_rate(rate);
+
+            let mut all_left = Vec::new();
+            let mut sample_index = 0usize;
+            for chunk in 0..48 {
+                let mut samples = Vec::with_capacity(frame_len * 2);
+                for _ in 0..frame_len {
+                    let t = sample_index as f64 / sample_rate;
+                    let value = (0.8 * (2.0 * std::f64::consts::PI * freq_hz * t).sin()) as f32;
+                    samples.push(value);
+                    samples.push(value);
+                    sample_index += 1;
+                }
+                let prepared = stage.process(PcmAudioFrame {
+                    format,
+                    pts: Some(Duration::from_secs_f64(
+                        (chunk * frame_len) as f64 / sample_rate,
+                    )),
+                    frames: frame_len,
+                    samples,
+                });
+                ring.push_prepared_frame(prepared).unwrap();
+                let available = ring.queued_frames();
+                if available > 0 {
+                    let mut out = vec![0.0; available * 2];
+                    ring.read_interleaved(&mut out).unwrap();
+                    all_left.extend(out.iter().step_by(2).copied());
+                }
+            }
+
+            assert!(
+                all_left.len() > 8_000,
+                "expected substantial stretched audio at {rate}x, got {} frames",
+                all_left.len()
+            );
+            assert!(
+                all_left
+                    .iter()
+                    .all(|sample| sample.is_finite() && (-1.0..=1.0).contains(sample)),
+                "tempo output must stay finite and within [-1.0, 1.0] at {rate}x"
+            );
+            let max_step = all_left
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_step < 0.25,
+                "unexpected waveform discontinuity at {rate}x: max_step={max_step}"
+            );
+        }
     }
 
     fn duration_abs_diff(a: Duration, b: Duration) -> Duration {

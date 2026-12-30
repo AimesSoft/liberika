@@ -95,20 +95,24 @@ creation.
 
 ## Android Surface Strategies
 
-On Android, both video widgets use the same native-view selector. SDR uses a
-real `TextureView` and has been verified. wgpu selects Vulkan with a bounded
-GLES fallback. Requesting `ErikaOutputMode.extendedLinear` instead creates a
-`SurfaceView` through `PlatformViewLink` and Hybrid Composition so FP16 scRGB
-does not pass through Flutter's texture-layer compositor. `Choreographer`
-drives the surface, while lifecycle, resize, audio focus, and output fallback
-remain owned by the plugin.
+On Android, SDR is the default. For opaque video, `ErikaOutputMode.auto`
+uses a directly composed `SurfaceView` and selects HDR10 for HDR sources
+when the display, Vulkan swapchain and native window support BT.2020/PQ.
+SDR sources stay SDR. The FP16 scRGB path uses `ErikaOutputMode.extendedLinear`.
+Apple platforms can switch between SDR and EDR automatically.
 
-The FP16 extended-linear scRGB implementation is complete, including
-`Rgba16Float` negotiation and `ADATASPACE_SCRGB_LINEAR` verification. Its active
-path is not yet claimed as device-validated: final acceptance still requires an
-API 35 HDR device. Unsupported displays, GLES, `TextureView`, missing FP16, or
-dataspace verification failures continue in SDR with a queryable fallback
-reason and explicit logs.
+Both video widgets use the same Android view selection. `PlatformViewLink`
+hosts direct surfaces via Hybrid Composition. The plugin follows the
+presenting display and reattaches the surface on eligibility changes.
+Packed alpha in `Auto` uses a transparent `TextureView` and reports SDR
+fallback code 11 for HDR input. Query `getOutputStatus()` after the first
+frame and after rotation. See [display verification](rendering.md) for
+HDR10 and scRGB device checks.
+
+Subtitles use the video picture by default. To include black bars, call
+`await player.setSubtitleLayout(ErikaSubtitleLayout.output)`. Use
+`ErikaSubtitleLayout.picture` to restore picture-relative ASS positions.
+The method returns `false` if the native runtime lacks this command.
 
 ## HarmonyOS Surface Strategies
 
@@ -245,8 +249,8 @@ The Apple HDR path remains native Metal, and Windows uses a native Direct3D 11
 renderer (D3D11VA zero-copy decode, HDR10 output). On Android, wgpu is the active
 renderer: Vulkan imports MediaCodec Surface frames through AHardwareBuffer, and
 software frames have an explicit CPU-upload fallback. Video, subtitles,
-danmaku, capture, and ArtCNN compute share this path. Vulkan can negotiate FP16
-extended-linear scRGB; GLES and failed capability negotiation explicitly fall
+danmaku, capture, and ArtCNN compute share this path. Vulkan can negotiate HDR10 or FP16
+extended-linear scRGB. GLES and failed capability negotiation explicitly fall
 back to SDR. Android SDR is verified, while the API 35 HDR-device active-path
 acceptance remains pending. Linux provides experimental X11/Wayland and Flutter integration.
 

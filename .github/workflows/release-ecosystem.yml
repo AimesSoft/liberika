@@ -7,6 +7,14 @@ on:
   workflow_run:
     workflows: ["Release"]
     types: [completed]
+  # Publishes only the npm packages of an earlier successful Release run, for
+  # when that step failed; every other target needs the workflow_run trigger.
+  workflow_dispatch:
+    inputs:
+      release_run_id:
+        description: 'ID of the successful Release run whose npm packages to publish'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -57,6 +65,9 @@ jobs:
         run: |
           set -euo pipefail
           sed -i -E "s/^version: .*/version: ${VERSION}/" packages/erika_flutter/pubspec.yaml
+          # The Web runtime (@aimessoft/liberika-web) is published at the same version.
+          sed -i -E "s/(static const String runtimeVersion = ')[^']+/\1${VERSION}/" \
+            packages/erika_flutter/lib/src/web/erika_web_options.dart
           for platform in ios macos tvos; do
             sed -i -E "s/(s\.version[[:space:]]*=[[:space:]]*')[^']+/\1${VERSION}/" \
               "packages/erika_flutter/$platform/erika_flutter.podspec"
@@ -111,6 +122,7 @@ jobs:
           else
             git add \
               packages/erika_flutter/pubspec.yaml \
+              packages/erika_flutter/lib/src/web/erika_web_options.dart \
               packages/erika_flutter/ios/erika_flutter.podspec \
               packages/erika_flutter/macos/erika_flutter.podspec \
               packages/erika_flutter/tvos/erika_flutter.podspec \
@@ -126,7 +138,8 @@ jobs:
 
   trigger-pub-release:
     name: Trigger Flutter package publish
-    needs: [version, prepare-package-metadata]
+    # The Web runtime must be on npm first; a skipped npm publish skips this job.
+    needs: [version, prepare-package-metadata, publish-npm]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -135,6 +148,11 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       PACKAGE_REF: ${{ needs.prepare-package-metadata.outputs.ref }}
     steps:
+      - name: Require the Web runtime on npm
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(npm view "@aimessoft/liberika-web@${VERSION}" version)" == "$VERSION" ]]
       - name: Create the package release tag
         shell: bash
         run: |
@@ -175,14 +193,33 @@ jobs:
   # NPM_PUBLISH to true once both packages exist there; see docs/releasing.md.
   publish-npm:
     name: Publish npm packages
-    needs: version
-    if: vars.NPM_PUBLISH == 'true'
+    if: >-
+      vars.NPM_PUBLISH == 'true' && (
+        github.event_name == 'workflow_dispatch' || (
+          github.event.workflow_run.conclusion == 'success' &&
+          startsWith(github.event.workflow_run.head_branch, 'v')))
     runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: read
       id-token: write
+    env:
+      RELEASE_RUN_ID: ${{ github.event.workflow_run.id || inputs.release_run_id }}
     steps:
+      - name: Resolve the release this run publishes
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RELEASE_RUN_ID}")"
+          [[ "$(jq -r .name <<<"$run")" == "Release" ]]
+          [[ "$(jq -r .conclusion <<<"$run")" == "success" ]]
+          ref="$(jq -r .head_branch <<<"$run")"
+          version="${ref#v}"
+          [[ "$ref" == "v$version" && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -193,12 +230,12 @@ jobs:
         with:
           name: liberika-web-npm
           path: npm
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ env.RELEASE_RUN_ID }}
           github-token: ${{ github.token }}
       - name: Publish the packages this release has not published yet
         shell: bash
         env:
-          VERSION: ${{ needs.version.outputs.version }}
+          VERSION: ${{ steps.release.outputs.version }}
         run: |
           set -euo pipefail
           test "$(find npm -name '*.tgz' | wc -l)" -eq 2
@@ -210,7 +247,8 @@ jobs:
               echo "${name}@${version} is already on npm."
               continue
             fi
-            npm publish "$tarball" --access public
+            # A path without ./ reads as a GitHub user/repo spec to npm.
+            npm publish "./$tarball" --access public
           done
 
   build-swift:

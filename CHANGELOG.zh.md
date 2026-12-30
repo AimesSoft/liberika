@@ -4,11 +4,107 @@
 
 ## Unreleased
 
+### 渲染
+
+- wgpu、D3D11 和 Metal 在 SDR 视频与输出色域相同时跳过耗时的 IPT 转换，保留跨色域转换。
+- Metal、D3D11 和 wgpu 复用 HDR 转 SDR 后的视频画面，字幕、弹幕和后处理仍逐次刷新（#303）。
+- wgpu 可选用 65³ 色调映射查找表。各原生渲染器根据重复帧比例复用纯视频画面，不同播放器可合并相同的色域表生成请求。
+- Android 的 `Auto` 可通过 Vulkan 为不透明 HDR 视频协商 HDR10，默认输出仍为 SDR。Android 与 OpenHarmony 可复用私有 Vulkan 转换目标。
+- 新增 `setSubtitleLayout`，字幕可使用包含黑边的完整输出区域（#313）。wgpu 缓存字幕图像，并批量绘制遮罩和彩色表情。
+- 原生 wgpu 可复用软件帧上传缓冲区，为常见 SDR 视频选用精简着色器，并从读回缓冲区直接向 Linux Flutter 交付像素。
+- Metal、D3D11 和 wgpu 播放支持的 4:2:2、4:4:4 与高位深 RGB 软件帧时可保留至多 10 位精度。HDR10 场景亮度改为直接统计 PQ 码值。
+- 复用 libass 文本状态和位图字幕纹理。无结束时间的文本无需逐帧重建脚本，Metal 和 D3D11 可独立更新字幕像素和位置。
+- 修复 Android H.264 MediaCodec 启动停顿，以及 ARM64 设备报告 SVE2 却缺少 SVE 时的 AV1 软解崩溃。请用 `xtask deps build` 重建内置依赖。详见[渲染指南](docs/rendering.zh.md)。
+
+### 播放
+
+- 本地文件和 Android 文件描述符复用已打开的句柄，按位置读取。HTTP 缓存和内存字幕可直接借用已有数据。短读、文件结尾和取消读取时保留 FFmpeg 的回退缓冲区。
+- 加快字幕索引查询。跳转时恢复长时间显示的位图字幕及依赖早期对象的调色板更新。
+- Android 和鸿蒙共用音频回调、变速及设备恢复逻辑。批量搬运 PCM 降低队列开销，分批读取时媒体时间不再累积取整误差。
+- 原生音频输出与时钟反馈可在渲染停顿时继续工作。纯音频和后台播放无需等待首帧。自然结束时先播完最后的 PCM，包括短片尾和变速处理保留的音频。
+- Linux 在 PulseAudio 断线后最多重连 5 次，保留队列内容及暂停状态。
+
+### HTTP 来源
+
+- 修复原生播放器能读取在线 m3u8 却打不开分片的问题。同源的 HTTP(S) 子播放列表、分片和 AES-128 密钥均由 Erika 请求（#309）。
+- 单次打开的 HTTP(S) 请求可以经 `http://host:port` 代理发出（`ErikaOpenOptions.http_proxy`、
+  JSON 参数 `httpProxy`、`ErikaPlayer.open(httpProxy:)`、ArkTS 的 `ErikaOpenOptions.httpProxy`）。
+  回环地址不走代理。
+
+### 弹幕
+
+- 逐条导入 XML 和 JSON，直接转换插件返回的结构化评论。mode 7 支持多行、Z 轴旋转、延迟移动、二次缓出、折线路径和独立透明度渐变。过滤和合并轨道时保留各条动画。
+- 播放和截图按窗口合并多轨弹幕，切换内存字体时同步更新后台图集。Web 支持重复或超大来源 ID，并跳过超出时间范围的实时弹幕。
+- 复用弹幕时间线、图集和仍在显示的字形。修复合并计数宽度、跳转到长动画中途时漏显，以及浏览器暂停时重新启用弹幕不显示的问题。
+- Rust 宿主可通过 `set_danmaku_composited(false)` 和 `danmaku_prepared()` 按屏幕刷新率自行绘制弹幕。引擎共享规划窗口并继续准备字形，显式带弹幕截图仍包含已启用的弹幕。
+
 ### 浏览器
 
-- Web 运行时以 `@aimessoft/liberika-web` 和不含回退字体的 `@aimessoft/liberika-web-nofont` 发布到 npm，Vite 无需配置即可打包。
+- 音视频轨道优先使用 WebCodecs，不支持时按需加载 FFmpeg WASM 软解。支持 AVI 中的 MPEG-4 Part 2、MJPEG、MPEG-2 视频、PCM、AC-3 和 DTS。
+- WebGPU 与 WebGL2 批量绘制弹幕遮罩，复用上传缓冲区。更新当前动画时可以保留后续弹幕的绘制数据。
+- 支持内嵌 PGS、DVD 和 DVB 位图字幕。ASS 移动可复用已上传的遮罩，淡入淡出可仅更新颜色。
+- 新增内嵌 SubRip、WebVTT、UTF-8 纯文本和 MP4 定时文本字幕，可用 `track.subtitleSupported` 筛选可播放的轨道。
+- 在 WebCodecs 支持时播放 MPEG-TS 内的 Annex B H.264 或 HEVC 和 ADTS AAC。原生与 Web 共同使用经验证的 TS 解码起点。
+- 高倍速和纯视频播放可在两次统计更新之间连续推进。限制压缩包和待显示帧的积压，内嵌字幕无需回读时直接按视频关键帧跳转。
+- 适配浏览器对 H.264 传输流的封装要求，WebGPU 无法直接上传视频帧时复用画布中转。浏览器测试增加 Firefox 和 WebKit。
+- 跳转时隐藏预解码的中间帧，解码队列腾出空间后及时恢复送帧。截图会等待新位置的画面，`stats.presentedVideoTime` 提供实际显示时间戳。
+- 调整播放速度时保持音调。worker 用编译进 `media.wasm` 的 SoundTouch 处理音频，与原生后端一致，高倍速下音频不再断续（#306）。
+
+## 0.3.9 - 2026-12-09
+
+### Windows
+
+- 宿主可选择 GPU：`erika_graphics_adapters_json` 列出适配器及其 PCI 位置，`erika_set_preferred_adapter_luid` 让 D3D11VA 解码器和 D3D11 渲染器（以及随之的超分）使用指定适配器。Flutter 插件提供 `ErikaPlayer.graphicsAdapters()` 与 `ErikaPlayer.setPreferredGraphicsAdapter()`（#295）。
+- 调试 HUD 与诊断快照显示渲染器所在的 GPU；HUD 还显示超分模式、实现、帧数与回退次数。
+- GPU 设备被移除（TDR、驱动重置或适配器变化）后，D3D11 渲染器会重建设备和管线，不再每一帧都失败直到重新开始播放。D3D11VA 导入失败会计入渲染器统计（#155）。
+- 原位 luma 计算路径在设备仍然可用时失败的话，软件 P010 帧改走 CPU 上传，不再让这一帧失败（#274）。
+- 渲染器可为 alpha 混合的合成表面保留 GPU 快照，视频视图淡出或分离时不再闪白（#278）。
+
+### 浏览器
+
+- Web 运行时以 `@aimessoft/liberika-web` 和不含回退字体的 `@aimessoft/liberika-web-nofont` 发布到 npm，Vite 无需配置即可打包（#279）。
 - 页面可从其他源（如 npm CDN）加载运行时；`Player.create` 新增 `workerURL`，供自行托管 `worker.js` 的宿主使用。
 - 构建产物中的 `package.json` 版本与 Cargo workspace 一致（此前停在 0.1.8）。
+- 新增 WebGPU 渲染器，以 GPU 计算运行 FSR 1.0、ArtCNN C4、Anime4K CNN 以及自定义 `.esr` 或 mpv hook 着色器；不支持 WebGPU 时回退到 WebGL2（#283）。
+- 弹幕覆盖整个画布，包括上下或左右的黑边（#285）。
+- 在 seek 目标之前很久就开始的内嵌 ASS 字幕条目（如标牌、歌词）在 seek 后也会显示。本地文件和整体获取的远程文件会在第一次 seek 后利用空闲时间建立索引。
+
+### HTTP 来源
+
+- 对超过 Int32 上限的有界 Range 请求会出错的源（如 dandanplay 远程媒体库），超过 2 GiB 的 seek 和续播现在可以正常进行：这类读取改为从同一偏移发起开放式 Range，与 ffmpeg 的做法一致（#291）。
+- 退出或替换媒体时，会中断仍在进行中的 HTTP 打开。新增的 C ABI 中断接口负责这一点，Apple、Android、Linux 和 OpenHarmony 的 Flutter 宿主在销毁时都会调用；Windows 和 macOS 此前已经这样做（#290）。
+
+### 播放
+
+- HTTP 播放的音频提前量改为与本地文件相同的 120 ms，不再是 1.5 s。过深的提前量让音频解码远远跑在前面，并带着视频一起提前解码，解码帧队列一直是满的，画面交付不均匀（#296、#297）。
+- 帧很短的音频（如 48 kHz Dolby TrueHD）不再欠载：呈现器的泵送和 worker 的预填充改为按 PCM 时长限制，而不是按帧数（#276、#277）。
+- 暂停状态下带有活动音频的文件末尾预览会正常结束，不再卡住（#156）。
+
+### HDR
+
+- 母版显示峰值低于 1 nit 时（如部分有问题的片源声明的 0.0001 nit 哨兵值），不再关闭色调映射、把 PQ 当作 SDR 显示（#152）。
+- HDR10 输出保留解码得到的母版元数据。色调映射会忽略不合理的低于 1 nit 的最大值，改用 MaxCLL 或标称峰值（#288）。
+
+### 字幕与弹幕
+
+- wgpu（Linux、Android、OpenHarmony、Windows 的 wgpu 回退）：一帧的字幕 bitmap 总宽度超过 GPU 最大纹理尺寸时，特效较多的 ASS 字幕不再导致播放崩溃，改为拆到多张纹理（#292、#293）。
+- 弹幕中的彩色（COLR）emoji（如 Windows 11 的 Segoe UI Emoji）不再偏上，顶部也不再被裁切（#286）。
+
+### 渲染
+
+- Metal 截图改经 SDR 目标渲染，alpha 打包正确；Linux 在销毁直接帧时等待 GPU 有了时限（#155）。
+- Rust 呈现器可报告当前渲染器和 GPU 支持的超分模式与着色器能力，并在 D3D11、Metal 和 wgpu 上应用 mpv `//!HOOK` GLSL 或 WGSL 的 RGB 后处理着色器：`MAIN` 在字幕和弹幕之前，`OUTPUT` 作用于合成后的整幅画面。C ABI 暂未提供该功能。
+- Vulkan 协作矩阵超分改为流式加载输入片段并向量化收尾阶段，降低了寄存器压力；移除了实验性的跨层融合路径（#287）。
+
+### 集成
+
+- Flutter、OHPM、Web 与 C ABI JSON 接口对齐（#281）：
+  - Windows Flutter 插件支持 `invokeJson`、`getDiagnosticsSnapshot`、`getLogs` 和包含弹幕的截图。
+  - 章节、容器信息、轨道选择、字幕延迟和 `sendDanmaku` 在全部七个 Flutter 平台上可用。
+  - OHPM ArkTS SDK 覆盖播放、字幕、弹幕、导出与诊断，导出不在调用方线程上运行。
+  - Web 播放器新增静音与音量、字幕延迟、`clearDanmaku`、屏蔽词和容器信息。
+- `erika::opening::opening_profile_with_request` 可用 `MediaRequest` 选项（请求头、来源提示、HTTP 缓冲）分析开场，并拒绝非有限的时长（#294）。
+- OHPM 插件可在严格 ArkTS 检查下构建（#273）。
 
 ## 0.3.8 - 2026-11-20
 

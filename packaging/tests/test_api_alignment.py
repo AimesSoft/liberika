@@ -23,26 +23,63 @@ class ApiAlignmentTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(canonical, read(path))
 
+    def test_pending_json_opens_header_in_standalone_package(self):
+        self.assertEqual(read("packages/erika_flutter/native/include/erika_pending_opens.h"),
+                         read("packages/erika_ohos/src/main/cpp/include/erika_pending_opens.h"))
+
     def test_open_options_mirrors_match_header(self):
         # Hosts that cannot include erika.h mirror ErikaOpenOptions; a mirror
         # or a write past the header's reserved slots corrupts the caller.
-        sizes = {"const ErikaHttpHeader *": 8, "uintptr_t": 8, "uint64_t": 8,
-                 "UnsafeRawPointer?": 8, "UInt": 8, "UInt64": 8}
+        sizes = {"const ErikaHttpHeader *": 8, "const char *": 8, "uintptr_t": 8, "uint64_t": 8,
+                 "UnsafeRawPointer?": 8, "UnsafePointer<CChar>?": 8, "UInt": 8, "UInt64": 8}
         header = read("crates/erika_capi/include/erika.h")
         body = re.search(r"typedef struct ErikaOpenOptions \{(.*?)\} ErikaOpenOptions;", header, re.S)[1]
+        # The 32-bit-only padding keeps the proxy slot 8 bytes wide there.
+        padding = re.search(r"#if UINTPTR_MAX == 0xffffffffu\n(.*?)#endif", body, re.S)
+        self.assertIsNotNone(padding)
+        self.assertEqual(re.findall(r"uint32_t (\w+);", padding[1]), ["http_proxy_padding"])
+        body = body.replace(padding[0], "")
         header_bytes = 0
-        for kind, name, count in re.findall(r"^\s*(const ErikaHttpHeader \*|\w+)\s*(\w+)(?:\[(\d+)\])?;", body, re.M):
+        for kind, name, count in re.findall(r"^\s*(const \w+ \*|\w+)\s*(\w+)(?:\[(\d+)\])?;", body, re.M):
             header_bytes += sizes[kind] * int(count or 1)
-        reserved = int(re.search(r"uint64_t reserved\[(\d+)\];", body)[1])
+        # Every slot may be taken; then no index of options.reserved is valid.
+        slots = re.search(r"uint64_t reserved\[(\d+)\];", body)
+        reserved = int(slots[1]) if slots else 0
         for platform in ["ios", "macos", "tvos"]:
             with self.subTest(platform=platform):
                 swift = read(f"packages/erika_flutter/{platform}/Classes/ErikaFlutterPlugin.swift")
                 mirror = re.search(r"private struct ErikaOpenOptions \{(.*?)\n\}", swift, re.S)[1]
                 mirror_bytes = 0
-                for kind in re.findall(r"var \w+: ([\w?]+|\([^)]*\))", mirror):
+                for kind in re.findall(r"var \w+: ([\w?<>]+|\([^)]*\))", mirror):
                     parts = [t.strip() for t in kind.strip("()").split(",")] if kind.startswith("(") else [kind]
                     mirror_bytes += sum(sizes[t] for t in parts)
                 self.assertEqual(header_bytes, mirror_bytes)
+        # Offsets and total size, per pointer width: the layout older callers
+        # were built against (the proxy replaced the last uint64_t slot).
+        def layout(pointer, pad):
+            fields = [("headers", pointer, pointer), ("header_count", pointer, pointer)]
+            fields += [(n, 8, 8) for n in ("http_read_ahead_bytes", "http_back_buffer_bytes",
+                                            "start_position_micros")]
+            fields += [("http_proxy", pointer, pointer)]
+            if pad:
+                fields += [("http_proxy_padding", 4, 4)]
+            offsets, offset, align = {}, 0, 1
+            for name, size, alignment in fields:
+                alignment = min(alignment, 8 if pointer == 8 else 4)  # i386 aligns u64 to 4
+                offset = -(-offset // alignment) * alignment
+                offsets[name] = offset
+                offset += size
+                align = max(align, alignment)
+            return offsets, -(-offset // align) * align
+        for pointer, pad, size in [(8, False, 48), (4, True, 40)]:
+            with self.subTest(pointer=pointer):
+                offsets, total = layout(pointer, pad)
+                self.assertEqual(total, size)
+                self.assertEqual(offsets["http_proxy"], size - 8)
+                self.assertEqual(offsets["http_proxy"] + 8 if not pad else offsets["http_proxy_padding"] + 4, size)
+        rust = read("crates/erika_capi/src/lib.rs")
+        self.assertIn("size_of::<ErikaOpenOptions>() == 48", rust)
+        self.assertIn("size_of::<ErikaOpenOptions>() == 40", rust)
         windows = read("packages/erika_flutter/windows/erika_flutter_plugin.cpp")
         for index in re.findall(r"options\.reserved\[(\d+)\]", windows):
             self.assertLess(int(index), reserved)
@@ -270,14 +307,16 @@ class ApiAlignmentTests(unittest.TestCase):
         }
         texture_methods = {"createTexture", "resizeTexture", "releaseTexture"}
         overlay_methods = {"attachOverlay", "detachOverlay", "setOverlayFrame"}
+        # Adapter choice is Windows-only; Dart answers it without a channel call elsewhere.
+        adapter_methods = {"graphicsAdapters", "setPreferredGraphicsAdapter"}
         intentionally_unsupported = {
-            "macos": set(),
-            "ios": ffi_export_methods | texture_methods | {"openWithStartPosition"},
-            "tvos": ffi_export_methods | texture_methods | {"openWithStartPosition"},
+            "macos": adapter_methods,
+            "ios": ffi_export_methods | texture_methods | adapter_methods | {"openWithStartPosition"},
+            "tvos": ffi_export_methods | texture_methods | adapter_methods | {"openWithStartPosition"},
             "windows": ffi_export_methods,
-            "android": ffi_export_methods | texture_methods | {"openWithStartPosition"},
-            "linux": (ffi_export_methods - {"exportFrame", "exportGif"}) | {"openWithStartPosition"},
-            "ohos": ffi_export_methods | overlay_methods | {"openWithStartPosition"},
+            "android": ffi_export_methods | texture_methods | adapter_methods | {"openWithStartPosition"},
+            "linux": (ffi_export_methods - {"exportFrame", "exportGif"}) | adapter_methods | {"openWithStartPosition"},
+            "ohos": ffi_export_methods | overlay_methods | adapter_methods | {"openWithStartPosition"},
         }
 
         for platform, handled in platform_handlers.items():

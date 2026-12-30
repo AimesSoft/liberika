@@ -124,8 +124,8 @@ pub struct ErikaHttpHeader {
     pub value: *const c_char,
 }
 
-/// Independent, one-shot cold-open retry capability. No presenter pointer is
-/// retained. Cancel may run on any thread; release only after all users finish.
+/// Independent, one-shot cold-open capability. No presenter pointer is retained.
+/// Signal from any thread and release only after all users finish.
 pub struct ErikaColdOpenCancellation(erika::source::ColdOpenCancellation);
 
 #[unsafe(no_mangle)]
@@ -139,6 +139,15 @@ pub unsafe extern "C" fn erika_cold_open_cancellation_cancel(
 ) {
     if let Some(ticket) = unsafe { ticket.as_ref() } {
         ticket.0.cancel();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn erika_cold_open_cancellation_interrupt(
+    ticket: *const ErikaColdOpenCancellation,
+) {
+    if let Some(ticket) = unsafe { ticket.as_ref() } {
+        ticket.0.interrupt();
     }
 }
 
@@ -168,7 +177,7 @@ pub unsafe extern "C" fn erika_open_validate(
         Err(status) => return status,
     };
     let _ = uri;
-    match c_open_options(options) {
+    match c_open_options(options).and_then(|_| c_open_http_proxy(options)) {
         Ok(_) => ErikaStatus::Ok,
         Err(status) => status,
     }
@@ -190,8 +199,30 @@ pub struct ErikaOpenOptions {
     /// one at this position. (Was the first reserved slot: older callers that
     /// zero it keep opening at the start.)
     pub start_position_micros: u64,
-    pub reserved: [u64; 1],
+    /// Explicit `http://host:port` proxy for HTTP(S) media, as a NUL-terminated
+    /// UTF-8 string; NULL or empty keeps the default (the environment's proxy
+    /// variables). Loopback hosts are never proxied. (Was the last reserved
+    /// `u64` slot and still occupies 8 bytes on every target, so older callers
+    /// that zero it keep the default.)
+    pub http_proxy: *const c_char,
+    /// Keeps the slot 8 bytes on 32-bit targets; must be zero.
+    #[cfg(target_pointer_width = "32")]
+    pub http_proxy_padding: u32,
 }
+
+// The layout older callers were built against: five 8-byte-wide slots after
+// the header pointer and count, whatever the pointer width.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<ErikaOpenOptions>() == 48);
+    assert!(std::mem::offset_of!(ErikaOpenOptions, http_proxy) == 40);
+};
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(std::mem::size_of::<ErikaOpenOptions>() == 40);
+    assert!(std::mem::offset_of!(ErikaOpenOptions, http_proxy) == 32);
+    assert!(std::mem::offset_of!(ErikaOpenOptions, http_proxy_padding) == 36);
+};
 
 /// Headless GIF export request. All time values are milliseconds. The call is
 /// synchronous and must be dispatched to a worker thread by UI integrations.
@@ -591,6 +622,13 @@ pub enum ErikaPresenterOutputMode {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErikaSubtitleLayout {
+    Picture = 0,
+    Output = 1,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErikaOutputFallbackReason {
     None = 0,
     DisplayHdrUnsupported = 1,
@@ -601,6 +639,9 @@ pub enum ErikaOutputFallbackReason {
     ScrgbDataSpaceVerificationFailed = 6,
     SurfaceConfigureFailed = 7,
     LegacyAppleEdrUnsupported = 8,
+    Hdr10SurfaceFormatUnavailable = 9,
+    Bt2020PqDataSpaceVerificationFailed = 10,
+    Hdr10OpaqueSurfaceRequired = 11,
 }
 
 impl ErikaPresenterOutputMode {
@@ -1068,6 +1109,52 @@ pub unsafe extern "C" fn erika_embedded_fallback_font(out_length: *mut usize) ->
     font.map_or(std::ptr::null(), <[u8]>::as_ptr)
 }
 
+/// The GPU adapters Erika can use, as a JSON array in DXGI enumeration order:
+/// `name`, `luid` (decimal string), `vendorId`, `deviceId`,
+/// `dedicatedVideoMemory`, `software`, `systemDefault`, `highPerformance`,
+/// `pciLocation` (`bus:device.function` in hex; null for software and virtual
+/// adapters). Free it with erika_string_free. Windows only; NULL elsewhere.
+#[unsafe(no_mangle)]
+pub extern "C" fn erika_graphics_adapters_json() -> *mut c_char {
+    #[cfg(target_os = "windows")]
+    {
+        let adapters: Vec<_> = erika::gpu_adapter::adapters()
+            .into_iter()
+            .map(|adapter| {
+                serde_json::json!({
+                    "name": adapter.name,
+                    "luid": adapter.luid.to_string(),
+                    "vendorId": adapter.vendor_id,
+                    "deviceId": adapter.device_id,
+                    "dedicatedVideoMemory": adapter.dedicated_video_memory,
+                    "software": adapter.software,
+                    "systemDefault": adapter.system_default,
+                    "highPerformance": adapter.high_performance,
+                    "pciLocation": adapter.pci_location.map(|(bus, device, function)| {
+                        format!("{bus:02x}:{device:02x}.{function:x}")
+                    }),
+                })
+            })
+            .collect();
+        option_string_to_c(Some(&serde_json::Value::Array(adapters).to_string()))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::ptr::null_mut()
+    }
+}
+
+/// Names the GPU adapter (by LUID, as listed by erika_graphics_adapters_json)
+/// that decoders and renderers created from now on use; 0 restores the system
+/// default. Process-wide. Windows only; a no-op elsewhere.
+#[unsafe(no_mangle)]
+pub extern "C" fn erika_set_preferred_adapter_luid(luid: u64) {
+    #[cfg(target_os = "windows")]
+    erika::gpu_adapter::set_preferred_adapter_luid(luid);
+    #[cfg(not(target_os = "windows"))]
+    let _ = luid;
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn erika_string_free(value: *mut c_char) {
     if value.is_null() {
@@ -1423,10 +1510,15 @@ pub unsafe extern "C" fn erika_open_with_options(
             Ok(parsed) => parsed,
             Err(status) => return status,
         };
+        let http_proxy = match c_open_http_proxy(options) {
+            Ok(proxy) => proxy,
+            Err(status) => return status,
+        };
         let request = MediaRequest::new(uri)
             .with_http_headers(headers)
             .map_http_read_ahead_bytes(http_read_ahead_bytes)
             .map_http_back_buffer_bytes(http_back_buffer_bytes)
+            .map_http_proxy(http_proxy)
             .with_start_position(c_open_start_position(options));
         let status = status_from_player_result(handle.player.open(request));
         capi_trace(format!(
@@ -2557,10 +2649,15 @@ pub unsafe extern "C" fn erika_presenter_open_with_options_cancellable(
             Ok(parsed) => parsed,
             Err(status) => return status,
         };
+        let http_proxy = match c_open_http_proxy(options) {
+            Ok(proxy) => proxy,
+            Err(status) => return status,
+        };
         let request = MediaRequest::new(uri)
             .with_http_headers(headers)
             .map_http_read_ahead_bytes(http_read_ahead_bytes)
             .map_http_back_buffer_bytes(http_back_buffer_bytes)
+            .map_http_proxy(http_proxy)
             .with_start_position(
                 c_open_start_position(options).or(handle.pending_start_position.take()),
             );
@@ -2779,6 +2876,37 @@ pub unsafe extern "C" fn erika_presenter_clear_upscaler_model(
     with_presenter_mut(handle, |handle| {
         handle.presenter.clear_custom_upscaler_model();
         ErikaStatus::Ok
+    })
+}
+
+#[cfg(any(
+    target_os = "macos",
+    any(target_os = "ios", target_os = "tvos"),
+    target_os = "windows",
+    target_os = "android",
+    target_os = "linux",
+    target_env = "ohos"
+))]
+#[unsafe(no_mangle)]
+/// Select the subtitle coordinate system and refresh a paused picture.
+///
+/// # Safety
+/// A non-null handle must point to a live presenter, with exclusive
+/// access on its owner thread for the duration of this call.
+pub unsafe extern "C" fn erika_presenter_set_subtitle_layout(
+    handle: *mut ErikaPresenterHandle,
+    layout: i32,
+) -> ErikaStatus {
+    with_presenter_mut(handle, |handle| {
+        let layout = match layout {
+            x if x == ErikaSubtitleLayout::Picture as i32 => erika::SubtitleLayout::Picture,
+            x if x == ErikaSubtitleLayout::Output as i32 => erika::SubtitleLayout::Output,
+            _ => return player_error(format!("invalid subtitle layout {layout}")),
+        };
+        match handle.presenter.set_subtitle_layout(layout) {
+            Ok(()) => ErikaStatus::Ok,
+            Err(error) => player_error(error.to_string()),
+        }
     })
 }
 
@@ -3366,19 +3494,12 @@ pub unsafe extern "C" fn erika_presenter_load_danmaku_json(
     json: *const c_char,
 ) -> ErikaStatus {
     with_presenter_mut(handle, |handle| {
-        let json = match c_string(json) {
-            Ok(json) => json,
-            Err(status) => return status,
-        };
-        match DanmakuTimeline::parse_auto(&json) {
+        match with_c_text(json, parse_danmaku_text) {
             Ok(timeline) => {
                 handle.presenter.set_danmaku_timeline(timeline);
                 ErikaStatus::Ok
             }
-            Err(error) => {
-                set_last_error(format!("failed to parse danmaku JSON: {error}"));
-                ErikaStatus::PlayerError
-            }
+            Err(status) => status,
         }
     })
 }
@@ -3447,24 +3568,19 @@ pub unsafe extern "C" fn erika_presenter_add_danmaku_track_json(
         return ErikaStatus::NullPointer;
     }
     with_presenter_mut(handle, |handle| {
-        let json = match c_string(json) {
-            Ok(json) => json,
+        let timeline = match with_c_text(json, parse_danmaku_text) {
+            Ok(timeline) => timeline,
             Err(status) => return status,
         };
         let name = optional_c_string(name).unwrap_or_else(|| "danmaku".to_string());
-        match DanmakuTimeline::parse_auto(&json) {
-            Ok(timeline) => {
-                let track_id = handle.presenter.add_danmaku_track(
-                    timeline,
-                    name,
-                    DanmakuTrackSource::Json,
-                    offset_micros,
-                );
-                unsafe { *out_track_id = track_id };
-                ErikaStatus::Ok
-            }
-            Err(_) => ErikaStatus::PlayerError,
-        }
+        let track_id = handle.presenter.add_danmaku_track(
+            timeline,
+            name,
+            DanmakuTrackSource::Json,
+            offset_micros,
+        );
+        unsafe { *out_track_id = track_id };
+        ErikaStatus::Ok
     })
 }
 
@@ -3755,11 +3871,7 @@ pub unsafe extern "C" fn erika_presenter_set_danmaku_block_words_json(
     json: *const c_char,
 ) -> ErikaStatus {
     with_presenter_mut(handle, |handle| {
-        let json = match c_string(json) {
-            Ok(json) => json,
-            Err(status) => return status,
-        };
-        let block_words = match danmaku_block_words_from_json(&json) {
+        let block_words = match with_c_text(json, danmaku_block_words_from_json) {
             Ok(words) => words,
             Err(status) => return status,
         };
@@ -4003,6 +4115,22 @@ pub unsafe extern "C" fn erika_presenter_load_upscaler_model(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn erika_presenter_clear_upscaler_model(
     _handle: *mut std::ffi::c_void,
+) -> ErikaStatus {
+    ErikaStatus::PlayerError
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    any(target_os = "ios", target_os = "tvos"),
+    target_os = "windows",
+    target_os = "android",
+    target_os = "linux",
+    target_env = "ohos"
+)))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn erika_presenter_set_subtitle_layout(
+    _handle: *mut std::ffi::c_void,
+    _layout: i32,
 ) -> ErikaStatus {
     ErikaStatus::PlayerError
 }
@@ -5161,17 +5289,26 @@ fn with_presenter_mut(
 }
 
 fn c_string(ptr: *const c_char) -> Result<String, ErikaStatus> {
+    with_c_text(ptr, |text| Ok(text.to_owned()))
+}
+
+// Limit the borrow to this synchronous operation. The result type cannot
+// carry a reference to the caller's buffer beyond the C call.
+fn with_c_text<T>(
+    ptr: *const c_char,
+    read: impl FnOnce(&str) -> Result<T, ErikaStatus>,
+) -> Result<T, ErikaStatus> {
     if ptr.is_null() {
         set_last_error("required C string pointer is null");
         return Err(ErikaStatus::NullPointer);
     }
-    unsafe { CStr::from_ptr(ptr) }
-        .to_str()
-        .map(str::to_string)
-        .map_err(|_| {
-            set_last_error("required C string is not valid UTF-8");
-            ErikaStatus::InvalidUtf8
-        })
+    // SAFETY: The ABI requires a readable NUL-terminated string that
+    // remains valid and unchanged for the duration of the call.
+    let text = unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|_| {
+        set_last_error("required C string is not valid UTF-8");
+        ErikaStatus::InvalidUtf8
+    })?;
+    read(text)
 }
 
 fn optional_c_string_result(ptr: *const c_char) -> Result<String, ErikaStatus> {
@@ -5224,7 +5361,9 @@ fn open_options_raw(headers: *const ErikaHttpHeader, header_count: usize) -> Eri
         http_read_ahead_bytes: 0,
         http_back_buffer_bytes: 0,
         start_position_micros: 0,
-        reserved: [0; 1],
+        http_proxy: std::ptr::null(),
+        #[cfg(target_pointer_width = "32")]
+        http_proxy_padding: 0,
     }
 }
 
@@ -5239,17 +5378,46 @@ fn c_open_options(
         return Ok((Vec::new(), None, None));
     }
     let options = unsafe { &*options };
-    for field in options.reserved {
-        if field != 0 {
-            set_last_error("ErikaOpenOptions.reserved must be zero");
-            return Err(ErikaStatus::PlayerError);
-        }
-    }
     let headers = c_http_headers(options.headers, options.header_count)?;
     let read_ahead = (options.http_read_ahead_bytes > 0).then_some(options.http_read_ahead_bytes);
     let back_buffer =
         (options.http_back_buffer_bytes > 0).then_some(options.http_back_buffer_bytes);
     Ok((headers, read_ahead, back_buffer))
+}
+
+/// [`ErikaOpenOptions::http_proxy`], validated: `None` for NULL options, a NULL
+/// pointer or an empty string; an error naming the problem for anything but
+/// `http://host[:port]`, so a bad proxy fails at open rather than mid-playback.
+fn c_open_http_proxy(options: *const ErikaOpenOptions) -> Result<Option<String>, ErikaStatus> {
+    if options.is_null() {
+        return Ok(None);
+    }
+    #[cfg(target_pointer_width = "32")]
+    if unsafe { (*options).http_proxy_padding } != 0 {
+        set_last_error("ErikaOpenOptions.http_proxy_padding must be zero");
+        return Err(ErikaStatus::PlayerError);
+    }
+    let proxy = unsafe { (*options).http_proxy };
+    if proxy.is_null() {
+        return Ok(None);
+    }
+    let proxy = c_string(proxy)?;
+    validated_http_proxy(&proxy).map_err(|error| {
+        set_last_error(error);
+        ErikaStatus::PlayerError
+    })
+}
+
+/// Shared by the C and JSON surfaces: trims, treats blank as unset, and checks
+/// the value is an `http://host[:port]` proxy.
+pub(crate) fn validated_http_proxy(proxy: &str) -> Result<Option<String>, String> {
+    let proxy = proxy.trim();
+    if proxy.is_empty() {
+        return Ok(None);
+    }
+    erika::source::HttpProxy::parse(proxy)
+        .map(|_| Some(proxy.to_string()))
+        .map_err(|error| error.to_string())
 }
 
 /// [`ErikaOpenOptions::start_position_micros`]; `None` for NULL options or 0.
@@ -5466,12 +5634,19 @@ fn subtitle_memory_font_face_to_c(face: SubtitleMemoryFontFace) -> ErikaSubtitle
     }
 }
 
+fn parse_danmaku_text(text: &str) -> Result<DanmakuTimeline, ErikaStatus> {
+    DanmakuTimeline::parse_auto(text).map_err(|error| {
+        set_last_error(format!("failed to parse danmaku JSON: {error}"));
+        ErikaStatus::PlayerError
+    })
+}
+
 fn danmaku_timeline_from_uri(uri: &str) -> std::result::Result<DanmakuTimeline, String> {
     let bytes = erika::source::read_uri_to_end(uri)
         .map_err(|error| format!("failed to read danmaku source {uri}: {error}"))?;
     let input = String::from_utf8(bytes)
         .map_err(|error| format!("danmaku source {uri} is not valid UTF-8: {error}"))?;
-    DanmakuTimeline::parse_auto(input.strip_prefix('\u{feff}').unwrap_or(&input))
+    DanmakuTimeline::parse_auto(&input)
         .map_err(|error| format!("failed to parse danmaku source {uri}: {error}"))
 }
 
@@ -6121,7 +6296,9 @@ mod tests {
             http_read_ahead_bytes: 16 * 1024 * 1024,
             http_back_buffer_bytes: 0,
             start_position_micros: 0,
-            reserved: [0; 1],
+            http_proxy: std::ptr::null(),
+            #[cfg(target_pointer_width = "32")]
+            http_proxy_padding: 0,
         };
         assert_eq!(
             c_open_options(&options),
@@ -6138,7 +6315,9 @@ mod tests {
             http_read_ahead_bytes: 0,
             http_back_buffer_bytes: 0,
             start_position_micros: 0,
-            reserved: [0; 1],
+            http_proxy: std::ptr::null(),
+            #[cfg(target_pointer_width = "32")]
+            http_proxy_padding: 0,
         };
         assert_eq!(
             c_open_options(&default_read_ahead),
@@ -6147,22 +6326,70 @@ mod tests {
     }
 
     #[test]
-    fn c_open_options_rejects_nonzero_reserved() {
-        let options = ErikaOpenOptions {
-            headers: std::ptr::null(),
-            header_count: 0,
-            http_read_ahead_bytes: 0,
-            http_back_buffer_bytes: 0,
-            start_position_micros: 0,
-            reserved: [1],
+    fn c_open_http_proxy_is_unset_for_null_blank_and_missing_options() {
+        assert_eq!(c_open_http_proxy(std::ptr::null()), Ok(None));
+        let blank = CString::new("  ").unwrap();
+        for proxy in [std::ptr::null(), blank.as_ptr()] {
+            let options = ErikaOpenOptions {
+                headers: std::ptr::null(),
+                header_count: 0,
+                http_read_ahead_bytes: 0,
+                http_back_buffer_bytes: 0,
+                start_position_micros: 0,
+                http_proxy: proxy,
+                #[cfg(target_pointer_width = "32")]
+                http_proxy_padding: 0,
+            };
+            assert_eq!(c_open_http_proxy(&options), Ok(None));
+        }
+    }
+
+    #[test]
+    fn c_open_http_proxy_accepts_http_and_rejects_everything_else() {
+        let open_with = |proxy: &str| {
+            let proxy = CString::new(proxy).unwrap();
+            let options = ErikaOpenOptions {
+                headers: std::ptr::null(),
+                header_count: 0,
+                http_read_ahead_bytes: 0,
+                http_back_buffer_bytes: 0,
+                start_position_micros: 0,
+                http_proxy: proxy.as_ptr(),
+                #[cfg(target_pointer_width = "32")]
+                http_proxy_padding: 0,
+            };
+            let result = c_open_http_proxy(&options);
+            // erika_open_validate reports the same verdict for the same options.
+            let uri = CString::new("http://example.test/a.mkv").unwrap();
+            let status = unsafe { erika_open_validate(uri.as_ptr(), &options) };
+            (result, status)
         };
-        assert_eq!(c_open_options(&options), Err(ErikaStatus::PlayerError));
-        assert!(
-            LAST_ERROR
-                .with(|slot| slot.borrow().clone())
-                .unwrap_or_default()
-                .contains("reserved")
+        assert_eq!(
+            open_with(" http://127.0.0.1:7890 "),
+            (
+                Ok(Some("http://127.0.0.1:7890".to_string())),
+                ErikaStatus::Ok
+            )
         );
+        for bad in [
+            "socks5://127.0.0.1:1080",
+            "https://proxy.example:443",
+            "127.0.0.1:7890",
+            "http://user:pw@proxy.example:8080",
+            "http://proxy.example:8080/path",
+        ] {
+            let (result, status) = open_with(bad);
+            assert_eq!(result, Err(ErikaStatus::PlayerError), "{bad}");
+            assert_eq!(status, ErikaStatus::PlayerError, "{bad}");
+            let message = LAST_ERROR
+                .with(|slot| slot.borrow().clone())
+                .unwrap_or_default();
+            assert!(message.contains("invalid HTTP proxy"), "{bad}: {message}");
+            assert!(
+                !message.contains("pw") && !message.contains("user"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
@@ -6491,7 +6718,7 @@ mod tests {
         assert_eq!(options.http_read_ahead_bytes, 0);
         assert_eq!(options.http_back_buffer_bytes, 0);
         assert_eq!(options.start_position_micros, 0);
-        assert_eq!(options.reserved, [0; 1]);
+        assert!(options.http_proxy.is_null());
         assert_eq!(
             c_open_options(&options),
             Ok((
@@ -7128,6 +7355,27 @@ mod tests {
         });
         assert!(!handle.is_null());
         unsafe { erika_presenter_destroy(handle) };
+    }
+
+    #[test]
+    fn borrowed_danmaku_text_validates_utf8_and_produces_owned_rows() {
+        assert_eq!(
+            with_c_text(std::ptr::null(), parse_danmaku_text),
+            Err(ErikaStatus::NullPointer)
+        );
+        let invalid = [0xffu8, 0];
+        assert_eq!(
+            with_c_text(invalid.as_ptr().cast(), parse_danmaku_text),
+            Err(ErikaStatus::InvalidUtf8)
+        );
+        let text = CString::new("\u{feff}[{\"content\":\"弹幕\"}]").unwrap();
+        let timeline = with_c_text(text.as_ptr(), |s| {
+            assert_eq!(s.as_ptr(), text.as_bytes().as_ptr());
+            parse_danmaku_text(s)
+        })
+        .unwrap();
+        drop(text);
+        assert_eq!(timeline.items()[0].text, "弹幕");
     }
 
     #[cfg(any(

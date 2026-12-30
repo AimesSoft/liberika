@@ -94,6 +94,10 @@ impl OverlayTimeline {
         Self { subtitles: None }
     }
 
+    pub(crate) fn has_subtitles(&self) -> bool {
+        self.subtitles.is_some()
+    }
+
     pub fn with_subtitles(mut self, subtitles: SubtitleTimeline) -> Self {
         self.subtitles = Some(OverlaySubtitleRenderer::DebugTimeline(
             SubtitleRendererCore::new_debug(subtitles),

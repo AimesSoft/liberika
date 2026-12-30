@@ -68,7 +68,7 @@ impl D3d11DanmakuBatch {
         outline: D3d11OverlayTexture,
         target: TargetColorState,
     ) -> Result<Option<Self>> {
-        let batch = DanmakuBatch::new(&plan.items);
+        let mut batch = DanmakuBatch::new(&plan.items);
         if batch.instances.is_empty() {
             return Ok(None);
         }
@@ -84,10 +84,7 @@ impl D3d11DanmakuBatch {
             PlayerError::Renderer("d3d11: danmaku glyph texture exceeds device limits".into())
         })?;
         let bytes = unsafe {
-            std::slice::from_raw_parts(
-                texels.as_ptr().cast::<u8>(),
-                mem::size_of_val(texels.as_slice()),
-            )
+            std::slice::from_raw_parts(texels.as_ptr().cast::<u8>(), mem::size_of_val(texels))
         };
         let glyph_data = create_cpu_texture(
             state,
@@ -138,16 +135,16 @@ impl D3d11DanmakuBatch {
 
 impl D3d11DanmakuPipeline {
     pub(super) fn new(device: &ID3D11Device) -> Result<Self> {
-        let vertex_blob = compile_shader_source(SHADER, "danmaku_vs_main", "vs_4_0")?;
-        let pixel_blob = compile_shader_source(SHADER, "danmaku_ps_main", "ps_4_0")?;
+        let vertex_blob = builtin_shader!(SHADER, "danmaku_vs_main", "vs_4_0");
+        let pixel_blob = builtin_shader!(SHADER, "danmaku_ps_main", "ps_4_0");
         let mut vertex_shader = None;
         let mut pixel_shader = None;
         unsafe {
             device
-                .CreateVertexShader(blob_bytes(&vertex_blob), None, Some(&mut vertex_shader))
+                .CreateVertexShader(&vertex_blob, None, Some(&mut vertex_shader))
                 .map_err(|error| d3d_error("ID3D11Device::CreateVertexShader(danmaku)", error))?;
             device
-                .CreatePixelShader(blob_bytes(&pixel_blob), None, Some(&mut pixel_shader))
+                .CreatePixelShader(&pixel_blob, None, Some(&mut pixel_shader))
                 .map_err(|error| d3d_error("ID3D11Device::CreatePixelShader(danmaku)", error))?;
         }
         let element = |name: &'static [u8], format, offset| D3D11_INPUT_ELEMENT_DESC {
@@ -167,7 +164,7 @@ impl D3d11DanmakuPipeline {
         let mut input_layout = None;
         unsafe {
             device
-                .CreateInputLayout(&elements, blob_bytes(&vertex_blob), Some(&mut input_layout))
+                .CreateInputLayout(&elements, &vertex_blob, Some(&mut input_layout))
                 .map_err(|error| d3d_error("ID3D11Device::CreateInputLayout(danmaku)", error))?;
         }
         let constants = create_buffer(

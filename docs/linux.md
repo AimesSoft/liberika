@@ -278,10 +278,29 @@ such overrides and prepares matching dependencies using
 `ERIKA_LINUX_DEPENDENCIES=bundled|system`; do not mix the modes' environments.
 Cross-compilation and musl are outside this build matrix.
 The external FFmpeg's codecs and licensing apply; `ERIKA_NATIVE_PROFILE=lgpl`
-does not change its configuration. PulseAudio disconnections report an error;
-automatic reconnection is not implemented.
+does not change its configuration.
+
+After a successful open, PulseAudio retries a lost connection up to five
+times. The delays are 200, 400, 800, 1,600 and 3,200 ms. Each handshake has a
+five-second timeout. The mainloop timer also runs while paused or when the
+PCM queue is full. Reconnection follows the latest playback state. It
+preserves queued PCM, volume and rate, while stop clears the queue. A failed
+initial open or exhausted retries report an error. Reconfigure the output
+to start a fresh connection.
+
+When `pulseaudio` and `pactl` are installed, `scripts/check_linux.sh` runs
+restart, cancellation and retry tests against a private null sink. It leaves
+the desktop audio server running.
 
 ## Validation
+
+The standard check runs a software-decoded Flutter texture test using the
+bundled playback fixture. It checks audio after pausing, seek and surface
+replacement, consumes an undersized buffer and resizes to 481×271 to exercise
+row padding. It also tests recycling after the raster thread releases a
+frame. The plugin keeps at most one spare RGBA buffer up to 32 MiB. The
+separate hardware check still requires hardware decode. See the
+[rendering benchmarks](rendering.md) for upload and readback timings.
 
 ```bash
 bash scripts/check_linux.sh

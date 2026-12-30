@@ -155,7 +155,7 @@ jobs:
     name: iOS device staticlib
     needs: changes
     if: needs.changes.outputs.ios == 'true'
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 150
     env:
       IPHONEOS_DEPLOYMENT_TARGET: "13.0"
@@ -194,7 +194,7 @@ jobs:
     name: tvOS simulator staticlib
     needs: changes
     if: needs.changes.outputs.tvos == 'true'
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 150
     env:
       TVOS_DEPLOYMENT_TARGET: "13.0"

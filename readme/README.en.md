@@ -13,20 +13,22 @@
 
 The host application provides a rendering surface and sends playback commands — decoding, timing, video rendering, subtitles, danmaku, and audio output are handled entirely inside Erika. Native video surfaces present directly; Flutter textures can participate in host composition.
 
-Current release: **0.3.8**. Start with the [documentation index](../docs/README.en.md).
+Current release: **0.3.9**. Start with the [documentation index](../docs/README.en.md).
 
 **Play MKV in the browser with its ASS subtitles and attached fonts.** [Open the live demo](https://liberika.aimes-soft.com/demo/),
 or `npm install @aimessoft/liberika-web`. The current
 source includes a [Web / WASM backend](../docs/web.md), integrated into Erika Web.
 WebCodecs decodes audio/video; libass in WASM renders subtitle fonts, positioning,
-outlines and effects; Rust danmaku and subtitles share the playback clock and
-WebGL2 compositor. Sites can keep their own UI and serve the original file with
+outlines and effects; Rust danmaku and subtitles share the playback clock.
+WebGPU or WebGL2 composites the layers. Sites can keep their own UI and serve the original file with
 HTTP Range, without first extracting subtitles or burning them into video on
 the server.
 
-Release 0.3.8 adds Windows D3D11 screenshots, response validation and stall
-recovery for HTTP sources, cancellable opens, and faster software-decode uploads
-and subtitle atlases. Releases 0.3.5–0.3.7 added color emoji danmaku, optional
+Release 0.3.9 adds GPU selection on Windows, the npm package and WebGPU
+super-resolution for the Web runtime, seeking past 2 GiB on HTTP origins that
+reject large bounded Ranges, and aligned Flutter, OHPM, Web and C ABI JSON
+surfaces. Release 0.3.8 added Windows D3D11 screenshots, response validation and
+stall recovery for HTTP sources, and cancellable opens. Releases 0.3.5–0.3.7 added color emoji danmaku, optional
 embedded fonts, Bilibili mode 7 comments, Linux linear dma-buf output, and four
 Linux archives: x64 / ARM64, each with bundled or system dependencies.
 See the [changelog](../CHANGELOG.md) for changes and migration notes.
@@ -35,6 +37,7 @@ See the [changelog](../CHANGELOG.md) for changes and migration notes.
 
 - Hardware decoding with software fallback: VideoToolbox, D3D11VA, MediaCodec, AVCodec, and experimental Linux NVDEC / VA-API.
 - Metal, D3D11 and wgpu rendering with subtitles and danmaku, HDR/EDR, Dolby Vision mapping, and ArtCNN, Anime4K, FSR1 and platform upscaling where supported.
+- [Android HDR10 negotiation, accelerated HDR-to-SDR conversion and subtitle placement](../docs/rendering.md). Subtitles can use either the fitted video (default) or the full output including black bars.
 - Local files and HTTP(S), custom headers, background read-ahead and a bounded rewind cache.
 - Audio-master synchronization, pause, seek, playback rate, media tracks and external subtitles.
 - Rust, C ABI, Flutter, SwiftPM and native OpenHarmony ArkTS integration.
@@ -44,16 +47,16 @@ See the [changelog](../CHANGELOG.md) for changes and migration notes.
 
 | Host | Install / entry point | Guide |
 |---|---|---|
-| Browser / JavaScript / TypeScript | `npm install @aimessoft/liberika-web`, or download `liberika-web-0.3.8.zip` | [Web integration and deployment](../docs/web.md) |
-| Flutter | `flutter pub add erika_flutter` (0.3.8) | [Plugin guide](../packages/erika_flutter/README.md) |
-| Swift / Apple | Add `https://github.com/AimesSoft/liberika-swift` in Xcode; latest public SDK is 0.3.8 as of 2026-11-26 | [liberika-swift](https://github.com/AimesSoft/liberika-swift) |
+| Browser / JavaScript / TypeScript | `npm install @aimessoft/liberika-web`, or download `liberika-web-0.3.9.zip` | [Web integration and deployment](../docs/web.md) |
+| Flutter | `flutter pub add erika_flutter` (0.3.9) | [Plugin guide](../packages/erika_flutter/README.md) |
+| Swift / Apple | Add `https://github.com/AimesSoft/liberika-swift` in Xcode; latest public SDK is 0.3.9 as of 2026-12-10 | [liberika-swift](https://github.com/AimesSoft/liberika-swift) |
 | OpenHarmony / ArkTS | `ohpm install erika` | [ArkTS SDK](../packages/erika_ohos/README.md) |
 | C / C++ | Matching C ABI bundle and `erika.h` | [Native integration](../docs/integration.md) |
-| Rust | Git dependency pinned to `v0.3.8` | [Build guide](../docs/building.md) |
+| Rust | Git dependency pinned to `v0.3.9` | [Build guide](../docs/building.md) |
 | Linux | x64 / ARM64, bundled / system modes, glibc 2.35 baseline | [Linux guide](../docs/linux.md) |
 
-As of 2026-11-26, OHPM lists 0.3.8 as the latest public version.
-Native archives are available from [GitHub Releases](https://github.com/AimesSoft/liberika/releases/tag/v0.3.8).
+As of 2026-12-10, OHPM lists 0.3.8 as the latest public version; 0.3.9 is uploaded and in review.
+Native archives are available from [GitHub Releases](https://github.com/AimesSoft/liberika/releases/tag/v0.3.9).
 
 ### Browser
 
@@ -72,7 +75,7 @@ await player.play();
 Try it first in the [live demo](https://liberika.aimes-soft.com/demo/), which loads the same package from an npm CDN.
 Vite and similar bundlers need no configuration. `@aimessoft/liberika-web-nofont`
 leaves out the fallback font, about 6 MB, for hosts that supply their own.
-You can also extract `liberika-web-0.3.8.zip` from the Release and host it
+You can also extract `liberika-web-0.3.9.zip` from the Release and host it
 yourself, or build from source:
 
 ```sh
@@ -105,7 +108,7 @@ platform-specific choices and lifecycle.
 
 ```toml
 [dependencies]
-erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.8" }
+erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.9" }
 ```
 
 ```rust
@@ -135,12 +138,12 @@ font libraries and build settings.
 | Android 8+ | MediaCodec / software | wgpu Vulkan / GLES | AAudio | Four ABI bundles, Flutter |
 | OpenHarmony API 18+ | AVCodec / software | wgpu | OHAudio | arm64 bundle, Flutter, OHPM |
 | Linux (experimental) | NVDEC / VA-API / software | wgpu X11 / Wayland | PulseAudio / pipewire-pulse | x64 / ARM64 × bundled / system release builds; Rust, C ABI, Flutter |
-| Browser | WebCodecs | WebGL2 / Canvas | Web Audio | Release Web archive or source-built JS / WASM package |
+| Browser | WebCodecs | WebGPU / WebGL2 | Web Audio | Release Web archive or source-built JS / WASM package |
 
 The [platform matrix](../docs/platform_matrix.zh.md) summarizes surface and HDR
 paths. The browser backend currently outputs SDR and has been verified in Chrome.
 It requires HTTPS or localhost, WebCodecs video/audio decoding, OffscreenCanvas,
-WebGL2 and Web Audio.
+WebGPU or WebGL2, and Web Audio.
 
 ## Development
 
@@ -164,12 +167,16 @@ See [building](../docs/building.md), [releasing](../docs/releasing.md) and
 | `crates/erika_ffmpeg_sys` | FFmpeg bindings |
 | `packages/erika_flutter` | Flutter plugin |
 | `packages/erika_ohos` | OpenHarmony ArkTS SDK |
-| `packages/erika_web` | Browser Player, Worker, WebGL2 compositor and TypeScript types |
+| `packages/erika_web` | Browser Player, Worker, WebGPU or WebGL2 compositor and TypeScript types |
 | `examples` | Native, Flutter, ArkTS and browser player examples |
 | `xtask` | Native dependencies and complete Web package builds |
 | `docs` | Guides and design; historical investigation and validation records in `investigations/` |
 
 Version history: [CHANGELOG](../CHANGELOG.md).
+
+## Community
+
+Feel free to join QQ group **961207150** (AimesSoft交流群) for discussion.
 
 ## License
 

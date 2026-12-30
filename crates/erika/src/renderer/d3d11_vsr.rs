@@ -129,11 +129,17 @@ pub(crate) fn detect_vendor(device: &ID3D11Device) -> Option<VsrVendor> {
     Some(vendor)
 }
 
-/// Probes the default DXGI adapter vendor when no D3D11 device exists yet.
+/// Probes the vendor of the adapter the renderer will use (the host's choice,
+/// else the default) when no D3D11 device exists yet.
 pub(crate) fn probe_default_vendor() -> Option<VsrVendor> {
     use ::windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
-    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
-    let adapter = unsafe { factory.EnumAdapters1(0) }.ok()?;
+    let adapter = match crate::gpu_adapter::preferred_adapter() {
+        Some((adapter, _)) => adapter,
+        None => {
+            let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+            unsafe { factory.EnumAdapters1(0) }.ok()?
+        }
+    };
     let desc = unsafe { adapter.GetDesc1() }.ok()?;
     match desc.VendorId {
         VENDOR_ID_NVIDIA => Some(VsrVendor::Nvidia),

@@ -26,7 +26,14 @@ export interface ErikaOpenOptions {
   httpHeaders?: ESObject;
   httpReadAheadBytes?: number;
   httpBackBufferBytes?: number;
+  /** `http://host:port` proxy for this open's HTTP(S) requests; empty or omitted follows the environment. */
+  httpProxy?: string;
   startPositionMicros?: number;
+}
+
+export enum ErikaSubtitleLayout {
+  Picture = 0,
+  Output = 1,
 }
 
 export interface ErikaSubtitleStyleOptions {
@@ -182,6 +189,7 @@ export class ErikaPlayer {
       httpHeaders: options.httpHeaders,
       httpReadAheadBytes: readAhead > 0 ? readAhead : undefined,
       httpBackBufferBytes: backBuffer > 0 ? backBuffer : undefined,
+      httpProxy: options.httpProxy !== undefined && options.httpProxy.trim().length > 0 ? options.httpProxy.trim() : undefined,
       startPositionMicros: startPosition > 0 ? startPosition : undefined,
     });
   }
@@ -336,6 +344,10 @@ export class ErikaPlayer {
 
   removeSubtitleTrack(trackId: number): ESObject | null {
     return this.invokeOrThrow('removeSubtitleTrack', { trackId: trackId });
+  }
+
+  setSubtitleLayout(layout: ErikaSubtitleLayout): ESObject | null {
+    return this.invokeOrThrow('setSubtitleLayout', { layout: layout });
   }
 
   setSubtitleScale(scale: number): ESObject | null {

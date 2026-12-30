@@ -588,6 +588,20 @@ std::vector<ErikaHttpHeader> OpenHeaders(const EncodableMap& args) {
   return native;
 }
 
+// The optional `httpProxy` open argument (`http://host:port`). Empty means
+// unset. The scheme and shape are validated by the native library at open;
+// only the type and embedded NULs are checked here. Callers keep the returned
+// string alive for as long as the `ErikaOpenOptions` that points at it.
+std::string OpenHttpProxy(const EncodableMap& args) {
+  const auto* raw = FindArg(args, "httpProxy");
+  if (raw == nullptr || std::holds_alternative<std::monostate>(*raw)) return {};
+  const auto* proxy = std::get_if<std::string>(raw);
+  if (!proxy) throw PluginError("httpProxy must be a string.");
+  if (proxy->find('\0') != std::string::npos)
+    throw PluginError("httpProxy must contain no embedded NUL.");
+  return *proxy;
+}
+
 std::string RequiredString(const EncodableMap& args, const char* name) {
   const auto value = StringValue(FindArg(args, name));
   if (!value) {
@@ -1062,6 +1076,8 @@ struct ErikaFlutterPlugin::ErikaNativeLibrary {
       ErikaStatus (*)(uint32_t, int32_t, uint64_t, char**);
   using LastErrorMessageFn = char* (*)();
   using StringFreeFn = void (*)(char*);
+  using GraphicsAdaptersJsonFn = char* (*)();
+  using SetPreferredAdapterLuidFn = void (*)(uint64_t);
 
   static std::shared_ptr<ErikaNativeLibrary> Shared() {
     static std::mutex mutex;
@@ -1219,6 +1235,8 @@ struct ErikaFlutterPlugin::ErikaNativeLibrary {
   LogReadJsonFn log_read_json = nullptr;
   LastErrorMessageFn last_error_message = nullptr;
   StringFreeFn string_free = nullptr;
+  GraphicsAdaptersJsonFn graphics_adapters_json = nullptr;
+  SetPreferredAdapterLuidFn set_preferred_adapter_luid = nullptr;
 
  private:
   ErikaNativeLibrary() {
@@ -1238,7 +1256,10 @@ struct ErikaFlutterPlugin::ErikaNativeLibrary {
     cancellable_open = LoadOptional<CancellableOpenFn>("erika_presenter_open_with_options_cancellable");
     open_validate = LoadOptional<OpenValidateFn>("erika_open_validate");
     cold_open_create = LoadOptional<ColdOpenCreateFn>("erika_cold_open_cancellation_create");
-    cold_open_cancel = LoadOptional<ColdOpenCancelFn>("erika_cold_open_cancellation_cancel");
+    cold_open_cancel = LoadOptional<ColdOpenCancelFn>("erika_cold_open_cancellation_interrupt");
+    if (!cold_open_cancel) {
+      cold_open_cancel = LoadOptional<ColdOpenCancelFn>("erika_cold_open_cancellation_cancel");
+    }
     cold_open_release = LoadOptional<ColdOpenReleaseFn>("erika_cold_open_cancellation_release");
     play = LoadRequired<CommandFn>("erika_presenter_play");
     pause = LoadRequired<CommandFn>("erika_presenter_pause");
@@ -1351,6 +1372,10 @@ struct ErikaFlutterPlugin::ErikaNativeLibrary {
     last_error_message =
         LoadOptional<LastErrorMessageFn>("erika_last_error_message");
     string_free = LoadOptional<StringFreeFn>("erika_string_free");
+    graphics_adapters_json =
+        LoadOptional<GraphicsAdaptersJsonFn>("erika_graphics_adapters_json");
+    set_preferred_adapter_luid = LoadOptional<SetPreferredAdapterLuidFn>(
+        "erika_set_preferred_adapter_luid");
   }
 
   static std::pair<HMODULE, std::filesystem::path> OpenLibrary() {
@@ -1935,6 +1960,8 @@ struct ErikaFlutterPlugin::PlayerHost {
     options.http_read_ahead_bytes = OpenByteCountArg(args, "httpReadAheadBytes");
     options.http_back_buffer_bytes = OpenByteCountArg(args, "httpBackBufferBytes");
     options.start_position_micros = OpenByteCountArg(args, "startPositionMicros");
+    const auto http_proxy = OpenHttpProxy(args);
+    options.http_proxy = http_proxy.empty() ? nullptr : http_proxy.c_str();
     // This pure ABI validates the exact open options without borrowing the
     // presenter. Read its error here on this same platform thread if it fails.
     const auto status = library->open_validate(uri.c_str(), &options);
@@ -2023,8 +2050,10 @@ struct ErikaFlutterPlugin::PlayerHost {
     const uint64_t read_ahead_bytes = OpenByteCountArg(args, "httpReadAheadBytes");
     const uint64_t back_buffer_bytes = OpenByteCountArg(args, "httpBackBufferBytes");
     const auto start_position = OpenByteCountArg(args, "startPositionMicros");
+    const auto http_proxy = OpenHttpProxy(args);
     const bool wants_headers = !native_headers.empty();
-    if (!ticket && start_position == 0 && !wants_headers && read_ahead_bytes == 0 && back_buffer_bytes == 0) {
+    if (!ticket && start_position == 0 && !wants_headers && read_ahead_bytes == 0 &&
+        back_buffer_bytes == 0 && http_proxy.empty()) {
       const auto status = library->open(handle, uri.c_str());
       CheckNative(status, "open");
       return;
@@ -2039,17 +2068,19 @@ struct ErikaFlutterPlugin::PlayerHost {
       options.http_read_ahead_bytes = read_ahead_bytes;
       options.http_back_buffer_bytes = back_buffer_bytes;
       options.start_position_micros = start_position;
+      options.http_proxy = http_proxy.empty() ? nullptr : http_proxy.c_str();
       const auto status = ticket
           ? library->cancellable_open(handle, uri.c_str(), &options, ticket->handle)
           : library->open_with_options(handle, uri.c_str(), &options);
       CheckNative(status, "open");
       return;
     }
-    if (start_position > 0 || read_ahead_bytes > 0 || back_buffer_bytes > 0) {
+    if (start_position > 0 || read_ahead_bytes > 0 || back_buffer_bytes > 0 ||
+        !http_proxy.empty()) {
       throw PluginError(
           "The loaded Erika native library does not export "
           "erika_presenter_open_with_options, so httpReadAheadBytes / "
-          "httpBackBufferBytes cannot be applied. Update the bundled "
+          "httpBackBufferBytes / httpProxy cannot be applied. Update the bundled "
           "erika_capi.dll (a prebuilt from 0.1.7 or earlier predates open "
           "options support).");
     }
@@ -4206,6 +4237,38 @@ void ErikaFlutterPlugin::HandleMethodCall(
     std::unique_ptr<flutter::MethodResult<EncodableValue>> result) {
   const auto& method = method_call.method_name();
   try {
+    if (method == "graphicsAdapters") {
+      auto library = ErikaNativeLibrary::Shared();
+      if (!library->graphics_adapters_json) {
+        result->Success();
+        return;
+      }
+      result->Success(EncodableValue(
+          library->TakeOwnedString(library->graphics_adapters_json())));
+      return;
+    }
+    if (method == "setPreferredGraphicsAdapter") {
+      auto library = ErikaNativeLibrary::Shared();
+      const auto* args = std::get_if<EncodableMap>(method_call.arguments());
+      const std::string luid =
+          args == nullptr ? std::string()
+                          : StringValue(FindArg(*args, "luid")).value_or("");
+      if (!library->set_preferred_adapter_luid) {
+        result->Success(EncodableValue(false));
+        return;
+      }
+      library->set_preferred_adapter_luid(
+          luid.empty() ? 0 : std::stoull(luid));
+      // The preference lives in erika_capi.dll. With no player open, this
+      // handler holds the only reference, and releasing it would unload the
+      // DLL and forget the choice before the first player loads it again.
+      // Keep the library loaded for the rest of the process.
+      static auto* const preference_owner =
+          new std::shared_ptr<ErikaNativeLibrary>();
+      *preference_owner = library;
+      result->Success(EncodableValue(true));
+      return;
+    }
     if (method == "create") {
       const int64_t player_id = CreatePlayer(method_call.arguments());
       OnFrameTimer();
@@ -4417,6 +4480,7 @@ void ErikaFlutterPlugin::HandleMethodCall(
         OpenByteCountArg(args, "httpReadAheadBytes");
         OpenByteCountArg(args, "httpBackBufferBytes");
         OpenByteCountArg(args, "startPositionMicros");
+        OpenHttpProxy(args);
         if (const auto* raw = FindArg(args, "metadata"); raw && !std::holds_alternative<std::monostate>(*raw)) {
           const auto* metadata = std::get_if<EncodableMap>(raw);
           if (!metadata) throw PluginError("metadata must be a map.");

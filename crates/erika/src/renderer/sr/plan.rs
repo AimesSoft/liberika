@@ -581,6 +581,7 @@ fn encode_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "wgpu")]
     use crate::renderer::sr::{
         fsr1::{DEFAULT_SHARPNESS_STOPS, easu, rcas, rcas_strength},
         model::{
@@ -667,9 +668,19 @@ mod tests {
     }
 
     #[cfg(feature = "wgpu")]
+    fn test_instance() -> wgpu::Instance {
+        // Use the same Android HAL label policy as the renderer. Creating
+        // labeled objects on ranchu can crash the Vulkan driver.
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            flags: crate::renderer::wgpu::wgpu_instance_flags(wgpu::Backends::all()),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        })
+    }
+
+    #[cfg(feature = "wgpu")]
     #[test]
     fn web_plan_executes_on_gpu_and_matches_cpu_oracle() {
-        let instance = wgpu::Instance::default();
+        let instance = test_instance();
         let Some(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -1096,7 +1107,7 @@ mod tests {
     #[cfg(feature = "wgpu")]
     #[test]
     fn webgpu_renderer_presentation_wgsl_compiles_on_gpu() {
-        let instance = wgpu::Instance::default();
+        let instance = test_instance();
         let Some(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -1115,8 +1126,7 @@ mod tests {
             .unwrap();
 
         let js = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../packages/erika_web/renderer_webgpu.js"),
+            crate::test_manifest_dir().join("../../packages/erika_web/renderer_webgpu.js"),
         )
         .expect("read renderer_webgpu.js");
 

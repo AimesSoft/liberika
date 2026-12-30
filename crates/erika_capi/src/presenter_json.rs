@@ -20,16 +20,20 @@ pub unsafe extern "C" fn erika_presenter_copy_flutter_frame_rgba(
         return ErikaStatus::NullPointer;
     }
     with_presenter_mut(handle, |handle| {
-        let Some(frame) = handle.presenter.take_flutter_frame() else {
-            return ErikaStatus::NoEvent;
-        };
-        if frame.rgba.len() > capacity {
-            return player_error("Flutter RGBA buffer too small");
+        if capacity > isize::MAX as usize {
+            return player_error("invalid Flutter RGBA capacity");
         }
+        // SAFETY: the caller supplies a writable byte buffer of the given
+        // capacity. Its contents need not be initialized before this call.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(out_rgba.cast(), capacity) };
+        let (width, height) = match handle.presenter.copy_flutter_frame(pixels) {
+            Ok(Some(size)) => size,
+            Ok(None) => return ErikaStatus::NoEvent,
+            Err(error) => return player_error(error.to_string()),
+        };
         unsafe {
-            ptr::copy_nonoverlapping(frame.rgba.as_ptr(), out_rgba, frame.rgba.len());
-            *out_width = frame.width;
-            *out_height = frame.height;
+            *out_width = width;
+            *out_height = height;
         }
         ErikaStatus::Ok
     })
@@ -47,9 +51,7 @@ pub unsafe extern "C" fn erika_presenter_invoke_json(
 ) -> *mut c_char {
     let parsed = catch_unwind(AssertUnwindSafe(|| {
         let method = read_c_string(method, "method")?;
-        let arguments_json = read_c_string(arguments_json, "arguments_json")?;
-        let arguments: Value = serde_json::from_str(&arguments_json)
-            .map_err(|error| format!("invalid presenter JSON arguments: {error}"))?;
+        let arguments = parse_arguments(arguments_json)?;
         Ok::<_, String>((method, arguments))
     }));
     let response = match parsed {
@@ -58,6 +60,63 @@ pub unsafe extern "C" fn erika_presenter_invoke_json(
         Err(_) => error_response("panic in Erika presenter JSON bridge"),
     };
     owned_json(response)
+}
+
+fn parse_arguments(arguments_json: *const c_char) -> Result<Value, String> {
+    let json = read_c_string(arguments_json, "arguments_json")?;
+    serde_json::from_str(&json)
+        .map_err(|error| format!("invalid presenter JSON arguments: {error}"))
+}
+
+/// Open with the same arguments and response envelope as the JSON bridge.
+/// Only HTTP requests consume a ticket. Local opens retain their FIFO semantics.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn erika_presenter_open_json_cancellable(
+    handle: *mut ErikaPresenterHandle,
+    arguments_json: *const c_char,
+    ticket: *const ErikaColdOpenCancellation,
+) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| match parse_arguments(arguments_json) {
+        Err(error) => coded_error_response("invalid_arguments", error),
+        Ok(Value::Object(args)) => match unsafe { open_json(handle, &args, ticket) } {
+            Ok(value) => success_response(value),
+            Err(error) => error_response(error),
+        },
+        Ok(_) => error_response("arguments must be a JSON object"),
+    }));
+    owned_json(result.unwrap_or_else(|_| error_response("panic in Erika presenter JSON bridge")))
+}
+
+unsafe fn open_json(
+    handle: *mut ErikaPresenterHandle,
+    args: &Map<String, Value>,
+    ticket: *const ErikaColdOpenCancellation,
+) -> Result<Value, String> {
+    let uri = required_string(args, "uri")?;
+    let ticket = if uri.starts_with("http://") || uri.starts_with("https://") {
+        ticket
+    } else {
+        ptr::null()
+    };
+    let uri = required_c_string(uri, "uri")?;
+    let headers = HttpHeaders::from_json(args)?;
+    let http_proxy = optional_http_proxy(args)?;
+    let options = ErikaOpenOptions {
+        headers: headers.headers.as_ptr(),
+        header_count: headers.headers.len(),
+        http_read_ahead_bytes: optional_open_byte_count(args, "httpReadAheadBytes")?,
+        http_back_buffer_bytes: optional_open_byte_count(args, "httpBackBufferBytes")?,
+        start_position_micros: optional_open_byte_count(args, "startPositionMicros")?,
+        http_proxy: http_proxy
+            .as_ref()
+            .map_or(ptr::null(), |proxy| proxy.as_ptr()),
+        #[cfg(target_pointer_width = "32")]
+        http_proxy_padding: 0,
+    };
+    call_status(unsafe {
+        erika_presenter_open_with_options_cancellable(handle, uri.as_ptr(), &options, ticket)
+    })?;
+    Ok(Value::Null)
 }
 
 /// Runs one table method and wraps the outcome in the response envelope:
@@ -181,6 +240,7 @@ pub(crate) static JSON_METHODS: &[JsonMethodSpec] = &[
             arg("httpHeaders", "object", false),
             arg("httpReadAheadBytes", "integer", false),
             arg("httpBackBufferBytes", "integer", false),
+            arg("httpProxy", "string", false),
             arg("startPositionMicros", "integer", false),
         ],
         "null",
@@ -355,6 +415,13 @@ pub(crate) static JSON_METHODS: &[JsonMethodSpec] = &[
         P,
         "Removes an external subtitle track.",
         &[arg("trackId", "integer", true)],
+        "null",
+    ),
+    method(
+        "setSubtitleLayout",
+        P,
+        "Places subtitles inside the video picture (0, default) or the whole output including black bars (1).",
+        &[arg("layout", "integer", true)],
         "null",
     ),
     method(
@@ -730,23 +797,7 @@ pub(crate) unsafe fn invoke(
         .as_object()
         .ok_or_else(|| "arguments must be a JSON object".to_string())?;
     match method {
-        "open" => {
-            let uri = required_string(args, "uri")?;
-            let uri = required_c_string(uri, "uri")?;
-            let headers = HttpHeaders::from_json(args)?;
-            let options = ErikaOpenOptions {
-                headers: headers.headers.as_ptr(),
-                header_count: headers.headers.len(),
-                http_read_ahead_bytes: optional_open_byte_count(args, "httpReadAheadBytes")?,
-                http_back_buffer_bytes: optional_open_byte_count(args, "httpBackBufferBytes")?,
-                start_position_micros: optional_open_byte_count(args, "startPositionMicros")?,
-                reserved: [0; 1],
-            };
-            call_status(unsafe {
-                erika_presenter_open_with_options(handle, uri.as_ptr(), &options)
-            })?;
-            Ok(Value::Null)
-        }
+        "open" => unsafe { open_json(handle, args, ptr::null()) },
         "play" => status_value(unsafe { erika_presenter_play(handle) }),
         "pause" => status_value(unsafe { erika_presenter_pause(handle) }),
         "stop" => status_value(unsafe { erika_presenter_stop(handle) }),
@@ -796,6 +847,11 @@ pub(crate) unsafe fn invoke(
         }
         "clearUpscalerModel" => {
             status_value(unsafe { erika_presenter_clear_upscaler_model(handle) })
+        }
+        "setSubtitleLayout" => {
+            let layout = i32::try_from(required_i64(args, "layout")?)
+                .map_err(|_| "subtitle layout is outside the int32 range")?;
+            status_value(unsafe { erika_presenter_set_subtitle_layout(handle, layout) })
         }
         "setSubtitleScale" => status_value(unsafe {
             erika_presenter_set_subtitle_scale(handle, required_f64(args, "scale")?)
@@ -1883,6 +1939,21 @@ fn optional_open_byte_count(args: &Map<String, Value>, name: &str) -> Result<u64
     }
 }
 
+/// Parses the optional `httpProxy` open argument (`http://host:port`). Missing,
+/// null or blank means "unset" (the environment's proxy variables apply); any
+/// other scheme, credentials or a path is rejected here so the error reaches the
+/// caller of `open`.
+pub(crate) fn optional_http_proxy(args: &Map<String, Value>) -> Result<Option<CString>, String> {
+    let proxy = match args.get("httpProxy") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(proxy)) => proxy,
+        Some(_) => return Err("httpProxy must be a string".to_string()),
+    };
+    crate::validated_http_proxy(proxy)?
+        .map(|proxy| required_c_string(&proxy, "httpProxy"))
+        .transpose()
+}
+
 fn required_u64_array(args: &Map<String, Value>, name: &str) -> Result<Vec<u64>, String> {
     args.get(name)
         .and_then(Value::as_array)
@@ -1962,6 +2033,38 @@ fn update_u32(args: &Map<String, Value>, name: &str, target: &mut u32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn open_http_proxy_argument_is_validated_and_blank_means_unset() {
+        let parse = |value: Value| {
+            let args = json!({ "httpProxy": value });
+            optional_http_proxy(args.as_object().unwrap())
+        };
+        assert_eq!(
+            optional_http_proxy(&Map::new()).unwrap(),
+            None,
+            "a missing proxy keeps the default"
+        );
+        assert_eq!(parse(Value::Null).unwrap(), None);
+        assert_eq!(parse(json!("  ")).unwrap(), None);
+        assert_eq!(
+            parse(json!(" http://127.0.0.1:7890 "))
+                .unwrap()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "http://127.0.0.1:7890"
+        );
+        for bad in [
+            "socks5://127.0.0.1:1080",
+            "https://p.example:443",
+            "p.example:80",
+        ] {
+            let error = parse(json!(bad)).unwrap_err();
+            assert!(error.contains("invalid HTTP proxy"), "{bad}: {error}");
+        }
+        assert!(parse(json!(8080)).unwrap_err().contains("must be a string"));
+    }
+
     use super::*;
 
     #[test]
@@ -1980,6 +2083,39 @@ mod tests {
                 let args = Map::from_iter([(name.to_string(), value)]);
                 assert!(optional_open_byte_count(&args, name).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn json_open_interrupts_only_the_http_request_using_its_ticket() {
+        let handle = erika_presenter_create();
+        let ticket = erika_cold_open_cancellation_create();
+        unsafe { erika_cold_open_cancellation_interrupt(ticket) };
+        let open = |args: &str| {
+            let args = CString::new(args).unwrap();
+            let raw =
+                unsafe { erika_presenter_open_json_cancellable(handle, args.as_ptr(), ticket) };
+            let response: Value =
+                serde_json::from_slice(unsafe { CStr::from_ptr(raw) }.to_bytes()).unwrap();
+            unsafe { erika_string_free(raw) };
+            response
+        };
+        assert_eq!(open("invalid")["code"], "invalid_arguments");
+        assert_eq!(
+            open(&json!({"uri": fixture_path()}).to_string())["ok"],
+            true
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let uri = format!("http://{}/media", listener.local_addr().unwrap());
+        assert_eq!(open(&json!({"uri": uri}).to_string())["ok"], false);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        unsafe {
+            erika_cold_open_cancellation_release(ticket);
+            erika_presenter_destroy(handle);
         }
     }
 
@@ -2419,6 +2555,32 @@ mod tests {
         ] {
             assert_eq!(base64_encode(plain.as_bytes()), encoded);
         }
+    }
+
+    #[test]
+    fn subtitle_layout_rejects_unknown_or_truncated_modes_without_changing_state() {
+        let handle = erika_presenter_create();
+        assert!(!handle.is_null());
+        let current = || unsafe { &*handle }.presenter.subtitle_layout();
+        assert_eq!(current(), erika::SubtitleLayout::Picture);
+        let reply = invoke(handle, c"setSubtitleLayout", r#"{"layout":1}"#);
+        assert_eq!(reply["ok"], true, "{reply}");
+        for invalid in [
+            "{}",
+            r#"{"layout":-1}"#,
+            r#"{"layout":2}"#,
+            r#"{"layout":4294967296}"#,
+        ] {
+            let reply = invoke(handle, c"setSubtitleLayout", invalid);
+            assert_eq!(reply["ok"], false, "{reply}");
+            assert_eq!(current(), erika::SubtitleLayout::Output);
+        }
+        let result = unsafe {
+            erika_presenter_set_subtitle_layout(handle, ErikaSubtitleLayout::Picture as i32)
+        };
+        assert_eq!(result, ErikaStatus::Ok);
+        assert_eq!(current(), erika::SubtitleLayout::Picture);
+        unsafe { erika_presenter_destroy(handle) };
     }
 
     #[test]

@@ -241,14 +241,24 @@ private struct ErikaHttpHeader {
 
 /// Mirrors the C `ErikaOpenOptions`: headers plus per-request tuning.
 /// `httpReadAheadBytes` of 0 uses the environment override, then 2 MiB;
-/// `httpBackBufferBytes` of 0 uses the 16 MiB rewind-budget default.
+/// `httpBackBufferBytes` of 0 uses the 16 MiB rewind-budget default;
+/// `httpProxy` nil keeps the environment's proxy.
 private struct ErikaOpenOptions {
   var headers: UnsafeRawPointer?
   var headerCount: UInt = 0
   var httpReadAheadBytes: UInt64 = 0
   var httpBackBufferBytes: UInt64 = 0
   var startPositionMicros: UInt64 = 0
-  var reserved: UInt64 = 0
+  /// `http://host:port` proxy for HTTP(S) media; nil keeps the environment's.
+  var httpProxy: UnsafePointer<CChar>? = nil
+}
+
+/// Runs `body` with `proxy` as a C string, or nil when it is empty (unset).
+private func withOptionalProxyCString<T>(
+  _ proxy: String, _ body: (UnsafePointer<CChar>?) throws -> T
+) rethrows -> T {
+  if proxy.isEmpty { return try body(nil) }
+  return try proxy.withCString { try body($0) }
 }
 
 private struct ErikaEventC {
@@ -409,7 +419,7 @@ private enum ErikaPluginError: Error, CustomStringConvertible {
     case .httpHeadersUnsupported:
       return "The loaded Erika native library does not export erika_presenter_open_with_headers, so httpHeaders cannot be applied. Update the bundled native library (a prebuilt from 0.1.3 or earlier predates HTTP header support)."
     case .openOptionsUnsupported:
-      return "The loaded Erika native library does not export erika_presenter_open_with_options, so httpReadAheadBytes / httpBackBufferBytes cannot be applied. Update the bundled native library (a prebuilt from 0.1.7 or earlier predates open options support)."
+      return "The loaded Erika native library does not export erika_presenter_open_with_options, so httpReadAheadBytes / httpBackBufferBytes / httpProxy cannot be applied. Update the bundled native library (a prebuilt from 0.1.7 or earlier predates open options support)."
     case .invalidArguments(let message):
       return message
     case .playerNotFound(let playerId):
@@ -445,6 +455,7 @@ private final class ErikaNativeLibrary {
   typealias OpenFn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Int32
   typealias OpenWithHeadersFn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafeRawPointer?, UInt) -> Int32
   typealias OpenWithOptionsFn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafeRawPointer?) -> Int32
+  typealias CancellableOpenFn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafeRawPointer?, UnsafeMutableRawPointer?) -> Int32
   typealias CommandFn = @convention(c) (UnsafeMutableRawPointer?) -> Int32
   typealias SeekFn = @convention(c) (UnsafeMutableRawPointer?, UInt64) -> Int32
   typealias SetPlaybackRateFn = @convention(c) (UnsafeMutableRawPointer?, Double) -> Int32
@@ -542,6 +553,10 @@ private final class ErikaNativeLibrary {
   let open: OpenFn
   let openWithHeaders: OpenWithHeadersFn?
   let openWithOptions: OpenWithOptionsFn?
+  let cancellableOpen: CancellableOpenFn?
+  let coldOpenCreate: CreateFn?
+  let coldOpenInterrupt: DestroyFn?
+  let coldOpenRelease: DestroyFn?
   let play: CommandFn
   let pause: CommandFn
   let stop: CommandFn
@@ -622,6 +637,10 @@ private final class ErikaNativeLibrary {
     open = try Self.load("erika_presenter_open", from: libraryHandle, as: OpenFn.self)
     openWithHeaders = Self.loadOptional("erika_presenter_open_with_headers", from: libraryHandle, as: OpenWithHeadersFn.self)
     openWithOptions = Self.loadOptional("erika_presenter_open_with_options", from: libraryHandle, as: OpenWithOptionsFn.self)
+    cancellableOpen = Self.loadOptional("erika_presenter_open_with_options_cancellable", from: libraryHandle, as: CancellableOpenFn.self)
+    coldOpenCreate = Self.loadOptional("erika_cold_open_cancellation_create", from: libraryHandle, as: CreateFn.self)
+    coldOpenInterrupt = Self.loadOptional("erika_cold_open_cancellation_interrupt", from: libraryHandle, as: DestroyFn.self)
+    coldOpenRelease = Self.loadOptional("erika_cold_open_cancellation_release", from: libraryHandle, as: DestroyFn.self)
     play = try Self.load("erika_presenter_play", from: libraryHandle, as: CommandFn.self)
     pause = try Self.load("erika_presenter_pause", from: libraryHandle, as: CommandFn.self)
     stop = try Self.load("erika_presenter_stop", from: libraryHandle, as: CommandFn.self)
@@ -814,6 +833,24 @@ private extension CAMetalLayer {
   }
 }
 
+// The owner holds the ticket until open returns. Main can interrupt it without
+// accessing the presenter or waiting for the owner to finish a network call.
+private final class ErikaColdOpenTicket {
+  let library: ErikaNativeLibrary
+  let handle: UnsafeMutableRawPointer
+
+  init?(_ library: ErikaNativeLibrary) {
+    guard library.openWithOptions != nil, library.cancellableOpen != nil,
+      library.coldOpenInterrupt != nil, library.coldOpenRelease != nil,
+      let handle = library.coldOpenCreate?() else { return nil }
+    self.library = library
+    self.handle = handle
+  }
+
+  func interrupt() { library.coldOpenInterrupt?(handle) }
+  deinit { library.coldOpenRelease?(handle) }
+}
+
 private final class ErikaPlayerHost {
   let id: Int64
 
@@ -821,6 +858,7 @@ private final class ErikaPlayerHost {
   private var creationError: Error?
   private var handle: UnsafeMutableRawPointer!
   let owner: ErikaPresenterOwner
+  private let pendingColdOpens = NSHashTable<ErikaColdOpenTicket>.weakObjects() // main only
   private var closed = false
   private var surfaceLease: ErikaSurfaceLease? // main only
   private var nativeLease: ErikaSurfaceLease? // owner only
@@ -872,12 +910,27 @@ private final class ErikaPlayerHost {
 
   }
 
+  func prepareColdOpen(uri: String) -> ErikaColdOpenTicket? {
+    precondition(Thread.isMainThread)
+    guard uri.hasPrefix("http://") || uri.hasPrefix("https://"),
+      let ticket = ErikaNativeLibrary.shared.flatMap(ErikaColdOpenTicket.init) else { return nil }
+    pendingColdOpens.add(ticket)
+    return ticket
+  }
+
+  func interruptPendingColdOpens() {
+    precondition(Thread.isMainThread)
+    for ticket in pendingColdOpens.allObjects { ticket.interrupt() }
+    pendingColdOpens.removeAllObjects()
+  }
+
   /// Main owns driver/UI bookkeeping; native state is released only after
   /// all accepted commands have drained. No join or main.sync is necessary.
   func shutdown(completion: (() -> Void)? = nil) {
     precondition(Thread.isMainThread)
     guard !closed else { completion?(); return }
     closed = true
+    interruptPendingColdOpens()
     displayLink?.invalidate()
     displayLink = nil
     displayLinkProxy = nil
@@ -991,7 +1044,9 @@ private final class ErikaPlayerHost {
     uri: String,
     httpHeaders: [String: String],
     httpReadAheadBytes: UInt64 = 0,
-    httpBackBufferBytes: UInt64 = 0
+    httpBackBufferBytes: UInt64 = 0,
+    httpProxy: String = "",
+    coldOpenTicket: ErikaColdOpenTicket? = nil
   ) throws {
     owner.assertCurrent()
     isPlaying = false
@@ -1003,7 +1058,7 @@ private final class ErikaPlayerHost {
       nowPlayingTitle = fallbackTitle.isEmpty ? "Erika" : fallbackTitle
     }
     try uri.withCString { cString in
-      guard !httpHeaders.isEmpty || httpReadAheadBytes > 0 || httpBackBufferBytes > 0 else {
+      guard coldOpenTicket != nil || !httpHeaders.isEmpty || httpReadAheadBytes > 0 || httpBackBufferBytes > 0 || !httpProxy.isEmpty else {
         try check(library.open(handle, cString), operation: "open", captureNativeDetail: true)
         return
       }
@@ -1019,20 +1074,29 @@ private final class ErikaPlayerHost {
         }
         let headers = zip(names, values).map { ErikaHttpHeader(name: $0.0, value: $0.1) }
         try headers.withUnsafeBufferPointer { buffer in
-          var options = ErikaOpenOptions(
-            headers: buffer.baseAddress.map(UnsafeRawPointer.init),
-            headerCount: UInt(headers.count),
-            httpReadAheadBytes: httpReadAheadBytes,
-            httpBackBufferBytes: httpBackBufferBytes
-          )
-          try withUnsafePointer(to: &options) { optionsPtr in
-            try check(openWithOptions(handle, cString, UnsafeRawPointer(optionsPtr)), operation: "open", captureNativeDetail: true)
+          try withOptionalProxyCString(httpProxy) { proxyPtr in
+            var options = ErikaOpenOptions(
+              headers: buffer.baseAddress.map(UnsafeRawPointer.init),
+              headerCount: UInt(headers.count),
+              httpReadAheadBytes: httpReadAheadBytes,
+              httpBackBufferBytes: httpBackBufferBytes,
+              httpProxy: proxyPtr
+            )
+            try withUnsafePointer(to: &options) { optionsPtr in
+              let status: Int32
+              if let ticket = coldOpenTicket, let cancellableOpen = library.cancellableOpen {
+                status = cancellableOpen(handle, cString, UnsafeRawPointer(optionsPtr), ticket.handle)
+              } else {
+                status = openWithOptions(handle, cString, UnsafeRawPointer(optionsPtr))
+              }
+              try check(status, operation: "open", captureNativeDetail: true)
+            }
           }
         }
         notifyNowPlayingChanged()
         return
       }
-      if httpReadAheadBytes > 0 || httpBackBufferBytes > 0 {
+      if httpReadAheadBytes > 0 || httpBackBufferBytes > 0 || !httpProxy.isEmpty {
         throw ErikaPluginError.openOptionsUnsupported
       }
       // Never fall back to the headerless entry point here: silently dropping
@@ -2490,19 +2554,20 @@ public final class ErikaFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHan
         let headers = (args["httpHeaders"] as? [String: String]) ?? [:]
         let readAhead = try optionalReadAheadBytes(args["httpReadAheadBytes"])
         let backBuffer = try optionalBackBufferBytes(args["httpBackBufferBytes"])
+        let httpProxy = (args["httpProxy"] as? String) ?? ""
+        guard !httpProxy.utf8.contains(0) else {
+          throw ErikaPluginError.invalidArguments("httpProxy cannot contain NUL.")
+        }
         if let metadata = args["metadata"] as? [String: Any] {
           try applyMediaMetadata(metadata, to: host)
         } else {
           host.clearMediaMetadata()
         }
+        let ticket = host.prepareColdOpen(uri: uri)
         operations.append {
-          [
-            host, argument1 = uri, argument2 = headers, argument3 = readAhead,
-            argument4 = backBuffer
-          ] in
           try host.open(
-            uri: argument1, httpHeaders: argument2, httpReadAheadBytes: argument3,
-            httpBackBufferBytes: argument4);
+            uri: uri, httpHeaders: headers, httpReadAheadBytes: readAhead,
+            httpBackBufferBytes: backBuffer, httpProxy: httpProxy, coldOpenTicket: ticket)
           return nil
         }
         host.enqueue(operations: operations, result: result, label: call.method)
@@ -2537,6 +2602,7 @@ public final class ErikaFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHan
       case "stop":
         let args = try dictionaryArgs(call.arguments)
         let host = try playerHost(from: args)
+        host.interruptPendingColdOpens()
         var operations: [() throws -> Any?] = []
         cancelPendingInterruptionResume(ifPlayer: host.id)
         operations.append { [host] in
@@ -2546,6 +2612,7 @@ public final class ErikaFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHan
       case "close":
         let args = try dictionaryArgs(call.arguments)
         let host = try playerHost(from: args)
+        host.interruptPendingColdOpens()
         var operations: [() throws -> Any?] = []
         cancelPendingInterruptionResume(ifPlayer: host.id)
         operations.append { [host] in

@@ -85,7 +85,7 @@ jobs:
 
   apple:
     name: ${{ matrix.name }} app from isolated package
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -123,7 +123,7 @@ jobs:
 
   tvos:
     name: tvOS runtime from isolated package
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -150,6 +150,10 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      # subosito/flutter-action unpacks the SDK with unzip, which the
+      # Windows runner's Git Bash no longer provides.
+      - name: Provide unzip
+        run: choco install unzip --no-progress -y
       - uses: subosito/flutter-action@v2
         with:
           channel: stable

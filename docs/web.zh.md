@@ -7,18 +7,18 @@ libass、FreeType、HarfBuzz、FriBidi，以及负责解封装的精简 FFmpeg�
 和媒体源，统一通过 `Player` 操作，不需要分别接入弹幕或字幕组件。
 
 这一后端已接入 **Erika Web 应用**，包括播放控件、轨道选择、章节、截图和弹幕设置。
-0.3.8 Release 提供独立的 `liberika-web-0.3.8.zip`，包含完整浏览器运行时和
+0.3.9 Release 提供独立的 `liberika-web-0.3.9.zip`，包含完整浏览器运行时和
 `index.html` 演示页，校验值记录在 `SHA256SUMS`。解压整个归档后通过 HTTPS 或本机
 HTTP 服务访问；也可从源码构建。同一运行时以 `@aimessoft/liberika-web` 发布到 npm。
 
-[0.3.8 Release](https://github.com/AimesSoft/liberika/releases/tag/v0.3.8) 还提供
-`liberika-web-nofont-0.3.8.zip`。此版本由宿主通过
+[0.3.9 Release](https://github.com/AimesSoft/liberika/releases/tag/v0.3.9) 还提供
+`liberika-web-nofont-0.3.9.zip`。此版本由宿主通过
 `Player.create({ canvas, fallbackFont: { data, index } })` 提供字体字节，WASM 字幕和文字路径不能自动读取
 设备上安装的系统字体文件；页面不提供回退字体时请选择完整包。
 
 0.3.6 起，弹幕通过浏览器自身的彩色字体和 Canvas 文字绘制显示 Emoji，libass 字幕 Emoji 仍为单色。
-0.3.7 新增 Bilibili mode 7 的定位、直线运动、自定义时长和透明度渐变，尚不支持
-旋转、多行、mode 8 代码弹幕或 mode 9 BAS。格式细节见[弹幕说明](danmaku_architecture.md)。
+当前源码支持 Bilibili mode 7 多行文字、Z 轴旋转、延迟移动、折线路径和独立的透明度渐变。
+导入时跳过 mode 8 代码弹幕和 mode 9 BAS。格式细节见[弹幕说明](danmaku_architecture.md)。
 
 ## 在浏览器保留 MKV 字幕和字体
 
@@ -36,7 +36,7 @@ HTTP 服务访问；也可从源码构建。同一运行时以 `@aimessoft/liber
 | 环节 | 浏览器实现 |
 |---|---|
 | 读取与解封装 | Worker 分块读取 File/Blob 或 HTTP Range，FFmpeg WASM 提取数据包、轨道、章节和附件 |
-| 音视频解码 | 浏览器 WebCodecs 接收压缩数据包 |
+| 音视频解码 | 优先使用 WebCodecs，不支持的轨道按需使用 FFmpeg WASM 软解 |
 | 字幕绘制 | WASM 内的补丁版 libass、FreeType、HarfBuzz、FriBidi，使用 MKV 附带字体 |
 | 弹幕绘制 | 编译为 WASM 的原生 Rust DFM 引擎 |
 | 同步与呈现 | Web Audio 输出声音并提供时钟，WebGPU（不可用时自动回退 WebGL2）合成视频、计算着色器超分、字幕和弹幕 |
@@ -45,7 +45,11 @@ HTTP 服务访问；也可从源码构建。同一运行时以 `@aimessoft/liber
 默认向浏览器请求 `prefer-hardware`，再尝试 `no-preference`；
 `open(source, { hardwareDecode: false })` 请求 `prefer-software`。
 `info.hardwarePreference` 记录请求的偏好，不能作为实际硬解的证明。
-不支持的编码会明确返回错误；WASM 包不包含音视频软解或服务端转码回退。
+如果轨道缺少 WebCodecs 映射或浏览器能力检测未通过，Worker 会按需加载
+`software.wasm`（未压缩约 2.9 MiB），后续打开文件时复用。音视频独立选择解码器，
+例如视频仍用 WebCodecs，只有音频走软解。`info.backend` 和 `info.audioBackend`
+分别显示视频和音频的解码方式，取值为 `webcodecs` 或 `ffmpeg-wasm`，关闭音频时后者为 `null`。
+两种方式都无法解码所需轨道时会报错。播放中途的解码错误不会触发自动切换。
 
 ## 构建和运行
 
@@ -87,7 +91,7 @@ npm install @aimessoft/liberika-web
 import { Player } from '@aimessoft/liberika-web';
 ```
 
-Vite 不需要额外配置即可构建和开发：Worker 与两个 WASM 都通过
+Vite 不需要额外配置即可构建和开发：Worker 与三个 WASM 都通过
 `new URL(..., import.meta.url)` 引用，其他识别这种写法的打包器同样适用。
 `@aimessoft/liberika-web-nofont` 是不含回退字体的同一个包。
 
@@ -151,6 +155,8 @@ await player.configureDanmaku({ opacity: 0.8, fontSize: 30, delay: 0, supersampl
 await player.configureSubtitles({ scale: 1, supersampling: true });
 ```
 
+调用 `await player.setSubtitleLayout("output")` 可以使用包含黑边的完整字幕画布。需要对齐画面中的 ASS 标牌时，用 `"picture"` 恢复默认值。也可以调用 `configureSubtitles({layout: "output"})`。WebGPU 和 WebGL2 在暂停时都能刷新字幕，视频和弹幕位置不变。
+
 | 操作 | API 与行为 |
 |---|---|
 | 播放控制 | `play()`、`pause()`、`seek(seconds)`；跳转保留原有暂停／播放状态 |
@@ -181,7 +187,7 @@ await player.configureSubtitles({ scale: 1, supersampling: true });
 服务器启用 gzip 后可按压缩体积传输；这里统计的是包体积，不是运行时内存。
 
 - 使用 HTTPS 或 localhost，正确提供 JavaScript 模块和 `application/wasm` MIME 类型。
-  保留 JS、两个 WASM、Worker 和 `licenses/`；生成的 `index.html` 是可选演示页。
+  保留 JS、三个 WASM、Worker 和 `licenses/`；生成的 `index.html` 是可选演示页。
 - Canvas 需要非零 CSS 宽高；`Player` 会观察尺寸并更新绘制表面。
 - 远程媒体需要允许浏览器请求。超过 8 MiB 的文件需要正确返回 HTTP `206` 和已知总长度，
   跨域时通过 `Access-Control-Expose-Headers` 暴露 `Content-Range`。
@@ -208,36 +214,97 @@ Rust 应用和 Bern 界面运行在浏览器，通过 Bern Web 扩展把媒体�
 本地文件在 Worker 内分块读取；远程大文件通过 2 MiB 的有界缓存按 Range 读取，
 不会整部复制进 WASM。跨域服务器需要允许请求并暴露 `Content-Range`。
 FFmpeg/libass WASM 模块的内存上限是 512 MiB。
-只有压缩视频包从 FFmpeg WASM 传到 WebCodecs，VideoFrame 直接用于 WebGL 纹理上传，
+使用 WebCodecs 时，FFmpeg WASM 将压缩包交给浏览器，渲染器把选中的 `VideoFrame` 上传至 WebGPU 或 WebGL2，
 不把视频像素读回 Rust/WASM；底层 GPU 复制方式由浏览器决定。
-解码队列有界，跳转、换源、销毁时释放过期帧，并用代际标记隔离旧异步结果。
+如果 WebGPU 拒绝直接复制 `VideoFrame`，播放器会复用一张 2D `OffscreenCanvas` 中转。
+关闭媒体时释放视频纹理和超分中间缓冲区，保留已加载的模型。
+
+Worker 按音轨和视频轨分别保持解码顺序，合计暂存 32 个包或达到 16 MiB 时停止预读。
+最后一个包可能跨过字节阈值。通常积累 16 张待显示画面后暂停送帧，连同已提交的解码任务
+共用 24 个名额。解码器突发输出时最多保留 32 张待显示画面，优先保留时间较近的画面。
+跳转、换源和销毁会释放过期帧并隔离旧的异步结果。每次显示刷新都会反馈视频可播放到的时间，
+高倍速和无音轨播放无需等待下一份统计数据。
 
 弹幕复用原生字形图集，不透明度变化不重建图集；GPU 先合并同条弹幕的遮罩，再施加
 一次透明度。深色中性文字使用白色描边，彩色文字保留黑色描边。
+WebGPU 和 WebGL2 共用 `danmaku_batch.js` 的实例布局。文字遮罩一次绘制，彩色表情单独绘制。
+长文本、旋转文字和多行文字可切成互不重叠的条带，越过条带边界的阴影也参与合成。
+Worker 跨帧复用几何缓冲区。
+
 字号拖动先缩放已有字形，停止 120 ms 后精确重排，连续拖动最多等待 500 ms。
-字形图集优先局部上传，ASS 位图未变化时复用纹理；显示 tick 需要确认，避免 Worker
+字形图集优先局部上传。ASS 淡入淡出可仅更新颜色。亚像素移动时最多复用 8 组重复出现的
+遮罩，每组上限为 64 张图、2 MiB 遮罩数据。超过限制时仅使用当前纹理。
+显示 tick 需要确认，避免 Worker
 变慢时积压旧动画请求。完整回退字体仅在 `erika_core_bg.wasm` 中内嵌一次，Worker
 每次打开媒体时把这份字节注册给 libass，不再打包或请求独立的 `subfont.ttf`。
 增量构建也会清除旧版遗留的独立字体文件。离线字体覆盖保持完整，宿主还可以加载自己的字体数据。
 
 ## 支持边界
 
-需要浏览器同时提供 WebCodecs 视频／音频解码、OffscreenCanvas、WebGPU 或 WebGL2 和 Web Audio。
-容器包括 MP4/MOV、MKV/WebM、MPEG-TS、AVI、FLV 和 Ogg。
-编码适配涵盖 H.264/HEVC 配置记录、VP8/VP9/AV1，以及 AAC/Opus/Vorbis/MP3/FLAC/ALAC，
-具体播放能力由浏览器运行时查询决定。
-部分封装需要额外码流转换，缺少必要解码配置时会返回错误。
+请通过 HTTPS 或 localhost 提供播放器。浏览器需要支持 `VideoFrame`、OffscreenCanvas、
+Web Audio 和 WebGPU 或 WebGL2。每个播放器使用一个 Worker，无需 SharedArrayBuffer 或跨源隔离。
 
-内嵌 ASS 跳转会预读前 5 秒并保留已经见过的事件；首次跳入更早开始的长事件时，
-可能暂时缺少该事件。外部完整 ASS 脚本没有这个限制。
+### 容器与跳转
 
-目前支持内嵌 ASS/SSA，以及外部 ASS/SSA、SRT、WebVTT；SRT/VTT 作为普通文本转为 ASS，
-不保留复杂 VTT 排版。暂不包含位图字幕、内嵌非 ASS 字幕转换、DRM、未知长度直播及
-桌面 HDR/EDR/Dolby Vision。当前输出是 SDR，倍速也会改变音调。当浏览器启用 WebGPU
-渲染后端时，支持通过计算着色器实时运行 ArtCNN C4、Anime4K CNN、FSR 1.0 以及自定义
-`.esr` / mpv hook 超分模型；回退至 WebGL2 时以原始分辨率呈现。
+支持 MP4/MOV、MKV/WebM、MPEG-TS、AVI、FLV 和 Ogg。WebCodecs 适配 H.264、HEVC、
+VP8、VP9、AV1、AAC、Opus、Vorbis、MP3、FLAC 和 ALAC。除 AV1 外，软解也支持上述编码，
+还可解码 MPEG-4 Part 2（Xvid/DivX）、Microsoft MPEG-4 v1–v3、MJPEG、MPEG-1/2 视频、
+MP2、常见 PCM 格式、AC-3、E-AC-3 和 DTS。软解使用 CPU 生成 RGBA 视频帧，多声道音频会混为立体声。
+
+使用 WebCodecs 时，MPEG-TS 可通过 Annex B 传入 H.264 或 HEVC 的参数集，也可播放 ADTS 封装的
+AAC。对 H.264，Worker 优先从参数集构建 `avcC` 并发送带长度前缀的单元。无法构建或浏览器
+报告不支持时，尝试直接发送 Annex B。HEVC 沿用 Annex B，MP4 使用容器提供的解码配置。
+
+原生和 Web 共用可定位的独立 MPEG-TS 文件跳转逻辑。时间戳搜索可能落在依赖帧上，因此播放器
+会检查所选视频轨的实际数据包，并缓存最多 128 个已验证的解码起点。未命中时逐步向前回查，
+最远 64 秒。额外扫描达到 8192 个包或 32 MiB 包载荷即停止，找不到合适的起点时沿用普通
+解封装跳转。这项文件播放能力不包含浏览器 HLS 客户端。
+
+跳转过程中仅保留最靠近目标的前一帧，等后继帧或流结束后确定要显示的画面。预解码的参考帧
+不计入 `stats.droppedVideo`。解码队列腾出空位时可在下次显示刷新前继续送帧。
+`stats.presentedVideoTime` 表示已显示画面的时间戳，单位为秒。在 `await player.seek(t)` 后
+立即调用 `await player.capture()` 会等新画面可用。再次跳转、换源或关闭可以取消等待中的截图。
+
+### 字幕
+
+用 `info.tracks.filter(t => t.subtitleSupported)` 获取可播放的内嵌字幕。`player.open` 的
+`preferredSubtitleLanguages` 和 `preferredAudioLanguages` 可指定语言偏好。选轨还会考虑
+轨道用途，其他条件相同时优先选择 ASS/SSA。字幕解码器打开失败时会尝试下一条可用轨道。
+文字字幕还支持 SubRip、WebVTT、UTF-8 纯文本和 MP4 定时文本（`mov_text`），统一由 libass
+绘制。调用 `await player.selectSubtitle(track.id)` 切换字幕，传入 `null` 关闭。外挂字幕支持
+ASS/SSA、SRT 和 WebVTT。外挂 SRT、WebVTT 使用纯文本，复杂定位和标记可能丢失。
+
+内嵌 PGS、DVD（VobSub）和 DVB 位图字幕沿用同一选轨接口。Worker 保留压缩包，在显示时
+将调色板展开为预乘透明度的 RGBA 图像，按比例将完整字幕画布放入所选区域。新图和清屏
+事件会取代前一张图。字体缩放和超采样适用于文字。`addSubtitle` 暂不接受外挂 `.sup` 或
+配对的 `.idx` / `.sub` 文件。
+
+一组画面最多 64 个矩形，合计不超过 4,096 × 2,304 个像素。完整索引就绪前，Worker
+在 16 MiB 预算内保留最多 512 个位图包。跳转时优先处理最近一个包，总共最多回放
+32 个包，回查预算为 4 MiB。若依赖更早的对象或调色板，画面可能要到下一个完整显示事件
+才恢复。DVD 轨道缺少调色板时由 FFmpeg 估算颜色。
+
+普通带索引的容器按所选视频轨向前查找关键帧。仅在已选内嵌字幕且字幕索引尚未完成时，
+才将查找起点提前 5 秒。已见过的事件会保留。对于本地文件和已整份下载的文件，
+首次跳转后 Worker 在空闲时分片建立内嵌字幕索引，预算为 64 MiB。索引完成后可以找回
+更早开始、目标时刻仍可见的招牌等长事件。建索引期间（`stats.subtitleIndexing` 为真）、
+扫描中止后或使用 HTTP Range 远程源时，跳转可能漏掉在回读窗口之前开始的事件。
+已完整加载的外挂脚本不受此限制。
+
+### 输出
+
+浏览器输出 SDR。WebGPU 可运行 ArtCNN C4、Anime4K CNN、FSR 1.0 和自定义 `.esr` 或
+mpv hook 超分模型。WebGL2 回退路径以原始分辨率呈现。倍速播放通过 SoundTouch 保持音高。
+当前不支持 HDR/EDR、Dolby Vision 处理、DRM 和未知长度的直播。
 
 ## 验证
+
+2026-12-25，独立后端在 macOS 上通过 Chrome **150.0.7871.187**（WebGPU 和强制 WebGL2）、
+Playwright Firefox 146.0.1（WebGPU）与 162.0.1（WebGL2）、WebKit 26（WebGL2）与
+27.2（WebGPU）回归。覆盖内嵌 SubRip、WebVTT、MP4 定时文本、PGS、DVD 和 DVB 字幕、
+暂停切轨、H.264/AAC 传输流、长 GOP 和开放式 GOP 跳转。HEVC 只在支持时测试，本轮覆盖
+Chrome 和 WebKit。暂停跳到合成渐变视频的第 13、1、9 秒后立即截图，
+取样像素均与目标画面稳定显示后相符。
 
 2026-10-22，Erika Web 完整应用在 macOS 的 Chrome **155.0.8059.85** 中使用合成素材
 通过浏览器回归，覆盖：
@@ -249,13 +316,15 @@ FFmpeg/libass WASM 模块的内存上限是 512 MiB。
   窗口尺寸变化，以及坏文件后的恢复。
 
 独立后端回归还使用没有字体附件的 WebM，验证中日文字幕与弹幕可同时显示、没有
-独立回退字体请求，并检查共享字节与完整原始字体一致。
+独立回退字体请求，并检查共享字节与完整原始字体一致。它还在暂停状态下跳入早在预读窗口之前
+就开始的内嵌 ASS 事件（打开后的第一次跳转、跳到更晚的位置，以及跳回 libass 已清理的较早事件），
+检查截图像素。
 
 Erika 的测试脚本位于 `web/browser.test.mjs`，报告和截图位于该仓库的
 `target/web-review/`。同日已在 Safari 27.0.1 使用 1080p HEVC Main 10 / Opus MKV
 手动验证打开、内嵌 ASS、暂停、章节定位与连续快进；该文件含两条 ASS 和五份字体附件。
 修复了音频启动无限等待堵塞命令队列，以及 HEVC 开放 GOP 在随机访问时把缺少参考帧的
-RASL 图像交给解码器而报错的问题。Firefox 尚未验证。
+RASL 图像交给解码器而报错的问题。
 
 liberika 独立后端的回归步骤：
 
@@ -269,6 +338,7 @@ PLAYWRIGHT_MODULE="$PWD/target/web-tests/node_modules/playwright/index.mjs" \
   node packages/erika_web/tests/browser.mjs
 ```
 
-测试默认使用本机 Chrome，可设置 `ERIKA_BROWSER_CHANNEL` 指定其他已安装的
-Playwright channel，或用 `ERIKA_WEB_URL` 指定测试地址。独立后端的报告与截图写入
+测试通过点击播放按钮启动，默认使用本机 Chrome。`ERIKA_WEB_ENGINE` 可选 `chromium`、
+`firefox` 或 `webkit`。后两者可用 `node target/web-tests/node_modules/playwright/cli.js install firefox webkit`
+安装。`ERIKA_BROWSER_CHANNEL` 仅用于 Chromium，`ERIKA_WEB_URL` 指定测试地址。独立后端的报告与截图写入
 `target/web-tests/`，测试会自行生成媒体素材。

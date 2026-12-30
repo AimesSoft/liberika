@@ -18,7 +18,7 @@ const deadline = setTimeout(() => {
 }, 90000);
 
 // Opens the MKV, then waits until video, its ASS subtitles and danmaku are all
-// on screen: the worker, both WASM files and their URLs survived the trip.
+// on screen: the worker, the core WASM files and their URLs survived the trip.
 async function plays(page) {
   await page.evaluate(async (media) => {
     window.engineErrors = [];
@@ -40,6 +40,28 @@ async function plays(page) {
     { timeout: 30000 },
   );
   assert.equal(await page.evaluate(() => player.info.backend), "webcodecs");
+  // Exercise the packaged Annex B reader and frame queue after switching
+  // from Matroska. Capture before a display tick has delivered a frame.
+  const ts = await page.evaluate(async (url) => {
+    await player.close();
+    const info = await player.open(url);
+    await player.seek(13);
+    const image = await createImageBitmap(await player.capture(192));
+    const width = image.width;
+    image.close();
+    return { codec: info.decoder, width };
+  }, `${base}/fixtures/long-gop.ts`);
+  assert.match(ts.codec, /^avc1\./);
+  assert.equal(ts.width, 192);
+  const avi = await page.evaluate(async (url) => {
+    const info = await player.open(url);
+    await player.seek(1);
+    const image = await createImageBitmap(await player.capture(160));
+    const width = image.width;
+    image.close();
+    return [info.backend, info.audioBackend, width];
+  }, `${base}/fixtures/mjpeg.avi`);
+  assert.deepEqual(avi, ["ffmpeg-wasm", "ffmpeg-wasm", 160]);
   assert.deepEqual(await page.evaluate(() => engineErrors), []);
   await page.evaluate(() => player.destroy());
 }

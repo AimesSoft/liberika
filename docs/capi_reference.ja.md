@@ -32,6 +32,18 @@ create 成功の両方を確認してください。
 2 つのファミリーは状態を共有しません。1 プロセスで両方使えますが、1 つのメディア
 セッションは正確に 1 つの handle に属します。
 
+### 進行中の HTTP オープンを中断する
+
+`erika_cold_open_cancellation_create` で一度だけ使えるチケットを作成し、presenter の所有スレッドで
+`erika_presenter_open_with_options_cancellable` に渡します。ユーザーが停止、終了、またはメディアを
+切り替えた場合、呼び出し側のスレッドで `erika_cold_open_cancellation_interrupt` を呼んでから
+次の presenter 操作をキューに追加します。HTTP I/O が中断され、所有スレッドでのオープン開始前にも
+中断を要求できます。オープンの確定後は中断要求を無視します。従来の
+`erika_cold_open_cancellation_cancel` はリトライのみをキャンセルします。
+オープンとすべての中断呼び出しが戻った後でチケットを解放してください。
+
+JSON を使うホストはチケットを `erika_presenter_open_json_cancellable` に渡せます。引数と戻り値は JSON の `open` メソッドと同じで、HTTP(S) のオープンのみがチケットを使用します。
+
 ### Linux Flutter のフレーム読み戻し
 
 ```c
@@ -266,7 +278,11 @@ typedef struct ErikaOpenOptions {
   uintptr_t header_count;
   uint64_t http_read_ahead_bytes;   /* 0 = 環境変数、なければ 2 MiB */
   uint64_t http_back_buffer_bytes;  /* 0 = 16 MiB のリワインドバジェット */
-  uint64_t reserved[2];             /* ゼロでなければなりません */
+  uint64_t start_position_micros;   /* 0 = 先頭から開く */
+  const char *http_proxy;           /* NULL または "" = 環境変数のプロキシ、それ以外は http://host:port */
+#if UINTPTR_MAX == 0xffffffffu
+  uint32_t http_proxy_padding;      /* 32 ビットのみ、ゼロでなければなりません */
+#endif
 } ErikaOpenOptions;
 ```
 
@@ -348,10 +364,9 @@ v0.1.8 の `ErikaPresenterConfig` は 4 フィールド、16 bytes です。v0.1
 ありません。C/C++ の呼び出し側と手書き Swift/FFI mirror は対応するヘッダーと
 native library で再ビルドし、不透明 video では `video_alpha_mode` を `0` にします。
 
-`ErikaPresenterConfig` は出力モード（`Sdr`、Apple `AppleEdr`、Android
-`ExtendedLinear`）、requested EDR/scRGB content-headroom ceiling、初期輝度アップスケーラ、そして
-`video_alpha_mode`（`ErikaVideoAlphaMode`）を選びます。
-Android `ExtendedLinear` は FP16 extended-linear scRGB で HDR10/PQ ではありません。
+Android の `Auto` は不透明な HDR 映像で 10 ビット BT.2020/PQ のスワップチェーンを選択できます。ディスプレイが HDR10 に対応している場合に限り `extended_linear = true` を渡し、直接合成する `SurfaceView` は `direct_composition = true` にします。表示後に `active_encoding == ErikaActiveOutputEncoding_Hdr10Pq` を確認します。詳しくは[レンダリングガイド](rendering.ja.md)を参照してください。
+
+`ErikaPresenterConfig` は出力モード（`Sdr`、`AppleEdr`、`ExtendedLinear`、`Auto`）、EDR/scRGB のヘッドルーム上限、初期の輝度アップスケーラー、`video_alpha_mode`（`ErikaVideoAlphaMode`）を指定します。Android の `ExtendedLinear` は FP16 scRGB を使用します。
 `create_with_output_mode` と `create_with_output_mode_and_alpha` は短縮形、`create` は既定値
 （SDR、不透明 video、アップスケーラ無し）。
 `NULL` が返れば作成失敗——`erika_last_error_message` を確認。
@@ -377,6 +392,7 @@ ErikaStatus erika_presenter_set_upscaler(ErikaPresenterHandle *, int32_t mode); 
 ErikaStatus erika_presenter_load_upscaler_model(ErikaPresenterHandle *, const char *name,
                                                const uint8_t *data, uintptr_t len);
 ErikaStatus erika_presenter_clear_upscaler_model(ErikaPresenterHandle *);
+ErikaStatus erika_presenter_set_subtitle_layout(ErikaPresenterHandle *, int32_t layout);
 ErikaStatus erika_presenter_set_subtitle_scale(ErikaPresenterHandle *, double scale);
 ErikaStatus erika_presenter_set_subtitle_font(ErikaPresenterHandle *, const char *family, const char *file_path);
 ErikaStatus erika_presenter_set_subtitle_style(ErikaPresenterHandle *, ErikaSubtitleStyle style);
@@ -403,6 +419,8 @@ wgpu renderer（Linux、Android、OpenHarmony、Windows の wgpu fallback）は�
 （`crates/erika/assets/artcnn/export_artcnn_esr.py` で ArtCNN ONNX をエクスポート）、または FSRCNNX /
 Anime4K CNN 方言の mpv hook shader です。重みだけを解析し、shader コードは実行しません。liberika は FSRCNNX と
 RAVU/NNEDI3（GPL/LGPL）を同梱しないため、host がファイルを用意します。
+
+`erika_presenter_set_subtitle_layout` に `ErikaSubtitleLayout_Picture`（0、既定の映像領域）または `ErikaSubtitleLayout_Output`（1、黒帯を含む出力全体）を渡します。JSON の `setSubtitleLayout` は `{"layout":1}` を受け取ります。以後の描画、キャプチャ、テクスチャ出力に適用され、無効な値では現在の設定が維持されます。
 
 `set_subtitle_font` と `set_subtitle_style` は字幕の **fallback** の見た目を設定します。
 family や path が空ならその指定を解除します。色は `0xRRGGBBAA` で、既定は不透明な白の
@@ -538,7 +556,11 @@ void erika_subtitle_memory_font_info_free(ErikaSubtitleMemoryFontInfo *info);
 void erika_subtitle_memory_font_status_free( ErikaSubtitleMemoryFontStatus *status);
 ```
 
-`audio_only_tick` は映像なしの音声処理、`get_resource_status` はリソース情報を返します。
+サーフェスのないバックグラウンド再生では `audio_only_tick` を使うと映像の
+デコードを休止します。起動、シーク、トラックや速度の変更中も選んだ tick を
+呼び続けます。ネイティブ出力スレッドは tick の間に PCM の補充とクロックの報告を
+行います。自然終了時は音声出力を消費した後で `Ended` を通知します。デバイスの
+消費が進まない場合はタイムアウトします。`get_resource_status` はリソース情報を返します。
 メモリフォントは登録した ID を順序付きで選択します。状態・情報の割り当ては対応する `_free` で解放します。
 
 `ErikaSubtitleMemoryFontFace` は face index、family JSON、PostScript name、weight、italic、monospaced を持ちます。`ErikaSubtitleMemoryFontInfo.faces` と内部の string は `erika_subtitle_memory_font_info_free` でまとめて解放します。
@@ -665,6 +687,15 @@ ErikaStatus erika_presenter_windows_flutter_texture_iunknown(ErikaPresenterHandl
 
 Windows 専用で、他の platform ではこの symbol は export されません。最新の完了済みで不変な SDR Flutter GPU frame を **AddRef 済みの `IUnknown*`** として返します。呼び出し側が参照を所有し、`Release` が必要です。frame の使用中は参照を保持してください。texture の内容はその寿命中に変更されません。出力ポインターが null なら `NullPointer`、有効な presenter に完了済み Flutter texture がなければ `PlayerError` を返して出力を null にします。frame を要求する前に描画を駆動してください。
 
+### Windows GPU アダプター
+
+```c
+char *erika_graphics_adapters_json(void);
+void erika_set_preferred_adapter_luid(uint64_t luid);
+```
+
+Windows のみ。他のプラットフォームではリストは `NULL`、設定関数は何もしません。既定では D3D11VA デコーダーと D3D11 レンダラーはシステム既定のアダプターを使い、内蔵 GPU と外部 GPU を持つマシンではしばしば内蔵 GPU になります。`erika_graphics_adapters_json` は DXGI 順の JSON 配列を返します：`name`、`luid`（10 進文字列）、`vendorId`、`deviceId`、`dedicatedVideoMemory`、`software`、`systemDefault`、`highPerformance`、`pciLocation`（16 進の `bus:device.function`、ソフトウェア・仮想アダプターは `null`）。`erika_string_free` で解放します。`erika_set_preferred_adapter_luid` は以後に作成されるデコーダーとレンダラーが使うアダプターをプロセス全体で指定し、超解像はレンダラーに従います。`0` でシステム既定に戻ります。メディアを開く前に設定してください。Flutter テクスチャで表示する映像は Flutter のアダプター上に置く必要があります。
+
 ### レンダーループとイベント
 
 ```c
@@ -721,7 +752,7 @@ char *erika_presenter_poll_event_json(ErikaPresenterHandle *);
 1 項目を選びます。table は C エントリポイントに対応します: 再生（`open`、`play`、
 `pause`、`stop`、`close`、`seek`、`setPlaybackRate`、`setVolume`）、トラックと字幕
 （`tracks`、`trackSelection`、`selectAudioTrack`、`selectSubtitleTrack`、
-`addExternalSubtitle`、`removeSubtitleTrack`、`setSubtitleScale`、`setSubtitleFont`、
+`addExternalSubtitle`、`removeSubtitleTrack`、`setSubtitleLayout`、`setSubtitleScale`、`setSubtitleFont`、
 `setSubtitleStyle`、字幕メモリフォント系）、danmaku 系（`getDanmakuConfig` を含む）、
 出力とアップスケーラ（`setUpscaler`、`getUpscalerStatus`、`loadUpscalerModelFile`、`clearUpscalerModel`、`setOutputHeadroom`、
 `getOutputStatus`、`setDebugHudEnabled`）、カウンタ（`getPresenterStats`、
@@ -781,7 +812,7 @@ bridge のメソッドです。
 | Field | 意味 |
 |-------|------|
 | `requested_mode` | 作成時に要求した `ErikaPresenterOutputMode`。 |
-| `active_encoding` | 実際の `SdrSrgb`、`AppleEdr`、`AndroidExtendedLinearScRgb`、`Hdr10Pq` encoding。 |
+| `active_encoding` | 実際の `SdrSrgb`、`AppleEdr`、`AndroidExtendedLinearScRgb`、`Hdr10Pq`、`LinuxExtendedLinearScRgb` encoding。 |
 | `surface_format` | 実際の 8-bit UNORM、10-bit UNORM、16-bit float surface class。 |
 | `native_data_space` | Android `ANativeWindow` dataspace。`406913024` は `SCRGB_LINEAR`、`-1` は unavailable/not applicable。 |
 | `requested_headroom` | sanitize 済み requested content-headroom ceiling。最小 `1.0`。 |
@@ -794,7 +825,7 @@ bridge のメソッドです。
 | `headroom_updates` | runtime headroom state の実変化回数。duplicate ratio/known publish では増えない。 |
 | `extended_linear_frames` | active extended-linear path で present した frame 数。 |
 
-Fallback value は ABI-stable です。新しい reason は末尾へ追加し、`0..8` を renumber しません。
+Fallback value は ABI-stable です。新しい reason は末尾へ追加し、`0..11` を renumber しません。
 
 | Code | Enum | Stable label | 意味 |
 |------|------|--------------|------|
@@ -807,6 +838,9 @@ Fallback value は ABI-stable です。新しい reason は末尾へ追加し、
 | 6 | `ScrgbDataSpaceVerificationFailed` | `scrgb_dataspace_verification_failed` | `SCRGB_LINEAR` set/readback verification failure。 |
 | 7 | `SurfaceConfigureFailed` | `surface_configure_failed` | requested output surface configure failure。 |
 | 8 | `LegacyAppleEdrUnsupported` | `legacy_apple_edr_unsupported` | Apple EDR 未実装 backend でこの mode を要求。 |
+| 9 | `Hdr10SurfaceFormatUnavailable` | `hdr10_surface_format_unavailable` | サーフェスが HDR10 の Vulkan フォーマットと色空間の組み合わせに対応していません。 |
+| 10 | `Bt2020PqDataSpaceVerificationFailed` | `bt2020_pq_dataspace_verification_failed` | BT.2020/PQ の dataspace を確認できません。 |
+| 11 | `Hdr10OpaqueSurfaceRequired` | `hdr10_opaque_surface_required` | パックされたアルファには透明なサーフェスが必要です。 |
 
 `capture_frame_rgba` は**スクリーンショット**です。現在の合成フレーム（映像 + 字幕、
 弾幕は含みません）を、要求した `width`×`height`（表示 surface サイズとは独立）で呼び出し側確保の
@@ -840,7 +874,12 @@ UI を独自に合成するホスト（Wayland 上の Dioxus など）は、同�
 事前の `render_tick` は不要です。debug HUD は含まず、SDR RGBA8、バッファとエラーの
 契約は screenshot API と同じです。短い時間窓を同期的に準備してキャッシュするため、
 リサイズ、seek、弾幕設定の変更後は次の呼び出しで再準備する場合があります。
-音声出力には通常の `render_tick` が必要です。`audio_only_tick` は映像デコードを停止します。
+映像の再生と音声の起動には `render_tick` またはネイティブテクスチャの書き出しを
+継続します。`audio_only_tick` は映像デコードを停止します。
+
+一時停止は非同期です。`erika_presenter_pause` が戻った後にキュー内の映像が届くことがあります。
+安定した画像を取得するには `render_tick` を続け、再生位置と `ErikaPresenterStats.decoded_video_frames`
+が変化しなくなったことを確認します。一時停止の状態イベントだけでは映像の確定を判断できません。
 
 Rust の入口は `PresenterRuntime::capture_frame_rgba_with_danmaku(width, height)` です。
 
@@ -946,10 +985,11 @@ WARNING → `warn`、libass は 0–1 → `error`、2 → `warn`。その他の�
 | `ErikaWgpuSurfaceKind` | `Unknown` `MacOsNsView` `MacOsCaMetalLayer` `IosUiView` `WindowsHwnd` `XlibWindow` `WaylandSurface` `AndroidNativeWindow` `OhosNativeWindow` |
 | `ErikaFlutterTextureKind` | `Unknown` `MacOsTextureRegistrar` `IosTextureRegistrar` `AndroidSurfaceTexture` `WindowsTextureRegistrar` `LinuxTextureRegistrar` |
 | `ErikaVideoAlphaMode` | `Opaque` `PackedAlphaRight` |
+| `ErikaSubtitleLayout` | `Picture` `Output` |
 | `ErikaPresenterOutputMode` | `Auto` `Sdr` `AppleEdr` `ExtendedLinear` |
 | `ErikaActiveOutputEncoding` | `SdrSrgb` `AppleEdr` `AndroidExtendedLinearScRgb` `Hdr10Pq` `LinuxExtendedLinearScRgb` |
 | `ErikaOutputSurfaceFormat` | `EightBitUnorm` `TenBitUnorm` `SixteenBitFloat` |
-| `ErikaOutputFallbackReason` | `None` `DisplayHdrUnsupported` `HybridCompositionRequired` `WgpuBackendNotVulkan` `Rgba16FloatSurfaceFormatUnavailable` `NativeWindowDataSpaceApiUnavailable` `ScrgbDataSpaceVerificationFailed` `SurfaceConfigureFailed` `LegacyAppleEdrUnsupported` |
+| `ErikaOutputFallbackReason` | `None` `DisplayHdrUnsupported` `HybridCompositionRequired` `WgpuBackendNotVulkan` `Rgba16FloatSurfaceFormatUnavailable` `NativeWindowDataSpaceApiUnavailable` `ScrgbDataSpaceVerificationFailed` `SurfaceConfigureFailed` `LegacyAppleEdrUnsupported` `Hdr10SurfaceFormatUnavailable` `Bt2020PqDataSpaceVerificationFailed` `Hdr10OpaqueSurfaceRequired` |
 | `ErikaLumaUpscalerMode` | `Off` `ArtCnnC4F16` `ArtCnnC4F32` `ArtCnnC4F16Ds` `ArtCnnC4F16Dn` `ArtCnnC4F32Ds` `ArtCnnC4F32Dn` `ArtCnnR8F64` `Anime4kS` `Anime4kM` `Anime4kL` `Anime4kVl` `Anime4kUl` `Anime4kDenoiseS` `Anime4kDenoiseM` `Anime4kDenoiseL` `Anime4kDenoiseVl` `Anime4kDenoiseUl` `Fsr1` `PlatformVideo` `MetalFxSpatial` `Custom` |
 | `ErikaUpscalerBackendStatus` | `Off` `Inactive` `Building` `Scalar` `SimdgroupMatrix` `CooperativeMatrix` `LinalgMatrix` `VideoProcessor` `VideoToolbox` `MetalFx` `TensorOps` |
 

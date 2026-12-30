@@ -27,12 +27,21 @@ const FFMPEG_ARCHIVE: &str = "ffmpeg-n8.1.2.tar.gz";
 const FFMPEG_DIR: &str = "FFmpeg-n8.1.2";
 const FFMPEG_URLS: &[&str] = &["https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/refs/tags/n8.1.2"];
 const FFMPEG_SHA256: &str = "9fd092511605bbebafe095ea6d38d9e40f34d12f7386e1258372df8be0576eb7";
-const FFMPEG_PATCHSET_VERSION: &str = "erika-android-mediacodec-v4";
+const FFMPEG_PATCHSET_VERSION: &str = "erika-android-mediacodec-v5";
 const FFMPEG_PATCHES: &[&str] = &[
     "third_party/patches/ffmpeg-8.1.2/0001-erika-mediacodec-bounded-receive.patch",
     "third_party/patches/ffmpeg-8.1.2/0002-windows-msvc-awk-backslash.patch",
+    "third_party/patches/ffmpeg-8.1.2/0003-hls-custom-http.patch",
+    "third_party/patches/ffmpeg-8.1.2/0004-mediacodec-h264-start-codes.patch",
+    "third_party/patches/ffmpeg-8.1.2/0005-require-sve-for-sve2.patch",
+    "third_party/patches/ffmpeg-8.1.2/0006-avi-dts-block-align.patch",
 ];
 
+const DAV1D_PATCHES: &[&str] = &[
+    // Backport dav1d a34e0685b911 for the MSVC 14.52 preprocessor.
+    "third_party/patches/dav1d-1.5.1/0001-msvc-has-include-next.patch",
+    "third_party/patches/dav1d-1.5.1/0002-require-sve-for-sve2.patch",
+];
 const DAV1D_ARCHIVE: &str = "dav1d-1.5.1.tar.gz";
 const DAV1D_DIR: &str = "dav1d-1.5.1";
 const DAV1D_URLS: &[&str] = &["https://codeload.github.com/videolan/dav1d/tar.gz/refs/tags/1.5.1"];
@@ -1094,6 +1103,9 @@ fn fetch_dependency_sources(layout: &WorkspaceLayout, all: bool) -> Result<()> {
     apply_ffmpeg_patches(layout)?;
     fetch_and_extract(layout, ZLIB_URLS, ZLIB_ARCHIVE, ZLIB_DIR, None)?;
     fetch_and_extract(layout, DAV1D_URLS, DAV1D_ARCHIVE, DAV1D_DIR, None)?;
+    // All targets share the same extracted sources. Apply platform guards
+    // before configuring any of the per-target build directories.
+    apply_patch_files(&layout.root, &layout.dav1d_source_dir, DAV1D_PATCHES)?;
     if all {
         fetch_and_extract(layout, LIBASS_URLS, LIBASS_ARCHIVE, LIBASS_DIR, None)?;
         apply_libass_patches(layout)?;
@@ -1449,14 +1461,6 @@ fn build_dav1d(layout: &WorkspaceLayout, options: DepsOptions) -> Result<()> {
     fs::create_dir_all(&layout.dav1d_prefix)
         .with_context(|| format!("create {}", layout.dav1d_prefix.display()))?;
 
-    if options.target.is_windows() {
-        // Backport dav1d a34e0685b911 for the MSVC 14.52 preprocessor.
-        apply_unified_patch(
-            &layout.dav1d_source_dir,
-            include_str!("../../third_party/patches/dav1d-1.5.1/0001-msvc-has-include-next.patch"),
-        )?;
-    }
-
     let meson = ensure_meson_tools(layout)?;
     let asm_enabled = dav1d_asm_enabled(options.target);
     println!(
@@ -1513,10 +1517,11 @@ fn build_dav1d(layout: &WorkspaceLayout, options: DepsOptions) -> Result<()> {
             bail!("dav1d install did not produce {}", path.display());
         }
     }
+    let patchset = dav1d_patchset_id(&layout.root)?;
     fs::write(
         &layout.dav1d_build_marker,
         format!(
-            "dav1d={DAV1D_VERSION}\ntarget={}\nandroid_api={}\ndeployment_target={}\nasm={asm_enabled}\nprefix={}\n",
+            "dav1d={DAV1D_VERSION}\npatchset={patchset}\ntarget={}\nandroid_api={}\ndeployment_target={}\nasm={asm_enabled}\nprefix={}\n",
             options.target.triple().unwrap_or("host"),
             if options.target.is_android() {
                 android_api_level()?.to_string()
@@ -2454,13 +2459,17 @@ fn apply_ffmpeg_patches(layout: &WorkspaceLayout) -> Result<()> {
 }
 
 fn apply_ffmpeg_patch_files(layout: &WorkspaceLayout) -> Result<PatchApplication> {
+    apply_patch_files(&layout.root, &layout.ffmpeg_source_dir, FFMPEG_PATCHES)
+}
+
+fn apply_patch_files(root: &Path, source: &Path, patches: &[&str]) -> Result<PatchApplication> {
     let mut application = PatchApplication::AlreadyApplied;
-    for relative_path in FFMPEG_PATCHES {
-        let patch_path = layout.root.join(relative_path);
+    for relative_path in patches {
+        let patch_path = root.join(relative_path);
         let patch = fs::read_to_string(&patch_path)
-            .with_context(|| format!("read FFmpeg patch {}", patch_path.display()))?;
-        if apply_unified_patch(&layout.ffmpeg_source_dir, &patch)
-            .with_context(|| format!("apply FFmpeg patch {}", patch_path.display()))?
+            .with_context(|| format!("read patch {}", patch_path.display()))?;
+        if apply_unified_patch(source, &patch)
+            .with_context(|| format!("apply patch {}", patch_path.display()))?
             == PatchApplication::Applied
         {
             application = PatchApplication::Applied;
@@ -2470,18 +2479,7 @@ fn apply_ffmpeg_patch_files(layout: &WorkspaceLayout) -> Result<PatchApplication
 }
 
 fn apply_libass_patches(layout: &WorkspaceLayout) -> Result<()> {
-    let mut application = PatchApplication::AlreadyApplied;
-    for relative_path in LIBASS_PATCHES {
-        let patch_path = layout.root.join(relative_path);
-        let patch = fs::read_to_string(&patch_path)
-            .with_context(|| format!("read libass patch {}", patch_path.display()))?;
-        if apply_unified_patch(&layout.libass_source_dir, &patch)
-            .with_context(|| format!("apply libass patch {}", patch_path.display()))?
-            == PatchApplication::Applied
-        {
-            application = PatchApplication::Applied;
-        }
-    }
+    let application = apply_patch_files(&layout.root, &layout.libass_source_dir, LIBASS_PATCHES)?;
     fs::write(
         layout.libass_source_dir.join(".erika-patchset"),
         format!("{LIBASS_PATCHSET_VERSION}\n"),
@@ -2558,6 +2556,14 @@ fn validate_generated_ffmpeg_source_path(layout: &WorkspaceLayout) -> Result<()>
 }
 
 fn ffmpeg_patchset_id(root: &Path) -> Result<String> {
+    patchset_id(root, FFMPEG_PATCHSET_VERSION, FFMPEG_PATCHES)
+}
+
+fn dav1d_patchset_id(root: &Path) -> Result<String> {
+    patchset_id(root, DAV1D_VERSION, DAV1D_PATCHES)
+}
+
+fn patchset_id(root: &Path, version: &str, patches: &[&str]) -> Result<String> {
     let mut hash = 0xcbf29ce484222325_u64;
     fn update(hash: &mut u64, bytes: &[u8]) {
         for byte in bytes {
@@ -2566,17 +2572,17 @@ fn ffmpeg_patchset_id(root: &Path) -> Result<String> {
         }
     }
 
-    update(&mut hash, FFMPEG_PATCHSET_VERSION.as_bytes());
-    for relative_path in FFMPEG_PATCHES {
+    update(&mut hash, version.as_bytes());
+    for relative_path in patches {
         update(&mut hash, &[0]);
         update(&mut hash, relative_path.as_bytes());
         update(&mut hash, &[0]);
         let patch_path = root.join(relative_path);
         let patch = fs::read(&patch_path)
-            .with_context(|| format!("read FFmpeg patch {}", patch_path.display()))?;
+            .with_context(|| format!("read patch {}", patch_path.display()))?;
         update(&mut hash, &patch);
     }
-    Ok(format!("{FFMPEG_PATCHSET_VERSION}-{hash:016x}"))
+    Ok(format!("{version}-{hash:016x}"))
 }
 
 fn apply_unified_patch(source_root: &Path, patch: &str) -> Result<PatchApplication> {
@@ -3395,10 +3401,28 @@ fn ensure_gas_preprocessor_executable(path: &Path) -> Result<()> {
         return Ok(());
     }
     let shell = posix_shell().context("required POSIX shell was not found")?;
-    run(Command::new(shell).arg("-lc").arg(format!(
-        "chmod +x {}",
-        shell_quote(&path_to_forward_slashes(path))
-    )))
+    let mut command = gas_preprocessor_chmod_command(&shell, path);
+    run(&mut command)
+}
+
+fn gas_preprocessor_chmod_command(shell: &Path, path: &Path) -> Command {
+    let target = path_to_forward_slashes(path);
+    if let Some(chmod) = shell
+        .parent()
+        .map(|dir| dir.join("chmod.exe"))
+        .filter(|candidate| candidate.is_file())
+    {
+        let mut command = Command::new(chmod);
+        command.arg("+x").arg(target);
+        return command;
+    }
+    let mut command = Command::new(shell);
+    command
+        .arg("-c")
+        .arg(format!("chmod +x {}", shell_quote(&target)))
+        .env("MSYS2_PATH_TYPE", "inherit")
+        .env("MSYS2_ARG_CONV_EXCL", "*");
+    command
 }
 
 fn apply_ffmpeg_assembler_path(command: &mut Command, target: NativeTarget, dir: Option<&Path>) {
@@ -3809,7 +3833,7 @@ fn ffmpeg_build_marker_is_current(layout: &WorkspaceLayout, options: DepsOptions
         marker.contains("android_api=n/a\n")
     };
     let patchset_is_current = ffmpeg_patchset_id(&layout.root)
-        .is_ok_and(|patchset| ffmpeg_build_marker_has_current_patchset(&marker, &patchset));
+        .is_ok_and(|patchset| build_marker_has_current_patchset(&marker, &patchset));
     marker.contains(&format!("ffmpeg={FFMPEG_VERSION}\n"))
         && marker.contains(&format!("profile={}\n", profile_name(options.profile)))
         && marker.contains(&format!(
@@ -3870,7 +3894,9 @@ fn dav1d_build_marker_is_current(layout: &WorkspaceLayout, options: DepsOptions)
     } else {
         marker.contains("android_api=n/a\n")
     };
-    api_is_current && {
+    let patchset_is_current = dav1d_patchset_id(&layout.root)
+        .is_ok_and(|patchset| build_marker_has_current_patchset(&marker, &patchset));
+    api_is_current && patchset_is_current && {
         native_static_lib_exists(&layout.dav1d_prefix, "dav1d")
             && layout.dav1d_prefix.join("include/dav1d/dav1d.h").is_file()
             && layout.dav1d_prefix.join("lib/pkgconfig/dav1d.pc").is_file()
@@ -3903,7 +3929,7 @@ fn ffmpeg_build_marker_has_current_flags(
         .is_some_and(|flags| flags == expected)
 }
 
-fn ffmpeg_build_marker_has_current_patchset(marker: &str, expected: &str) -> bool {
+fn build_marker_has_current_patchset(marker: &str, expected: &str) -> bool {
     marker
         .lines()
         .find_map(|line| line.strip_prefix("patchset="))
@@ -3911,9 +3937,12 @@ fn ffmpeg_build_marker_has_current_patchset(marker: &str, expected: &str) -> boo
 }
 
 fn shell_escape(value: &str) -> String {
+    // FFmpeg expands --cc and the include/library flags from shell variables.
+    // Quotes added just because a path contains e.g. 项目 become literal
+    // filename characters there. Unicode letters and digits need no quoting.
     if value
         .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | ':' | '.' | '_' | '-'))
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, '/' | ':' | '.' | '_' | '-' | '+'))
     {
         return value.to_string();
     }
@@ -3931,7 +3960,7 @@ fn write_profile_metadata(
     fs::write(
         layout.dist_dir.join("erika-native-deps.txt"),
         format!(
-            "profile={}\ntarget={}\nandroid_api={}\nffmpeg={}\nffmpeg_patchset={}\nffmpeg_dist={}\ndav1d={}\ndav1d_dist={}\nzlib={}\nzlib_dist={}\nlibass={}\nlibass_source={}\nharfbuzz={}\nharfbuzz_source={}\nfreetype={}\nfreetype_source={}\nfribidi={}\nfribidi_source={}\n",
+            "profile={}\ntarget={}\nandroid_api={}\nffmpeg={}\nffmpeg_patchset={}\nffmpeg_dist={}\ndav1d={}\ndav1d_patchset={}\ndav1d_dist={}\nzlib={}\nzlib_dist={}\nlibass={}\nlibass_source={}\nharfbuzz={}\nharfbuzz_source={}\nfreetype={}\nfreetype_source={}\nfribidi={}\nfribidi_source={}\n",
             profile_name(profile),
             target.triple().unwrap_or("host"),
             if target.is_android() {
@@ -3943,6 +3972,7 @@ fn write_profile_metadata(
             ffmpeg_patchset,
             layout.ffmpeg_prefix.display(),
             DAV1D_VERSION,
+            dav1d_patchset_id(&layout.root)?,
             layout.dav1d_prefix.display(),
             ZLIB_VERSION,
             layout.zlib_prefix.display(),
@@ -4881,7 +4911,7 @@ fn android_sdk_cmake_tool(tool: &str) -> Option<PathBuf> {
 }
 
 fn posix_shell() -> Option<PathBuf> {
-    msys2_usr_bin()
+    preferred_windows_posix_bin()
         .map(|dir| dir.join("sh.exe"))
         .filter(|path| path.is_file())
         .or_else(|| which("sh"))
@@ -4902,7 +4932,7 @@ fn posix_shell() -> Option<PathBuf> {
 }
 
 fn gnu_make() -> Option<PathBuf> {
-    msys2_usr_bin()
+    preferred_windows_posix_bin()
         .map(|dir| dir.join("make.exe"))
         .filter(|path| path.is_file())
         .or_else(|| which("make"))
@@ -4917,12 +4947,54 @@ fn gnu_make() -> Option<PathBuf> {
         .or_else(android_ndk_make)
 }
 
-fn msys2_usr_bin() -> Option<PathBuf> {
-    env::var_os("MSYS2_ROOT")
+fn preferred_windows_posix_bin() -> Option<PathBuf> {
+    let explicit_msys2_root = env::var_os("MSYS2_ROOT").map(PathBuf::from);
+    let program_files_dirs = ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(env::var_os)
         .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    select_windows_posix_bin(
+        explicit_msys2_root.as_deref(),
+        &program_files_dirs,
+        Path::new("C:/msys64/usr/bin"),
+        cfg!(all(windows, target_arch = "aarch64")),
+    )
+}
+
+fn select_windows_posix_bin(
+    explicit_msys2_root: Option<&Path>,
+    program_files_dirs: &[PathBuf],
+    default_msys2_bin: &Path,
+    prefer_native_git_on_arm64: bool,
+) -> Option<PathBuf> {
+    if let Some(msys2_bin) = explicit_msys2_root
         .map(|root| root.join("usr/bin"))
         .filter(|path| path.is_dir())
-        .or_else(|| existing_path("C:/msys64/usr/bin"))
+    {
+        return Some(msys2_bin);
+    }
+
+    let git_usr_bin = || {
+        program_files_dirs
+            .iter()
+            .map(|root| root.join("Git/usr/bin"))
+            .find(|dir| dir.join("sh.exe").is_file())
+    };
+    let msys2_default = || {
+        default_msys2_bin
+            .is_dir()
+            .then(|| default_msys2_bin.to_path_buf())
+    };
+
+    // On Windows ARM64, Git for Windows ships native ARM64 msys-2.0.dll/sh.exe,
+    // whereas C:\msys64\usr\bin runs under x64 emulation and can fail with
+    // STATUS_SINGLE_STEP (0x80000004) when spawning login/forked shells.
+    if prefer_native_git_on_arm64 {
+        git_usr_bin().or_else(msys2_default)
+    } else {
+        msys2_default().or_else(git_usr_bin)
+    }
 }
 
 fn windows_posix_bin_dirs() -> Vec<PathBuf> {
@@ -4988,7 +5060,7 @@ fn ffmpeg_make_command(
         .collect::<Vec<_>>()
         .join(" && ");
         command
-            .arg("-lc")
+            .arg("-c")
             .arg(make_line)
             .env("MSYS2_PATH_TYPE", "inherit")
             .env("MSYS2_ARG_CONV_EXCL", "*");
@@ -5030,8 +5102,8 @@ fn append_windows_posix_paths(command: &mut Command) {
     if !cfg!(windows) {
         return;
     }
-    if let Some(msys2_bin) = msys2_usr_bin() {
-        prepend_path_to_command(command, &msys2_bin);
+    if let Some(posix_bin) = preferred_windows_posix_bin() {
+        prepend_path_to_command(command, &posix_bin);
         return;
     }
     let dirs = windows_posix_bin_dirs();
@@ -5813,6 +5885,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ffmpeg_tool_paths_keep_unicode_without_literal_quotes() {
+        let path = "/Users/dev/项目/Erika/编译/bin/clang++";
+        assert_eq!(ffmpeg_flag_path_arg(Path::new(path)), path);
+        assert_eq!(shell_escape("项目 with spaces"), "'项目 with spaces'");
+        assert_eq!(shell_escape("$HOME/项目"), "'$HOME/项目'");
+    }
+
     #[cfg(unix)]
     #[test]
     fn ffmpeg_shell_shim_preserves_version_operator_arguments() {
@@ -6009,20 +6089,34 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_markers_require_current_patchset_revision() {
-        let patchset = "erika-android-mediacodec-v1-deadbeef";
-        assert!(!ffmpeg_build_marker_has_current_patchset(
-            &format!("ffmpeg={FFMPEG_VERSION}\n"),
-            patchset
-        ));
-        assert!(!ffmpeg_build_marker_has_current_patchset(
-            &format!("ffmpeg={FFMPEG_VERSION}\npatchset=stale\n"),
-            patchset
-        ));
-        assert!(ffmpeg_build_marker_has_current_patchset(
-            &format!("ffmpeg={FFMPEG_VERSION}\npatchset={patchset}\n"),
-            patchset
-        ));
+    fn decoder_markers_require_current_patchset_revision() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        for (decoder, version, patches, current) in [
+            (
+                "ffmpeg",
+                FFMPEG_PATCHSET_VERSION,
+                FFMPEG_PATCHES,
+                ffmpeg_patchset_id(root).unwrap(),
+            ),
+            (
+                "dav1d",
+                DAV1D_VERSION,
+                DAV1D_PATCHES,
+                dav1d_patchset_id(root).unwrap(),
+            ),
+        ] {
+            let previous = patchset_id(root, version, &patches[..patches.len() - 1]).unwrap();
+            let marker = format!("{decoder}={version}\n");
+            assert!(!build_marker_has_current_patchset(&marker, &current));
+            assert!(!build_marker_has_current_patchset(
+                &format!("{marker}patchset={previous}\n"),
+                &current
+            ));
+            assert!(build_marker_has_current_patchset(
+                &format!("{marker}patchset={current}\n"),
+                &current
+            ));
+        }
     }
 
     #[test]
@@ -6117,6 +6211,90 @@ mod tests {
         assert_eq!(paths[0], vs_bin);
         assert_eq!(paths[1], system_bin);
         assert!(paths.iter().any(|path| path == &msys_bin));
+    }
+
+    #[test]
+    fn windows_arm64_prefers_git_posix_bin_unless_msys2_root_is_explicit() {
+        let temp = env::temp_dir().join(format!(
+            "erika-xtask-posix-bin-select-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        let program_files = temp.join("Program Files");
+        let git_usr_bin = program_files.join("Git/usr/bin");
+        let default_msys2_bin = temp.join("msys64/usr/bin");
+        let explicit_msys2_root = temp.join("custom-msys2");
+        let explicit_msys2_bin = explicit_msys2_root.join("usr/bin");
+        fs::create_dir_all(&git_usr_bin).unwrap();
+        fs::create_dir_all(&default_msys2_bin).unwrap();
+        fs::create_dir_all(&explicit_msys2_bin).unwrap();
+        fs::write(git_usr_bin.join("sh.exe"), b"").unwrap();
+
+        assert_eq!(
+            select_windows_posix_bin(
+                None,
+                std::slice::from_ref(&program_files),
+                &default_msys2_bin,
+                true,
+            ),
+            Some(git_usr_bin.clone())
+        );
+        assert_eq!(
+            select_windows_posix_bin(
+                Some(&explicit_msys2_root),
+                std::slice::from_ref(&program_files),
+                &default_msys2_bin,
+                true,
+            ),
+            Some(explicit_msys2_bin)
+        );
+        assert_eq!(
+            select_windows_posix_bin(
+                None,
+                std::slice::from_ref(&program_files),
+                &default_msys2_bin,
+                false,
+            ),
+            Some(default_msys2_bin)
+        );
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn gas_preprocessor_chmod_avoids_login_shell() {
+        let temp = env::temp_dir().join(format!("erika-xtask-gas-chmod-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        let with_chmod = temp.join("with-chmod");
+        let without_chmod = temp.join("without-chmod");
+        fs::create_dir_all(&with_chmod).unwrap();
+        fs::create_dir_all(&without_chmod).unwrap();
+        let shell_with_chmod = with_chmod.join("sh.exe");
+        let chmod_exe = with_chmod.join("chmod.exe");
+        let shell_without_chmod = without_chmod.join("sh.exe");
+        fs::write(&shell_with_chmod, b"").unwrap();
+        fs::write(&chmod_exe, b"").unwrap();
+        fs::write(&shell_without_chmod, b"").unwrap();
+
+        let target = temp.join("tools/gas-preprocessor.pl");
+        let direct = gas_preprocessor_chmod_command(&shell_with_chmod, &target);
+        assert_eq!(direct.get_program(), chmod_exe.as_os_str());
+        assert_eq!(
+            direct.get_args().collect::<Vec<_>>(),
+            vec![
+                OsStr::new("+x"),
+                OsStr::new(&path_to_forward_slashes(&target))
+            ]
+        );
+
+        let fallback = gas_preprocessor_chmod_command(&shell_without_chmod, &target);
+        assert_eq!(fallback.get_program(), shell_without_chmod.as_os_str());
+        let args = fallback
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(args[0], "-c");
+        assert!(args[1].starts_with("chmod +x "));
+        let _ = fs::remove_dir_all(&temp);
     }
 
     #[cfg(windows)]

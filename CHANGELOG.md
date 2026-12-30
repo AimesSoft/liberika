@@ -4,11 +4,145 @@
 
 ## Unreleased
 
+### Renderer
+
+- The wgpu, D3D11 and Metal shaders skip the costly IPT round trip for SDR video with matching source and output primaries. Cross-gamut conversion is preserved.
+- Metal, D3D11 and wgpu reuse the HDR-to-SDR video image across display ticks. Subtitles, danmaku and post-processing still update on every tick (#303).
+- Added an optional 65³ wgpu tone-mapping table and adaptive reuse of the clean video image. Shared gamut generation now coalesces identical requests.
+- Android `Auto` can present opaque HDR video as HDR10 through Vulkan. SDR remains the default. Android and OpenHarmony reuse private Vulkan conversion targets.
+- Added `setSubtitleLayout` for placing subtitles relative to the full output, including black bars (#313). wgpu caches subtitle images and batches mask and emoji draws.
+- Native wgpu now reuses software upload buffers, specializes common SDR draws and delivers Linux Flutter pixels directly from the readback buffer.
+- Software playback on Metal, D3D11 and wgpu preserves up to ten bits for supported 4:2:2, 4:4:4 and high-depth RGB sources. HDR10 scene measurements now average PQ codes directly.
+- Reuse libass text state and bitmap subtitle textures. Open-ended text avoids rebuilding a script on every tick. Metal and D3D11 refresh changed pixels independently of placement.
+- Fixed Android H.264 MediaCodec startup stalls and ARM64 AV1 software decoding on devices reporting SVE2 without SVE. Rebuild bundled dependencies with `xtask deps build`. See the [rendering guide](docs/rendering.md).
+
+### Playback
+
+- Keep local and Android file handles open for positional reads. Cached HTTP and in-memory subtitle reads can borrow data. Preserve the FFmpeg seek buffer on short reads, EOF and interruption.
+- Speed up indexed subtitle seeks and restore long bitmap displays, including palette updates that refer to earlier objects.
+- Android and HarmonyOS now share audio callbacks, rate conversion and recovery. Bulk PCM transfers reduce queue overhead and keep timestamps independent of callback size.
+- Native audio delivery and clock feedback continue between display ticks. Audio-only and background playback start without a video frame. Natural completion waits for the final PCM, including short clips and SoundTouch tails at non-unit speeds.
+- Linux retries a lost PulseAudio connection up to five times, preserving queued audio and pause state.
+
+### HTTP sources
+
+- Native players now fetch same-origin HTTP(S) HLS playlists, segments and AES-128 keys through Erika, including in network-disabled FFmpeg builds (#309).
+- An open can send its HTTP(S) requests through an `http://host:port` proxy
+  (`ErikaOpenOptions.http_proxy`, the `httpProxy` JSON argument,
+  `ErikaPlayer.open(httpProxy:)`, ArkTS `ErikaOpenOptions.httpProxy`). Loopback
+  hosts are never proxied.
+
+### Danmaku
+
+- Import XML and JSON one row at a time and convert typed plugin comments directly. Mode 7 supports multiline text, Z rotation, motion delays, quadratic ease-out and polyline paths with an independent opacity ramp. Filtering and merging preserve each animation.
+- Merge tracks by playback or capture window and refresh the background atlas when memory fonts change. Web accepts duplicate and large source IDs and skips out-of-range live timestamps.
+- Reuse danmaku timelines, atlases and on-screen glyphs. Include merge counts in layout, retain long animations across seeks and restore comments when re-enabled while paused in the browser.
+- Rust hosts can draw danmaku on their own display clock with `set_danmaku_composited(false)` and `danmaku_prepared()`. The presenter shares its layout window and keeps preparing glyphs. Explicit captures with danmaku still include enabled comments.
+
 ### Browser
 
-- The Web runtime is published to npm as `@aimessoft/liberika-web`, and as `@aimessoft/liberika-web-nofont` without the fallback font; Vite bundles it without configuration.
+- Load FFmpeg WASM only for tracks unsupported by WebCodecs. Play AVI files with MPEG-4 Part 2, MJPEG, MPEG-2 video, PCM, AC-3 and DTS.
+- Batch danmaku masks in WebGPU and WebGL2, reuse upload buffers and update active animations without rebuilding later comments.
+- Play embedded PGS, DVD and DVB bitmap subtitles. Reuse GPU textures for recurring ASS masks and update colors during fades.
+- Play embedded SubRip, WebVTT, UTF-8 and MP4 timed text. Use `track.subtitleSupported` to list usable subtitle tracks.
+- Play Annex B H.264 or HEVC and ADTS AAC from MPEG-TS when supported by WebCodecs. Native and browser demuxers share verified TS seek points.
+- Keep high-rate and video-only playback moving between statistics updates. Bound packet and picture queues and avoid extra seek preroll when embedded subtitles no longer need it.
+- Adapt H.264 transport streams for WebCodecs and reuse a canvas when WebGPU cannot copy a frame directly. Browser regression now also runs on Firefox and WebKit.
+- Keep preroll off screen during seeks and resume decoding as soon as there is room. PNG capture waits for a picture at the new position. `stats.presentedVideoTime` reports the displayed timestamp.
+- Playback-rate changes preserve pitch. The worker time-stretches audio with SoundTouch compiled into `media.wasm`, like the native backends, and audio no longer gaps at high rates (#306).
+
+## 0.3.9 - 2026-12-09
+
+### Windows
+
+- Hosts can choose the GPU: `erika_graphics_adapters_json` lists the adapters with their PCI location, and `erika_set_preferred_adapter_luid` makes the D3D11VA decoder and the D3D11 renderer, and with it super-resolution, use one. The Flutter plugin exposes them as `ErikaPlayer.graphicsAdapters()` and `ErikaPlayer.setPreferredGraphicsAdapter()` (#295).
+- The debug HUD and the diagnostics snapshot name the GPU the renderer is on; the HUD also shows the upscaler mode, engine, frames and fallbacks.
+- After the GPU device is removed (a TDR, driver reset or adapter change), the
+  D3D11 renderer rebuilds its device and pipeline instead of failing every frame
+  until playback restarts. Failed D3D11VA imports are counted in the renderer
+  stats (#155).
+- Software P010 frames fall back to the CPU upload when the in-place luma path
+  fails on a live device, instead of failing the frame (#274).
+- The renderer can keep a GPU snapshot of an alpha-blended composition surface,
+  so fading or detaching a video view no longer flashes white (#278).
+
+### Browser
+
+- The Web runtime is published to npm as `@aimessoft/liberika-web`, and as `@aimessoft/liberika-web-nofont` without the fallback font; Vite bundles it without configuration (#279).
 - A page can load the runtime from another origin, such as an npm CDN; `Player.create` takes `workerURL` for hosts that serve `worker.js` themselves.
 - `package.json` in the build output carries the Cargo workspace version (it had stayed at 0.1.8).
+- A WebGPU renderer runs FSR 1.0, ArtCNN C4, Anime4K CNN and custom `.esr` or
+  mpv hook shaders as GPU compute, and falls back to WebGL2 where WebGPU is
+  unavailable (#283).
+- Danmaku cover the whole canvas, including letterbox bars (#285).
+- An embedded ASS cue that began long before a seek target, such as a sign or
+  lyrics, is shown after the seek. Local files and remote files fetched whole
+  are indexed in idle time after the first seek.
+
+### HTTP sources
+
+- Seeking or resuming past 2 GiB works on origins that fail bounded Range
+  requests past the Int32 limit, such as the dandanplay remote media library:
+  those reads use an open-ended Range from the same offset, as ffmpeg does (#291).
+- Exiting or replacing media interrupts an HTTP open that is still pending. A
+  new C ABI interrupt covers this, and the Apple, Android, Linux and OpenHarmony
+  Flutter hosts use it on teardown, as Windows and macOS already did (#290).
+
+### Playback
+
+- HTTP playback uses the same 120 ms audio lead as local files instead of 1.5 s.
+  The deeper lead made audio decode run far ahead and pull video decoding with
+  it, keeping the decoded-frame queue full and frame delivery uneven (#296, #297).
+- Audio with very short frames, such as 48 kHz Dolby TrueHD, no longer underruns:
+  the presenter pump and the worker prefill are bounded by PCM duration rather
+  than by a frame count (#276, #277).
+- A paused end-of-file preview with active audio finishes instead of stalling
+  (#156).
+
+### HDR
+
+- A mastering display peak below 1 nit, such as the 0.0001-nit sentinel some
+  broken masters declare, no longer turns tone mapping off and shows PQ as SDR
+  (#152).
+- HDR10 output keeps the decoded mastering metadata. Tone mapping ignores an
+  implausible sub-nit maximum and uses MaxCLL or the nominal peak instead (#288).
+
+### Subtitles and danmaku
+
+- wgpu (Linux, Android, OpenHarmony, Windows wgpu fallback): heavily styled ASS
+  subtitles no longer crash playback when a frame's subtitle bitmaps together are
+  wider than the GPU's largest texture; they are split across several textures
+  (#292, #293).
+- Colour (COLR) emoji in danmaku, such as Windows 11's Segoe UI Emoji, are no
+  longer drawn high or clipped at the top (#286).
+
+### Rendering
+
+- Metal captures render through an SDR target with correctly packed alpha, and
+  Linux bounds the GPU wait when it tears down direct frames (#155).
+- The Rust presenter reports the upscaler modes and shader support of the active
+  renderer and GPU, and applies an mpv `//!HOOK` GLSL or WGSL RGB post-processing
+  shader on D3D11, Metal and wgpu: `MAIN` before subtitles and danmaku, `OUTPUT`
+  over the composed picture. The C ABI does not expose this yet.
+- Vulkan cooperative-matrix super-resolution streams its input fragments and
+  vectorizes the epilogue, which lowers register pressure; the experimental
+  cross-layer fusion path is removed (#287).
+
+### Integration
+
+- The Flutter, OHPM, Web and C ABI JSON surfaces are aligned (#281):
+  - The Windows Flutter plugin supports `invokeJson`, `getDiagnosticsSnapshot`,
+    `getLogs` and screenshots that include danmaku.
+  - Chapters, container info, track selection, subtitle delay and `sendDanmaku`
+    are available on all seven Flutter platforms.
+  - The OHPM ArkTS SDK covers playback, subtitles, danmaku, export and
+    diagnostics, and its exports run off the caller's thread.
+  - The Web player adds mute and volume, subtitle delay, `clearDanmaku`, block
+    words and container info.
+- `erika::opening::opening_profile_with_request` profiles an opening with
+  `MediaRequest` options (headers, source hint, HTTP buffers) and rejects
+  non-finite durations (#294).
+- The OHPM plugin builds under the strict ArkTS checker (#273).
 
 ## 0.3.8 - 2026-11-20
 

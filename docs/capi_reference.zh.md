@@ -29,6 +29,16 @@ HarmonyOS Flutter bridge 因 ArkTS 平台通道本身传递序列化结构化值
 
 两个族不共享状态；一个进程可同时使用两者，但单个媒体会话只活在一个 handle 里。
 
+### 中断尚未完成的 HTTP 打开操作
+
+调用 `erika_cold_open_cancellation_create` 创建一次性票据，在 presenter 所在线程把它传给
+`erika_presenter_open_with_options_cancellable`。用户停止、退出或切换媒体时，在分发线程调用
+`erika_cold_open_cancellation_interrupt`，再将后续 presenter 操作加入队列。
+它会中断当前打开操作的 HTTP I/O，也支持在打开操作开始前发出中断。已经提交的打开操作会忽略后续中断。
+旧接口 `erika_cold_open_cancellation_cancel` 只取消重试。打开操作和所有中断调用返回后即可释放票据。
+
+使用 JSON 的宿主可以将票据传给 `erika_presenter_open_json_cancellable`。参数和返回值与 JSON 方法 `open` 相同，只有 HTTP(S) 打开会使用票据。
+
 ### Linux Flutter 纹理读回
 
 ```c
@@ -279,7 +289,11 @@ typedef struct ErikaOpenOptions {
   uintptr_t header_count;
   uint64_t http_read_ahead_bytes;   /* 0 = 环境变量，否则 2 MiB */
   uint64_t http_back_buffer_bytes;  /* 0 = 16 MiB 回看预算 */
-  uint64_t reserved[2];             /* 必须为零 */
+  uint64_t start_position_micros;   /* 0 = 从头打开 */
+  const char *http_proxy;           /* NULL 或 "" = 使用环境代理；否则 http://host:port */
+#if UINTPTR_MAX == 0xffffffffu
+  uint32_t http_proxy_padding;      /* 仅 32 位目标；必须为零 */
+#endif
 } ErikaOpenOptions;
 ```
 
@@ -365,10 +379,9 @@ void                  erika_presenter_destroy(ErikaPresenterHandle *handle);
 Swift/FFI 镜像必须使用配套头文件和原生库重新编译，不透明视频应将
 `video_alpha_mode` 初始化为 `0`。
 
-`ErikaPresenterConfig` 选择输出模式（`Sdr`、Apple `AppleEdr`、Android
-`ExtendedLinear`）、请求的 EDR/scRGB 内容 headroom 上限、初始亮度超分，以及
-`video_alpha_mode`（`ErikaVideoAlphaMode`）。Android
-`ExtendedLinear` 是 FP16 extended-linear scRGB，不是 HDR10/PQ。
+Android 的 `Auto` 可为不透明 HDR 视频选择 10 位 BT.2020/PQ 交换链。仅在当前显示器报告支持 HDR10 时传入 `extended_linear = true`，直接合成的 `SurfaceView` 使用 `direct_composition = true`。呈现后检查 `active_encoding == ErikaActiveOutputEncoding_Hdr10Pq`。设备验收和回退码见[渲染指南](rendering.zh.md)。
+
+`ErikaPresenterConfig` 选择输出模式（`Sdr`、`AppleEdr`、`ExtendedLinear`、`Auto`）、EDR/scRGB 亮度余量上限、初始亮度超分和 `video_alpha_mode`（`ErikaVideoAlphaMode`）。Android 的 `ExtendedLinear` 使用 FP16 scRGB。
 `create_with_output_mode` 与 `create_with_output_mode_and_alpha` 是简写；`create` 用默认值
 （SDR、不透明视频、无超分）。返回 `NULL` 表示
 创建失败——检查 `erika_last_error_message`。
@@ -394,6 +407,7 @@ ErikaStatus erika_presenter_set_upscaler(ErikaPresenterHandle *, int32_t mode); 
 ErikaStatus erika_presenter_load_upscaler_model(ErikaPresenterHandle *, const char *name,
                                                const uint8_t *data, uintptr_t len);
 ErikaStatus erika_presenter_clear_upscaler_model(ErikaPresenterHandle *);
+ErikaStatus erika_presenter_set_subtitle_layout(ErikaPresenterHandle *, int32_t layout);
 ErikaStatus erika_presenter_set_subtitle_scale(ErikaPresenterHandle *, double scale);
 ErikaStatus erika_presenter_set_subtitle_font(ErikaPresenterHandle *, const char *family, const char *file_path);
 ErikaStatus erika_presenter_set_subtitle_style(ErikaPresenterHandle *, ErikaSubtitleStyle style);
@@ -418,6 +432,8 @@ luma sampling，报告 `Inactive`，原因见诊断 `upscaler` 对象。Web 没�
 `crates/erika/assets/artcnn/export_artcnn_esr.py` 导出 ArtCNN ONNX），或 FSRCNNX / Anime4K CNN 方言的
 mpv hook shader。只解析权重，从不执行 shader 代码。liberika 不打包 FSRCNNX 与 RAVU/NNEDI3（GPL/LGPL），
 需要由宿主提供这类文件。
+
+`erika_presenter_set_subtitle_layout` 接受 `ErikaSubtitleLayout_Picture`（0，默认画面区域）或 `ErikaSubtitleLayout_Output`（1，包含黑边）。JSON 命令 `setSubtitleLayout` 接受 `{"layout":1}`。设置用于后续绘制、截图和纹理导出，无效参数会保留当前设置。
 
 `set_subtitle_font` 与 `set_subtitle_style` 设置字幕的**回退**外观。family 或
 path 传空即清除该项。颜色为 `0xRRGGBBAA`，默认不透明白色文字（`0xFFFFFFFF`）与
@@ -536,7 +552,10 @@ void erika_subtitle_memory_font_info_free(ErikaSubtitleMemoryFontInfo *info);
 void erika_subtitle_memory_font_status_free( ErikaSubtitleMemoryFontStatus *status);
 ```
 
-`audio_only_tick` 用于无视频表面的音频调度；`get_resource_status` 返回渲染器资源快照。
+无视频表面的后台播放可用 `audio_only_tick`，它会暂停视频解码。启动、跳转、切轨
+和切换倍速时保持所选 tick 循环。原生设备线程在两次 tick 之间补充 PCM 并报告时钟。
+自然播放完毕时，`Ended` 在音频输出排空后发布，设备没有进展时会超时退出。
+`get_resource_status` 返回渲染器资源快照。
 内存字体先注册取得 ID，再按顺序选择回退字体；状态与信息内的分配用对应 `_free` 释放。
 
 `ErikaSubtitleMemoryFontFace` 包含 face index、字体族 JSON、PostScript 名称、weight、italic 与 monospaced。`ErikaSubtitleMemoryFontInfo.faces` 和内嵌字符串随 `erika_subtitle_memory_font_info_free` 一并释放。
@@ -656,6 +675,15 @@ ErikaStatus erika_presenter_windows_flutter_texture_iunknown(ErikaPresenterHandl
 
 仅限 Windows，其他平台不导出此符号。返回最新已完成且不可变的 SDR Flutter GPU 帧，类型为 **已 AddRef 的 `IUnknown*`**。调用方拥有该引用，必须 `Release`；使用帧期间应保留引用，纹理内容在其整个生命周期内不会改变。输出指针为空时返回 `NullPointer`；presenter 有效但尚无已完成 Flutter 纹理时返回 `PlayerError`，并将输出置空。应先驱动渲染再请求帧。
 
+### Windows GPU 适配器
+
+```c
+char *erika_graphics_adapters_json(void);
+void erika_set_preferred_adapter_luid(uint64_t luid);
+```
+
+仅 Windows；其他平台列表为 `NULL`，设置函数不做任何事。默认情况下 D3D11VA 解码器和 D3D11 渲染器使用系统默认适配器，在同时有核显和独显的机器上常常是核显。`erika_graphics_adapters_json` 以 DXGI 顺序返回 JSON 数组：`name`、`luid`（十进制字符串）、`vendorId`、`deviceId`、`dedicatedVideoMemory`、`software`、`systemDefault`、`highPerformance`、`pciLocation`（十六进制 `bus:device.function`，软件与虚拟适配器为 `null`），用 `erika_string_free` 释放。`erika_set_preferred_adapter_luid` 在进程范围内指定之后创建的解码器和渲染器所用的适配器，超分跟随渲染器；`0` 恢复系统默认。请在打开媒体前设置。经 Flutter 纹理显示的视频必须留在 Flutter 所用的适配器上。
+
 ### 渲染循环与事件
 
 ```c
@@ -707,7 +735,7 @@ char *erika_presenter_poll_event_json(ErikaPresenterHandle *);
 与 C 入口对应：播放（`open`、`play`、`pause`、`stop`、`close`、`seek`、
 `setPlaybackRate`、`setVolume`）、轨道与字幕（`tracks`、`trackSelection`、
 `selectAudioTrack`、`selectSubtitleTrack`、`addExternalSubtitle`、
-`removeSubtitleTrack`、`setSubtitleScale`、`setSubtitleFont`、`setSubtitleStyle`、
+`removeSubtitleTrack`、`setSubtitleLayout`、`setSubtitleScale`、`setSubtitleFont`、`setSubtitleStyle`、
 字幕内存字体系列）、弹幕系列（含 `getDanmakuConfig`）、输出与超分（`setUpscaler`、
 `getUpscalerStatus`、`loadUpscalerModelFile`、`clearUpscalerModel`、`setOutputHeadroom`、`getOutputStatus`、`setDebugHudEnabled`）、
 计数（`getPresenterStats`、`getResourceStatus`），以及下文的诊断
@@ -774,7 +802,7 @@ D3D12 SM 6.10 预览；`VideoProcessor` 是 D3D11 video processor 厂商扩展�
 | `headroom_updates` | 运行时 headroom 状态真实变化次数；重复发布相同 ratio/known 不增长。 |
 | `extended_linear_frames` | 通过 active extended-linear 路径呈现的帧数。 |
 
-Fallback 数值是稳定 ABI；新增原因只能追加，不能重排 `0..8`：
+Fallback 数值是稳定 ABI；新增原因只能追加，不能重排 `0..11`：
 
 | 码 | 枚举 | 稳定 label | 含义 |
 |----|------|------------|------|
@@ -787,6 +815,9 @@ Fallback 数值是稳定 ABI；新增原因只能追加，不能重排 `0..8`：
 | 6 | `ScrgbDataSpaceVerificationFailed` | `scrgb_dataspace_verification_failed` | `SCRGB_LINEAR` set/readback 未通过验证。 |
 | 7 | `SurfaceConfigureFailed` | `surface_configure_failed` | 请求的输出 surface configure 失败。 |
 | 8 | `LegacyAppleEdrUnsupported` | `legacy_apple_edr_unsupported` | 在未实现 Apple EDR 的 backend 上请求了该模式。 |
+| 9 | `Hdr10SurfaceFormatUnavailable` | `hdr10_surface_format_unavailable` | 表面缺少 HDR10 所需的 Vulkan 格式与色彩空间组合。 |
+| 10 | `Bt2020PqDataSpaceVerificationFailed` | `bt2020_pq_dataspace_verification_failed` | BT.2020/PQ dataspace 校验失败。 |
+| 11 | `Hdr10OpaqueSurfaceRequired` | `hdr10_opaque_surface_required` | 打包透明通道需要透明表面。 |
 
 `capture_frame_rgba` 是**截图**：把当前合成帧（视频 + 字幕，不含弹幕）离屏渲染进调用方
 分配的 RGBA8 缓冲，按请求的 `width`×`height`（与显示 surface 尺寸无关）。
@@ -817,7 +848,12 @@ free(rgba);
 scale factor 为 1；捕获无需绑定 surface，也不要求先调用 `render_tick`。
 新接口不含调试 HUD，SDR RGBA8、缓冲区和错误约定与截图接口一致。
 捕获会同步准备并缓存短时间窗口；调整尺寸、seek 或修改弹幕配置后，下一次调用可能
-重新准备布局。音频输出仍需常规 `render_tick`；`audio_only_tick` 会暂停视频解码。
+重新准备布局。请持续调用 `render_tick` 或导出原生纹理来驱动视频播放和音频启动。
+`audio_only_tick` 会暂停视频解码。
+
+暂停命令异步执行。`erika_presenter_pause` 返回后，先前已排队的帧仍可能送达。
+需要稳定的暂停截图时，继续调用 `render_tick` 处理在途帧，观察播放位置和
+`ErikaPresenterStats.decoded_video_frames` 是否稳定。仅收到暂停状态事件无法确认画面已经稳定。
 
 Rust 对应入口为 `PresenterRuntime::capture_frame_rgba_with_danmaku(width, height)`：
 
@@ -938,10 +974,11 @@ WARNING → `warn`；libass 0–1 → `error`、2 → `warn`。其它结构化�
 | `ErikaWgpuSurfaceKind` | `Unknown` `MacOsNsView` `MacOsCaMetalLayer` `IosUiView` `WindowsHwnd` `XlibWindow` `WaylandSurface` `AndroidNativeWindow` `OhosNativeWindow` |
 | `ErikaFlutterTextureKind` | `Unknown` `MacOsTextureRegistrar` `IosTextureRegistrar` `AndroidSurfaceTexture` `WindowsTextureRegistrar` `LinuxTextureRegistrar` |
 | `ErikaVideoAlphaMode` | `Opaque` `PackedAlphaRight` |
+| `ErikaSubtitleLayout` | `Picture` `Output` |
 | `ErikaPresenterOutputMode` | `Auto` `Sdr` `AppleEdr` `ExtendedLinear` |
 | `ErikaActiveOutputEncoding` | `SdrSrgb` `AppleEdr` `AndroidExtendedLinearScRgb` `Hdr10Pq` `LinuxExtendedLinearScRgb` |
 | `ErikaOutputSurfaceFormat` | `EightBitUnorm` `TenBitUnorm` `SixteenBitFloat` |
-| `ErikaOutputFallbackReason` | `None` `DisplayHdrUnsupported` `HybridCompositionRequired` `WgpuBackendNotVulkan` `Rgba16FloatSurfaceFormatUnavailable` `NativeWindowDataSpaceApiUnavailable` `ScrgbDataSpaceVerificationFailed` `SurfaceConfigureFailed` `LegacyAppleEdrUnsupported` |
+| `ErikaOutputFallbackReason` | `None` `DisplayHdrUnsupported` `HybridCompositionRequired` `WgpuBackendNotVulkan` `Rgba16FloatSurfaceFormatUnavailable` `NativeWindowDataSpaceApiUnavailable` `ScrgbDataSpaceVerificationFailed` `SurfaceConfigureFailed` `LegacyAppleEdrUnsupported` `Hdr10SurfaceFormatUnavailable` `Bt2020PqDataSpaceVerificationFailed` `Hdr10OpaqueSurfaceRequired` |
 | `ErikaLumaUpscalerMode` | `Off` `ArtCnnC4F16` `ArtCnnC4F32` `ArtCnnC4F16Ds` `ArtCnnC4F16Dn` `ArtCnnC4F32Ds` `ArtCnnC4F32Dn` `ArtCnnR8F64` `Anime4kS` `Anime4kM` `Anime4kL` `Anime4kVl` `Anime4kUl` `Anime4kDenoiseS` `Anime4kDenoiseM` `Anime4kDenoiseL` `Anime4kDenoiseVl` `Anime4kDenoiseUl` `Fsr1` `PlatformVideo` `MetalFxSpatial` `Custom` |
 | `ErikaUpscalerBackendStatus` | `Off` `Inactive` `Building` `Scalar` `SimdgroupMatrix` `CooperativeMatrix` `LinalgMatrix` `VideoProcessor` `VideoToolbox` `MetalFx` `TensorOps` |
 

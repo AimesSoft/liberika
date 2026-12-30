@@ -49,6 +49,10 @@ impl Default for WgpuPostProcess {
 }
 
 impl WgpuPostProcess {
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.shader.is_some()
+    }
+
     pub(crate) fn stage(&self) -> PostProcessStage {
         self.shader
             .as_ref()

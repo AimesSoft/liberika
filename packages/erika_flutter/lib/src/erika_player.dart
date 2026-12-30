@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 
 import 'erika_event.dart';
 import 'gif_export_native.dart';
+import 'platform/erika_transport.dart';
+import 'platform/erika_transport_factory.dart';
 
 enum ErikaGifExportQuality {
   normal(0),
@@ -341,10 +343,27 @@ const int kErikaSubtitleOverrideAll =
     kErikaSubtitleOverrideMargins |
     kErikaSubtitleOverrideBlur;
 
+/// Coordinate space used by subtitles during playback and frame export.
+enum ErikaSubtitleLayout {
+  /// Keep subtitles inside the video picture (default).
+  picture(0),
+
+  /// Use the whole output, including the black bars around the video.
+  output(1);
+
+  const ErikaSubtitleLayout(this.nativeValue);
+
+  final int nativeValue;
+}
+
 enum ErikaOutputMode {
   sdr(0),
   appleEdr(1),
   extendedLinear(2),
+
+  /// Chooses output based on the source and the attached display. On Android,
+  /// opaque HDR content can use a directly composed Vulkan HDR10 SurfaceView.
+  /// SDR content and unsupported HDR paths use SDR output.
   auto(3);
 
   const ErikaOutputMode(this.nativeValue);
@@ -432,6 +451,10 @@ enum ErikaOutputFallbackReason {
   scrgbDataSpaceVerificationFailed(6, 'scrgb_dataspace_verification_failed'),
   surfaceConfigureFailed(7, 'surface_configure_failed'),
   legacyAppleEdrUnsupported(8, 'legacy_apple_edr_unsupported'),
+  hdr10SurfaceFormatUnavailable(9, 'hdr10_surface_format_unavailable'),
+  bt2020PqDataSpaceVerificationFailed(
+      10, 'bt2020_pq_dataspace_verification_failed'),
+  hdr10OpaqueSurfaceRequired(11, 'hdr10_opaque_surface_required'),
   unknown(-1, 'unknown');
 
   const ErikaOutputFallbackReason(this.nativeValue, this.label);
@@ -450,6 +473,9 @@ enum ErikaOutputFallbackReason {
       6 => ErikaOutputFallbackReason.scrgbDataSpaceVerificationFailed,
       7 => ErikaOutputFallbackReason.surfaceConfigureFailed,
       8 => ErikaOutputFallbackReason.legacyAppleEdrUnsupported,
+      9 => ErikaOutputFallbackReason.hdr10SurfaceFormatUnavailable,
+      10 => ErikaOutputFallbackReason.bt2020PqDataSpaceVerificationFailed,
+      11 => ErikaOutputFallbackReason.hdr10OpaqueSurfaceRequired,
       _ => ErikaOutputFallbackReason.unknown,
     };
   }
@@ -1177,6 +1203,56 @@ class _ErikaDanmakuConfigPatch {
       value != null && !listEquals(value, previous);
 }
 
+/// A GPU adapter Erika can decode, upscale and render on (Windows).
+class ErikaGraphicsAdapter {
+  const ErikaGraphicsAdapter({
+    required this.name,
+    required this.luid,
+    required this.vendorId,
+    required this.deviceId,
+    required this.dedicatedVideoMemory,
+    required this.software,
+    required this.systemDefault,
+    required this.highPerformance,
+    this.pciLocation,
+  });
+
+  factory ErikaGraphicsAdapter.fromJson(Map<String, Object?> json) =>
+      ErikaGraphicsAdapter(
+        name: json['name'] as String? ?? '',
+        luid: json['luid'] as String? ?? '',
+        vendorId: (json['vendorId'] as num?)?.toInt() ?? 0,
+        deviceId: (json['deviceId'] as num?)?.toInt() ?? 0,
+        dedicatedVideoMemory:
+            (json['dedicatedVideoMemory'] as num?)?.toInt() ?? 0,
+        software: json['software'] == true,
+        systemDefault: json['systemDefault'] == true,
+        highPerformance: json['highPerformance'] == true,
+        pciLocation: json['pciLocation'] as String?,
+      );
+
+  final String name;
+
+  /// The adapter's LUID as a decimal string; stable until the next reboot or
+  /// driver reload.
+  final String luid;
+  final int vendorId;
+  final int deviceId;
+  final int dedicatedVideoMemory;
+  final bool software;
+
+  /// The adapter the system uses when none is named.
+  final bool systemDefault;
+
+  /// The adapter the system ranks first for high performance.
+  final bool highPerformance;
+
+  /// Where the GPU sits on PCI, as `bus:device.function` in hex: it tells two
+  /// GPUs of one model apart and stays the same across reboots. Null for
+  /// software and virtual adapters, which can repeat a real GPU's name.
+  final String? pciLocation;
+}
+
 class ErikaPlayer {
   ErikaPlayer({
     this.outputMode,
@@ -1195,7 +1271,7 @@ class ErikaPlayer {
         'must be finite and in [1, 10000]; omit it for system-auto headroom',
       );
     }
-    _eventSubscription ??= _events.receiveBroadcastStream().listen(
+    _eventSubscription ??= _channel.receiveBroadcastStream().listen(
       _dispatchNativeEvent,
       onError: (Object error, StackTrace stackTrace) {
         debugPrint('ErikaPlayer event stream error: $error');
@@ -1203,8 +1279,7 @@ class ErikaPlayer {
     );
   }
 
-  static const MethodChannel _channel = MethodChannel('erika_flutter/player');
-  static const EventChannel _events = EventChannel('erika_flutter/events');
+  static final ErikaTransport _channel = createErikaTransport();
   static const int windowOverlayViewId = -1;
   static final Map<int, StreamController<ErikaPlayerEvent>> _controllers =
       <int, StreamController<ErikaPlayerEvent>>{};
@@ -1270,6 +1345,30 @@ class ErikaPlayer {
     return _requireActiveAfter(player);
   }
 
+  /// The trimmed proxy, or null when blank. Throws [ArgumentError] unless it
+  /// looks like `http://host[:port]`; native code checks it in full.
+  @visibleForTesting
+  static String? validateHttpProxy(String? httpProxy) {
+    final value = httpProxy?.trim();
+    if (value == null || value.isEmpty) {
+      return null;
+    }
+    // The error never includes the value: it may hold credentials.
+    if (!_httpProxyPattern.hasMatch(value)) {
+      throw ArgumentError(
+        'must be an http://host:port proxy, without credentials, '
+        'path or any other scheme',
+        'httpProxy',
+      );
+    }
+    return value;
+  }
+
+  static final RegExp _httpProxyPattern = RegExp(
+    r'^http://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.-]+)(:[0-9]{1,5})?/?$',
+    caseSensitive: false,
+  );
+
   /// Opens [uri] for playback.
   ///
   /// [httpReadAheadBytes] overrides the HTTP(S) read-ahead window for this
@@ -1281,6 +1380,11 @@ class ErikaPlayer {
   /// without a network request. Null or zero uses the native 16 MiB default.
   /// Size it from the bitrate for high-bitrate media (a -10 s skip at 71 Mbps
   /// covers ~89 MB). Local files ignore the value.
+  ///
+  /// [httpProxy] sends this open's HTTP(S) requests through an
+  /// `http://host:port` proxy; loopback hosts are never proxied. Null or blank
+  /// uses the `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables.
+  ///
   /// [startPosition] opens the media there instead of at its start: the
   /// engine seeks before presenting, so the first frame shown is the one at
   /// that position. Returns whether this native library takes it (false: the
@@ -1290,9 +1394,11 @@ class ErikaPlayer {
     Map<String, String>? httpHeaders,
     int? httpReadAheadBytes,
     int? httpBackBufferBytes,
+    String? httpProxy,
     ErikaMediaMetadata? metadata,
     Duration? startPosition,
   }) async {
+    final proxy = validateHttpProxy(httpProxy);
     if (httpReadAheadBytes != null && httpReadAheadBytes < 0) {
       throw ArgumentError.value(
         httpReadAheadBytes,
@@ -1317,6 +1423,7 @@ class ErikaPlayer {
         'httpReadAheadBytes': httpReadAheadBytes,
       if (httpBackBufferBytes != null && httpBackBufferBytes > 0)
         'httpBackBufferBytes': httpBackBufferBytes,
+      if (proxy != null) 'httpProxy': proxy,
       'metadata': metadata?.toMap(),
     };
     var startTaken = startPosition == null || startPosition <= Duration.zero;
@@ -1485,6 +1592,19 @@ class ErikaPlayer {
   /// [loadUpscalerModel].
   Future<void> clearUpscalerModel() async {
     await _invokeForPlayer('clearUpscalerModel');
+  }
+
+  /// Changes the subtitle canvas without resizing video or danmaku.
+  /// Returns false if the loaded runtime does not support this setting.
+  Future<bool> setSubtitleLayout(ErikaSubtitleLayout layout) async {
+    try {
+      final reply = await invokeJson('setSubtitleLayout', {
+        'layout': layout.nativeValue,
+      });
+      return reply['ok'] == true;
+    } on UnsupportedError {
+      return false;
+    }
   }
 
   Future<void> setSubtitleScale(double scale) async {
@@ -1953,6 +2073,37 @@ class ErikaPlayer {
       if (height != null) 'height': height,
       if (includeDanmaku) 'includeDanmaku': true,
     });
+  }
+
+  /// The GPU adapters Erika can use, in system order. Empty where the
+  /// platform or the loaded runtime does not offer a choice (only Windows
+  /// does).
+  static Future<List<ErikaGraphicsAdapter>> graphicsAdapters() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.windows) {
+      return const [];
+    }
+    final json = await _channel.invokeMethod<String>('graphicsAdapters');
+    if (json == null || json.isEmpty) return const [];
+    return (jsonDecode(json) as List<Object?>)
+        .whereType<Map<String, Object?>>()
+        .map(ErikaGraphicsAdapter.fromJson)
+        .toList(growable: false);
+  }
+
+  /// Names the adapter, by [ErikaGraphicsAdapter.luid], that players opened
+  /// from now on decode, upscale and render on; null restores the system
+  /// default. Process-wide. Video shown through a Flutter texture must stay on
+  /// Flutter's adapter, so pick another adapter only with window overlay
+  /// views. Returns false where the choice is not supported.
+  static Future<bool> setPreferredGraphicsAdapter(String? luid) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.windows) {
+      return false;
+    }
+    return await _channel.invokeMethod<bool>(
+          'setPreferredGraphicsAdapter',
+          <String, Object?>{'luid': luid},
+        ) ??
+        false;
   }
 
   /// Exports an animated GIF through liberika's independent headless pipeline.

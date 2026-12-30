@@ -25,9 +25,7 @@ use crate::renderer::gamut::{
     GamutLut, GamutLutParams, LUT_SIZE_C, LUT_SIZE_H, LUT_SIZE_I, f32_to_f16,
 };
 use crate::renderer::output::OutputDescription;
-use crate::renderer::pipeline::{
-    ColorRange, SourceColorState, VideoRenderPipeline, VideoUniforms, code_to_primaries,
-};
+use crate::renderer::pipeline::{ColorRange, SourceColorState, VideoRenderPipeline, VideoUniforms};
 
 /// How an HDR frame is rendered for an SDR picture: the uniforms Erika's
 /// renderer would bind for it, and the gamut LUT when one is active.
@@ -65,14 +63,8 @@ impl SdrRendition {
         let target = OutputDescription::sdr().tone_map_target_for(&source);
         let pipeline = VideoRenderPipeline::new(source, target);
         let uniforms = VideoUniforms::from_pipeline(&pipeline, bits > 8, false);
-        let lut = (uniforms.gamut_lut_enabled != 0).then(|| {
-            cached_gamut_lut(GamutLutParams {
-                source: code_to_primaries(uniforms._gamut_primaries >> 8),
-                target: code_to_primaries(uniforms._gamut_primaries & 0xff),
-                min_luma: pq_code(uniforms.tone_map_extra[2]),
-                max_luma: pq_code(target_peak_nits(&uniforms)),
-            })
-        });
+        let lut = (uniforms.gamut_lut_enabled != 0)
+            .then(|| cached_gamut_lut(GamutLutParams::for_pipeline(&pipeline)));
         Some(Self {
             uniforms,
             lut,
@@ -167,9 +159,8 @@ fn frame_bit_depth(frame: &Frame) -> u32 {
     }
 }
 
-/// The LUT for `params` as the renderers sample it: they upload it as an
-/// RGBA16F texture (`pack_rgba16f`), so the texels are rounded to half
-/// precision here too. Generated once per process for the latest two
+/// Match the RGBA16F texture used by Metal, D3D11 and the portable
+/// wgpu fallback by rounding the texels to half precision. Keep the latest two
 /// parameter sets: generation costs a few hundred milliseconds.
 fn cached_gamut_lut(params: GamutLutParams) -> Arc<GamutLut> {
     static CACHE: Mutex<Vec<(GamutLutParams, Arc<GamutLut>)>> = Mutex::new(Vec::new());
@@ -244,12 +235,6 @@ fn scale_to_yuv444(frame: &Frame, bits: u32, width: u32, height: u32) -> Result<
             unsafe { sys::av_frame_free(&mut self.0) };
         }
     }
-    struct OwnedSws(*mut sys::SwsContext);
-    impl Drop for OwnedSws {
-        fn drop(&mut self) {
-            unsafe { sys::sws_free_context(&mut self.0) };
-        }
-    }
     let check = |code: i32, operation: &str| {
         if code < 0 {
             Err(format!("{operation} failed ({code})"))
@@ -265,8 +250,12 @@ fn scale_to_yuv444(frame: &Frame, bits: u32, width: u32, height: u32) -> Result<
     };
     let source = OwnedFrame(unsafe { sys::av_frame_alloc() });
     let output = OwnedFrame(unsafe { sys::av_frame_alloc() });
-    let scaler = OwnedSws(unsafe { sys::sws_alloc_context() });
-    if source.0.is_null() || output.0.is_null() || scaler.0.is_null() {
+    let mut scaler = crate::ffmpeg::SwsContext::new(
+        sys::SwsFlags_SWS_BICUBIC | sys::SwsFlags_SWS_ACCURATE_RND,
+        0,
+    )
+    .ok_or_else(|| "FFmpeg allocation failed".to_string())?;
+    if source.0.is_null() || output.0.is_null() {
         return Err("FFmpeg allocation failed".to_string());
     }
     unsafe {
@@ -289,10 +278,8 @@ fn scale_to_yuv444(frame: &Frame, bits: u32, width: u32, height: u32) -> Result<
             sys::av_frame_get_buffer(output.0, 0),
             "av_frame_get_buffer(HDR export)",
         )?;
-        (*scaler.0).flags = (sys::SwsFlags_SWS_BICUBIC | sys::SwsFlags_SWS_ACCURATE_RND) as _;
-        (*scaler.0).threads = 0;
         check(
-            sys::sws_scale_frame(scaler.0, output.0, source.0),
+            scaler.scale(output.0, source.0),
             "sws_scale_frame(HDR export)",
         )?;
         let (w, h) = (width as usize, height as usize);

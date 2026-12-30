@@ -323,12 +323,30 @@ impl SubtitleBitmapPlane {
         }
     }
 
+    /// A GPU upload row pitch must fit u32 even on 64-bit hosts.
+    pub(crate) fn rgba_byte_len(&self) -> Option<usize> {
+        let row = self.width.checked_mul(4)?;
+        (row as usize).checked_mul(self.height as usize)
+    }
+
     pub fn with_canvas(mut self, width: u32, height: u32) -> Self {
         self.canvas_width = width;
         self.canvas_height = height;
         self
     }
 
+    /// The plane's rectangle in a `viewport_width` × `viewport_height`
+    /// picture.
+    ///
+    /// The canvas a subtitle was authored on (a PGS / DVB / DVD "video
+    /// descriptor", or a supersampled text canvas) is fitted into the
+    /// picture at one scale, centred: the subtitle keeps its shape and its
+    /// place in the canvas. The canvas can be proportioned other than the
+    /// picture it is shown on — a 16:9 PGS canvas whose subtitle sits in
+    /// the bottom bar, on a 2.39:1 frame whose bars were cropped away. The
+    /// whole canvas shrinks into the picture then, keeping its layout and
+    /// margins, instead of being cropped or stretched: a cover mapping cut
+    /// that subtitle off the bottom, per-axis scaling squashed its glyphs.
     pub fn scaled_rect(&self, viewport_width: u32, viewport_height: u32) -> (i32, i32, u32, u32) {
         if self.canvas_width == 0
             || self.canvas_height == 0
@@ -340,7 +358,7 @@ impl SubtitleBitmapPlane {
         let viewport_height = viewport_height.max(1) as f64;
         let canvas_width = self.canvas_width.max(1) as f64;
         let canvas_height = self.canvas_height.max(1) as f64;
-        let scale = (viewport_width / canvas_width).max(viewport_height / canvas_height);
+        let scale = (viewport_width / canvas_width).min(viewport_height / canvas_height);
         let offset_x = (viewport_width - canvas_width * scale) * 0.5;
         let offset_y = (viewport_height - canvas_height * scale) * 0.5;
         (
@@ -432,7 +450,13 @@ impl SubtitleAlphaBitmap {
     }
 
     pub fn is_valid(&self) -> bool {
-        self.alpha.len() >= self.required_len()
+        validate_ass_bitmap(
+            self.placement.width,
+            self.placement.height,
+            self.stride,
+            self.alpha.len(),
+        )
+        .is_ok()
     }
 
     pub fn to_rgba_plane(&self) -> Option<SubtitleBitmapPlane> {
@@ -446,14 +470,15 @@ impl SubtitleAlphaBitmap {
         }
 
         let color = AssColor::from_libass_rgba(self.color_rgba);
-        let mut rgba = vec![0u8; width * height * 4];
+        let len = width.checked_mul(height)?.checked_mul(4)?;
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(len).ok()?;
         for y in 0..height {
             let row_start = y * self.stride;
             for x in 0..width {
                 let coverage = self.alpha[row_start + x];
                 let alpha = multiply_u8(color.alpha, coverage);
-                let pixel = &mut rgba[(y * width + x) * 4..][..4];
-                pixel.copy_from_slice(&[color.red, color.green, color.blue, alpha]);
+                rgba.extend_from_slice(&[color.red, color.green, color.blue, alpha]);
             }
         }
 
@@ -1484,6 +1509,40 @@ impl LibassSubtitleRenderer {
         }
     }
 
+    /// The generated plain-text style is constant across cues. Keep its
+    /// libass renderer, font provider and glyph cache alive until it changes.
+    pub(crate) fn from_plain_text_style(style: &SubtitleAssStyle) -> Result<Self> {
+        Self::from_ass_script_with_style_and_fonts(
+            default_ass_script_header(style),
+            LibassRenderConfig::default(),
+            &style.style,
+            style.memory_fonts.clone(),
+        )
+    }
+
+    pub(crate) fn replace_plain_text(&mut self, frames: &[&DecodedSubtitleFrame]) -> Result<()> {
+        self.flush_events();
+        for frame in frames {
+            for segment in &frame.text {
+                let text = segment.text.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                debug_assert_eq!(segment.format, SubtitleTextFormat::PlainText);
+                // Matroska ASS packets use a unique read order, then layer,
+                // style and margins. The packet time is supplied separately,
+                // including an indefinite duration for an open-ended cue.
+                let chunk = format!(
+                    "{},0,Default,,0,0,0,,{}",
+                    self.chunks.len(),
+                    escape_ass_text(text)
+                );
+                self.process_chunk(&chunk, frame.start.unwrap_or_default(), frame.end)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_ass_track(
         track_id: i64,
         resources: &AssTrackResources,
@@ -1679,6 +1738,9 @@ impl LibassSubtitleRenderer {
     /// style skips libass entirely, so callers can push the current style on
     /// every frame.
     pub fn set_style(&mut self, style: &SubtitleStyleConfig) {
+        if &self.style == style && self.style.font_file_path().is_none() {
+            return;
+        }
         let style = style.clone().normalized();
         let font_path_changed = self.style.font_file_path() != style.font_file_path();
         let loaded_font_changed = style.font_file_path().is_some_and(|path| {
@@ -2986,7 +3048,35 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     fn bitmap_plane_scales_from_subtitle_canvas_to_video_viewport() {
         let plane = SubtitleBitmapPlane::new(800, 905, 322, 60, Vec::new()).with_canvas(1920, 1080);
 
-        assert_eq!(plane.scaled_rect(3840, 1816), (1600, 1638, 644, 120));
+        // A wider viewport (3840x1816) fits the canvas by height and centres
+        // it: the same subtitle keeps its shape and its place in the canvas.
+        assert_eq!(plane.scaled_rect(3840, 1816), (1651, 1522, 541, 101));
+    }
+
+    #[test]
+    fn bitmap_plane_fits_a_169_canvas_subtitle_into_a_239_picture() {
+        // A 16:9 PGS canvas (3840x2160) on a cropped 2.39:1 frame
+        // (3840x1606): the subtitle sits in the canvas's bottom bar, which
+        // the cover mapping cropped away. The canvas shrinks into the
+        // picture instead, un-stretched and inside.
+        let plane =
+            SubtitleBitmapPlane::new(800, 1900, 2240, 120, Vec::new()).with_canvas(3840, 2160);
+
+        let (x, y, width, height) = plane.scaled_rect(3840, 1606);
+
+        assert_eq!((x, y, width, height), (1087, 1413, 1665, 89));
+        assert!(y + height as i32 <= 1606);
+    }
+
+    #[test]
+    fn bitmap_plane_fits_a_1080p_canvas_subtitle_into_a_239_picture() {
+        let plane =
+            SubtitleBitmapPlane::new(400, 950, 1120, 60, Vec::new()).with_canvas(1920, 1080);
+
+        let (x, y, width, height) = plane.scaled_rect(3840, 1606);
+
+        assert_eq!((x, y, width, height), (1087, 1413, 1665, 89));
+        assert!(y + height as i32 <= 1606);
     }
 
     #[test]
@@ -3182,6 +3272,21 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 32,
             ]
         );
+    }
+
+    #[test]
+    fn subtitle_alpha_bitmap_rejects_overlapping_and_overflowing_rows() {
+        let mut bitmap = SubtitleAlphaBitmap::new(
+            SubtitleBitmapPlacement::new(0, 0, 3, 2),
+            3,
+            0xff00ff00,
+            vec![255; 6],
+        );
+        for stride in [0, 2, usize::MAX] {
+            bitmap.stride = stride;
+            assert!(!bitmap.is_valid());
+            assert!(bitmap.to_rgba_plane().is_none());
+        }
     }
 
     #[test]

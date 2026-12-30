@@ -6,13 +6,19 @@ pub(super) struct DanmakuPipeline {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    format: wgpu::TextureFormat,
 }
 
 pub(super) struct DanmakuResources {
     glyph_texture: wgpu::Texture,
     instances: wgpu::Buffer,
     uniforms: wgpu::Buffer,
+}
+
+pub(super) struct PictureCache {
+    atlas: std::sync::Weak<DanmakuColorAtlas>,
+    texture_bytes: u64,
+    pub draw: OverlayDraw,
+    pub vertices: Vec<OverlayUniforms>,
 }
 
 struct TextDraw {
@@ -24,16 +30,17 @@ struct TextDraw {
 #[derive(Default)]
 pub(super) struct DanmakuDraws {
     text: Option<TextDraw>,
-    pictures: Vec<OverlayDraw>,
+    pictures: Option<OverlayDraw>,
 }
 
 impl DanmakuDraws {
     pub(super) fn len(&self) -> usize {
-        usize::from(self.text.is_some()) + self.pictures.len()
+        usize::from(self.text.is_some())
+            + self.pictures.as_ref().map_or(0, |draw| draw.count as usize)
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.text.is_none() && self.pictures.is_empty()
+        self.text.is_none() && self.pictures.is_none()
     }
 }
 
@@ -57,19 +64,36 @@ fn error(message: &str) -> PlayerError {
 }
 
 impl WgpuRenderer {
-    pub(super) fn ensure_danmaku_pipeline(&mut self, format: wgpu::TextureFormat) {
-        if self
-            .danmaku_pipeline
-            .as_ref()
-            .is_some_and(|p| p.format == format)
-        {
-            return;
+    pub(super) fn danmaku_resource_bytes(&self) -> (u64, u64) {
+        use super::resources::texture_bytes;
+        let mut textures = self.danmaku_atlas_cache.as_ref().map_or(0, |atlas| {
+            texture_bytes(&atlas.fill_texture) + texture_bytes(&atlas.outline_texture)
+        });
+        let mut vertices = 0;
+        if let Some(text) = &self.danmaku_resources {
+            textures += texture_bytes(&text.glyph_texture);
+            vertices += text.instances.size();
         }
+        if let Some(pictures) = &self.danmaku_picture_cache {
+            textures += pictures.texture_bytes;
+            vertices += pictures.draw.capacity();
+        }
+        (textures, vertices)
+    }
+
+    pub(super) fn build_danmaku_pipeline(&self, format: wgpu::TextureFormat) -> DanmakuPipeline {
         let shader = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("erika-wgpu-danmaku-shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../wgpu_danmaku.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(
+                    concat!(
+                        include_str!("ui_color.wgsl"),
+                        "\n",
+                        include_str!("../wgpu_danmaku.wgsl")
+                    )
+                    .into(),
+                ),
             });
         let texture_entry = |binding, filterable| wgpu::BindGroupLayoutEntry {
             binding,
@@ -158,12 +182,11 @@ impl WgpuRenderer {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        self.danmaku_pipeline = Some(DanmakuPipeline {
+        DanmakuPipeline {
             pipeline,
             layout,
             sampler,
-            format,
-        });
+        }
     }
 
     pub(super) fn prepare_danmaku_draws(
@@ -178,11 +201,11 @@ impl WgpuRenderer {
         if plan.items.len() > (u32::MAX / 6) as usize {
             return Err(error("danmaku glyph indices exceed u32 texture addressing"));
         }
-        let batch = DanmakuBatch::new(&plan.items);
+        let mut batch = DanmakuBatch::new(&plan.items);
         let text = if batch.instances.is_empty() {
             None
         } else {
-            Some(self.prepare_danmaku_text(plan, &batch, output)?)
+            Some(self.prepare_danmaku_text(plan, &mut batch, output)?)
         };
         // A text-free plan (including one without a mask atlas) still draws emoji.
         let pictures = self.prepare_danmaku_pictures(plan, output)?;
@@ -192,7 +215,7 @@ impl WgpuRenderer {
     fn prepare_danmaku_text(
         &mut self,
         plan: &DanmakuRenderPlan,
-        batch: &DanmakuBatch,
+        batch: &mut DanmakuBatch,
         output: OutputDescription,
     ) -> Result<TextDraw> {
         let limits = self.device.limits();
@@ -259,7 +282,7 @@ impl WgpuRenderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            bytemuck::cast_slice(&texels),
+            bytemuck::cast_slice(texels),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(row_bytes),
@@ -284,7 +307,7 @@ impl WgpuRenderer {
                     plan.viewport.width.max(1) as f32,
                     plan.viewport.height.max(1) as f32,
                 ],
-                output_encoding: u32::from(output.extended_linear),
+                output_encoding: super::ui_encoding(output),
                 // Address the uploaded rectangle, not the larger retained capacity.
                 glyph_width: width,
             }),
@@ -357,9 +380,9 @@ impl WgpuRenderer {
         &mut self,
         plan: &DanmakuRenderPlan,
         output: OutputDescription,
-    ) -> Result<Vec<OverlayDraw>> {
+    ) -> Result<Option<OverlayDraw>> {
         if plan.color_glyphs.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let atlas = plan
             .color_atlas
@@ -380,70 +403,57 @@ impl WgpuRenderer {
                 "danmaku picture atlas is invalid or exceeds texture limits",
             ));
         }
-        let uniform_size = std::mem::size_of::<OverlayUniforms>();
-        let alignment = self
-            .device
-            .limits()
-            .min_uniform_buffer_offset_alignment
-            .max(1) as usize;
-        let stride = uniform_size.div_ceil(alignment) * alignment;
-        let size = stride
-            .checked_mul(plan.color_glyphs.len())
-            .filter(|&n| n as u64 <= self.device.limits().max_buffer_size && n <= u32::MAX as usize)
-            .ok_or_else(|| error("danmaku picture uniforms exceed buffer limits"))?;
-        let mut bytes = vec![0u8; size];
-        for (i, glyph) in plan.color_glyphs.iter().enumerate() {
-            let uniform = OverlayUniforms::picture_rect(
-                glyph.opacity,
-                glyph.rect,
-                glyph.tex_rect,
-                plan.viewport.width,
-                plan.viewport.height,
-            )
-            .for_output(output);
-            bytes[i * stride..i * stride + uniform_size]
-                .copy_from_slice(bytemuck::bytes_of(&uniform));
-        }
-        let texture = self.prepare_danmaku_picture_texture(atlas);
-        let buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("erika-wgpu-danmaku-picture-uniforms"),
-                contents: &bytes,
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let pipeline = self.overlay_pipeline.as_ref().unwrap();
-        let view = texture.create_view(&Default::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("erika-wgpu-danmaku-picture-bind-group"),
-            layout: &pipeline.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &buffer,
-                        offset: 0,
-                        size: std::num::NonZeroU64::new(uniform_size as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&pipeline.sampler),
-                },
-            ],
-        });
-        Ok((0..plan.color_glyphs.len())
-            .map(|i| OverlayDraw {
-                bind_group: bind_group.clone(),
-                dynamic_offset: (i * stride) as u32,
-                _texture: texture.clone(),
-                _uniform: buffer.clone(),
+        let count = plan.color_glyphs.len();
+        let bytes = count
+            .checked_mul(std::mem::size_of::<OverlayUniforms>())
+            .filter(|&n| {
+                n as u64 <= self.device.limits().max_buffer_size && count <= u32::MAX as usize
             })
-            .collect())
+            .ok_or_else(|| error("danmaku picture vertices exceed buffer limits"))?;
+        let vertices = || {
+            plan.color_glyphs.iter().map(|glyph| {
+                OverlayUniforms::picture_rect(
+                    glyph.opacity,
+                    glyph.rect,
+                    glyph.tex_rect,
+                    plan.viewport.width,
+                    plan.viewport.height,
+                )
+                .for_output(output)
+            })
+        };
+        // A weak reference pins the Arc identity without holding decoded
+        // pixels. Versions can repeat when the player changes tracks.
+        if let Some(cache) = &mut self.danmaku_picture_cache
+            && cache.atlas.as_ptr() == std::sync::Arc::as_ptr(atlas)
+            && cache.draw.capacity() >= bytes as u64
+        {
+            cache.vertices.clear();
+            cache.vertices.extend(vertices());
+            cache.draw.update(&self.queue, &cache.vertices);
+            return Ok(Some(cache.draw.clone()));
+        }
+        let texture = self.create_plane_texture(
+            "erika-wgpu-danmaku-picture-atlas",
+            atlas.width,
+            atlas.height,
+            wgpu::TextureFormat::Rgba8Unorm,
+            &atlas.rgba,
+            atlas.width * 4,
+        );
+        let vertices = vertices().collect::<Vec<_>>();
+        let pipeline = self
+            .overlay_pipeline
+            .as_ref()
+            .ok_or_else(|| error("overlay pipeline not initialized"))?;
+        let draw = OverlayDraw::new(&self.device, pipeline, &texture, &vertices)?;
+        self.danmaku_picture_cache = Some(PictureCache {
+            atlas: std::sync::Arc::downgrade(atlas),
+            texture_bytes: atlas.rgba.len() as u64,
+            draw: draw.clone(),
+            vertices,
+        });
+        Ok(Some(draw))
     }
 
     pub(super) fn encode_danmaku_draws(
@@ -463,7 +473,7 @@ impl WgpuRenderer {
             pass.set_vertex_buffer(0, text.instances.slice(..));
             pass.draw(0..4, 0..text.instance_count);
         }
-        if !draws.pictures.is_empty() {
+        if let Some(draw) = &draws.pictures {
             pass.set_pipeline(
                 &self
                     .overlay_pipeline
@@ -471,10 +481,7 @@ impl WgpuRenderer {
                     .expect("overlay pipeline initialized")
                     .pipeline,
             );
-            for draw in &draws.pictures {
-                pass.set_bind_group(0, &draw.bind_group, &[draw.dynamic_offset]);
-                pass.draw(0..4, 0..1);
-            }
+            draw.encode(pass);
         }
     }
 }

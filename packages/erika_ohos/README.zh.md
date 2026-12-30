@@ -109,6 +109,10 @@ struct VideoPage {
 
 `renderTick()` 返回 `ErikaNativeResponse`，用于诊断和获取帧状态。纯音频播放使用 `audioOnlyTick()`，无需渲染 surface。
 
+## 字幕位置
+
+从同一包导入 `ErikaSubtitleLayout`。调用 `player.setSubtitleLayout(ErikaSubtitleLayout.Output)` 让字幕使用包含黑边的整个输出区域。`ErikaSubtitleLayout.Picture` 恢复默认的画面内定位。
+
 ## HTTP 选项
 
 播放 HTTP(S) 时，`open` 接受请求头、预读窗口和回退缓存预算：
@@ -125,5 +129,7 @@ this.player.open('https://example.com/video.mp4', {
 ```
 
 请求头用于 HEAD、Range GET 和预取请求。正数 `httpReadAheadBytes` 覆盖 `ERIKA_HTTP_READAHEAD_BYTES`；为零或省略时使用该环境变量，未设置则默认为 2 MiB。正数 `httpBackBufferBytes` 覆盖 16 MiB 的默认回退缓存预算：已播放的数据会保留在缓存中，缓存范围内回退无需网络请求。高码率媒体应按码率设定（71 Mbps 回退 10 秒约需 89 MB）。本地文件忽略这些选项。
+
+`httpProxy: 'http://127.0.0.1:7890'` 让该次打开的 HTTP(S) 请求经代理发出：不支持认证，`https` 通过 `CONNECT`，回环地址从不走代理，其他协议会使打开失败。省略或空白时沿用 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 和 `NO_PROXY`。
 
 本包采用 MPL-2.0 许可。随包原生依赖的许可见 `THIRD_PARTY_NOTICES.md`。
