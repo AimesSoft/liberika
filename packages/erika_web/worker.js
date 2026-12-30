@@ -9,7 +9,7 @@ import createMedia from "./media.js";
 import { Renderer } from "./renderer.js";
 import { WebGpuRenderer } from "./renderer_webgpu.js";
 import { Source } from "./source.js";
-import { PacketQueue, READ_PACKET } from "./packet_queue.js";
+import { AudioCoverage, PacketQueue, READ_PACKET } from "./packet_queue.js";
 import { VideoFrames } from "./video_frames.js";
 import { videoPacketGate } from "./codecs.js";
 import { decoderSelector, SoftwareDecoder } from "./software_decoder.js";
@@ -57,6 +57,7 @@ let media,
   acceptVideoPacket;
 let frames = new VideoFrames(),
   time = 0,
+  audioTime = 0,
   generation = 0,
   eof = false,
   flushed = false,
@@ -71,6 +72,7 @@ let frames = new VideoFrames(),
   decoderBlocked = false,
   scheduled = false;
 const pendingPackets = new PacketQueue();
+const audioCoverage = new AudioCoverage();
 let seekTarget = 0,
   lastStats = 0,
   decodeError = null,
@@ -219,13 +221,32 @@ function tempoFlush() {
   media._erika_tempo_flush(tempoPtr);
   tempoDrainIntoPending(tempoPtr, tempoChannels);
   const message = tempoEmit(true);
-  if (message)
+  if (message) {
     send(
       "audio",
       { generation, ...message },
       message.planes.map((p) => p.buffer),
     );
+    audioCoverage.deliver(message.timestamp + message.mediaDuration);
+  }
   tempoReset();
+}
+// Keeps the audio clock running where the selected track has no packets.
+function fillAudioHole() {
+  if (!audio) return;
+  const next = pendingPackets.audioStart;
+  const find = () => audioCoverage.silenceUntil(
+    audioTime, tempoRate, next === undefined ? undefined : next / 1e6, performance.now());
+  let until = find();
+  if (until !== null && tempoPtr) {
+    // Play out the samples the stretcher still holds. Audio after the hole
+    // then starts a new stream at its own timestamp.
+    tempoFlush();
+    until = find();
+  }
+  if (until === null) return;
+  audioCoverage.addSilence(until);
+  send("audioHole", { generation, until });
 }
 const enqueue = (fn) => {
   const task = queue.then(fn);
@@ -346,6 +367,7 @@ function makeDecoders() {
           if (epoch !== generation) return;
           const start = data.timestamp / 1e6,
             end = start + data.numberOfFrames / data.sampleRate;
+          audioCoverage.decoded = Math.max(audioCoverage.decoded, end);
           if (end <= seekTarget) return;
           const skip = Math.max(
               0,
@@ -384,6 +406,7 @@ function makeDecoders() {
               { generation: epoch, ...processed },
               processed.planes.map((p) => p.buffer),
             );
+            audioCoverage.deliver(processed.timestamp + processed.mediaDuration);
           } else if (bypass) {
             send(
               "audio",
@@ -395,6 +418,7 @@ function makeDecoders() {
               },
               planes.map((p) => p.buffer),
             );
+            audioCoverage.deliver(end);
           }
           stats.decodedAudio++;
         } finally {
@@ -482,6 +506,7 @@ async function pump() {
       // rates this preroll otherwise starves the first stretched
       // blocks and opens a startup gap.
       if (p.timestamp + (p.duration || 100000) < (seekTarget - 0.1) * 1e6) return;
+      audioCoverage.fed = Math.max(audioCoverage.fed, (p.timestamp + p.duration) / 1e6);
       if (audioConfig.software) return audio.decode(p);
       const chunk = { timestamp: p.timestamp, type: "key", data: p.data };
       if (p.duration > 0) chunk.duration = p.duration;
@@ -504,6 +529,7 @@ async function pump() {
       // Already-read packets obey the same caps at EOF. Decoder output or
       // dequeue resumes preroll promptly. A display tick frees queued frames.
       decoderBlocked = (!videoReady && !frames.full) || (!!audio && !audioReady);
+      fillAudioHole();
       return scan(deadline);
     }
     const result = await call("erika_read");
@@ -532,6 +558,7 @@ async function pump() {
       type: media._erika_packet_key() ? "key" : "delta",
       data: media.HEAPU8.subarray(ptr, ptr + media._erika_packet_size()),
     }, isVideo, isVideo ? videoReady : audioReady, until);
+    audioCoverage.read = Math.max(audioCoverage.read, media._erika_packet_time() / 1e6);
     if (packet) feed(packet);
   }
   if (eof && !pendingPackets.length && !flushed) {
@@ -735,7 +762,8 @@ const methods = {
     eof = false;
     flushed = false;
     subtitleNextChange = 0;
-    time = seekTarget = 0;
+    time = audioTime = seekTarget = 0;
+    audioCoverage.reset(0);
     subtitleDirty = true;
     renderer.clearSubtitles();
     danmaku.load("[]");
@@ -770,7 +798,8 @@ const methods = {
     send("log", { message: "web seek begin" });
     loaded = false;
     generation = epoch;
-    seekTarget = time = Math.max(0, seconds);
+    seekTarget = time = audioTime = Math.max(0, seconds);
+    audioCoverage.reset(time);
     disposeDecoders();
     pendingPackets.clear();
     eof = false;
@@ -904,6 +933,7 @@ const methods = {
 onmessage = ({ data }) => {
   if (data.type === "tick") {
     try {
+      audioTime = Math.max(seekTarget, data.audioTime);
       draw(data.time);
     } catch (e) {
       loaded = false;
