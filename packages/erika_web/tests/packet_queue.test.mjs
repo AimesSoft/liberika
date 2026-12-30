@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { PacketQueue, READ_PACKET } from "../packet_queue.js";
+import { AudioCoverage, PacketQueue, READ_PACKET } from "../packet_queue.js";
 
 const packet = (timestamp, bytes = 1) => ({ timestamp, data: new Uint8Array(bytes).fill(99) });
 
@@ -51,4 +51,33 @@ test("both packet count and retained bytes stop read-ahead until space is releas
     packets.clear();
     assert.equal(packets.length, 0);
   }
+});
+
+test("silence covers a hole in the audio track only when the output is about to run dry", () => {
+  const audio = new AudioCoverage(10);
+  Object.assign(audio, { read: 12.5, fed: 11, decoded: 11 });
+  audio.deliver(11);
+  assert.equal(audio.silenceUntil(10.5, 1, undefined, 0), null, "audio is still queued");
+  assert.equal(audio.silenceUntil(10.95, 1, undefined, 0), 11.2);
+  audio.addSilence(11.2);
+  assert.equal(audio.silenceUntil(10.95, 1, undefined, 0), 11.45, "keep a longer cushion inside the hole");
+  audio.addSilence(11.45);
+  assert.equal(audio.silenceUntil(11, 1, undefined, 0), null, "paused playback does not accumulate silence");
+  assert.equal(audio.silenceUntil(11.2, 1, 11.5, 0), 11.5, "never past the next audio packet");
+  audio.fed = audio.decoded = 11.52;
+  audio.deliver(11.52);
+  assert.equal(audio.silent, false);
+  assert.equal(audio.silenceUntil(11.5, 1, 11.52, 0), null, "contiguous audio is not a hole");
+});
+
+test("a slow or delaying audio decoder is given time before silence replaces it", () => {
+  const audio = new AudioCoverage(0.9);
+  Object.assign(audio, { read: 2.4, fed: 1 });
+  assert.equal(audio.silenceUntil(0.9, 1, undefined, 1000), null);
+  assert.equal(audio.silenceUntil(0.9, 1, undefined, 1050), null);
+  assert.equal(audio.silenceUntil(0.9, 1, undefined, 1100), 1.15, "the last block may never arrive");
+  audio.reset(0.9);
+  Object.assign(audio, { read: 2.4, fed: 1, decoded: 1 });
+  assert.equal(audio.silenceUntil(0.9, 1, undefined, 0), 1.15);
+  assert.equal(audio.silenceUntil(0.9, 4, undefined, 0), 1.9, "cover the same wall time at higher rates");
 });

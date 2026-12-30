@@ -532,6 +532,41 @@ try {
   await page.evaluate(() => player.selectAudio(1));
   assert.equal(await page.evaluate(() => player.info.audioTrack), 1);
   await page.evaluate(() => player.pause());
+  // The audio device drives the clock, so playback must also cross places
+  // where the selected track has no packets, without stalling or stepping back.
+  console.log("stage: audio holes");
+  report.audioHoles = await page.evaluate(async (base) => {
+    const play = async (file, from, to, rate = 1) => {
+      if (file) await player.open(base + "/fixtures/" + file);
+      await player.setRate(rate);
+      await player.seek(from);
+      const times = [], deadline = performance.now() + 5000;
+      await player.play();
+      while (performance.now() < deadline && player.currentTime < to) {
+        times.push(player.currentTime);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const reached = player.currentTime;
+      await player.pause();
+      let back = 0;
+      for (let i = 1; i < times.length; i++) back = Math.max(back, times[i - 1] - times[i]);
+      return { from, to, rate, reached, back };
+    };
+    return [
+      await play("audio-hole.mkv", 0.6, 1.8), // into the hole
+      await play(null, 2.5, 3.2), // no audio within reach
+      await play(null, 4.4, 5.6), // back out of it
+      await play(null, 0.6, 2.6, 2),
+      await play(null, 4, 6, 2),
+      await play("audio-tail.mp4", 2, 2.7), // past the last audio packet
+      await play(null, 4.2, 4.8), // EOF without any audio
+    ];
+  }, base);
+  for (const run of report.audioHoles) {
+    assert.ok(run.reached >= run.to, `clock stalled: ${JSON.stringify(run)}`);
+    assert.ok(run.back < 0.25, `clock stepped back: ${JSON.stringify(run)}`);
+  }
+  await page.evaluate(() => player.setRate(1));
   report.advancedDanmaku = await page.evaluate(renderAdvancedDanmaku, activeRenderer);
   const [start, held, elbow, down, last, expired, replay] = report.advancedDanmaku;
   assert.ok(start.width > 20 && start.height > start.width);
