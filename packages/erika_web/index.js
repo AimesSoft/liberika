@@ -140,7 +140,7 @@ export class Player extends EventTarget {
       const time = this.currentTime;
       if (!this.tickInFlight) {
         this.tickInFlight = true;
-        this.worker.postMessage({ type: "tick", time });
+        this.worker.postMessage({ type: "tick", time, audioTime: this.audioOutput.consumedUntil });
       }
       this.dispatchEvent(new CustomEvent("timeupdate", { detail: time }));
       if (
@@ -182,6 +182,11 @@ export class Player extends EventTarget {
     }
     if (data.type === "audio") {
       if (data.generation === this.generation) this.scheduleAudio(data);
+      return;
+    }
+    if (data.type === "audioHole") {
+      if (data.generation === this.generation)
+        this.audioOutput.fillHole(data.until);
       return;
     }
     if (data.type === "stats") {

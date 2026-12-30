@@ -114,6 +114,7 @@ export class AudioOutput {
 
     this.hasAudio = false;
     this.streamMediaTime = null;
+    this.inHole = false;
     this.eof = false;
     this.outputSampleRate = context.sampleRate || 48000;
 
@@ -308,6 +309,7 @@ export class AudioOutput {
     this.audioBufferedUntil = seconds;
     this.hasAudio = false;
     this.streamMediaTime = null;
+    this.inHole = false;
     this.eof = false;
     this.resampler.reset();
 
@@ -340,6 +342,22 @@ export class AudioOutput {
       );
     }
     if (!planes?.length || !planes[0]?.length) return;
+
+    if (this.inHole) {
+      // Silence already covers part of the hole. Line the samples up with it
+      // exactly: pad what is left, or drop what arrived too late to be heard.
+      const total = planes[0].length;
+      const seconds = stretched ? mediaDuration : total / sampleRate;
+      const skip = Math.ceil(((this.streamMediaTime - timestamp) / seconds) * total - 1e-6);
+      if (skip >= total) return;
+      if (skip > 0) {
+        planes = planes.map((plane) => plane.subarray(skip));
+        timestamp += (skip / total) * seconds;
+        if (stretched) mediaDuration -= (skip / total) * seconds;
+      }
+      this.fillHole(timestamp);
+      this.inHole = false;
+    }
 
     const inputFrames = planes[0].length;
     const targetRate = this.context.sampleRate || sampleRate || 48000;
@@ -383,6 +401,23 @@ export class AudioOutput {
     if (outL.length > 0) {
       this._emitPcm(outL, outR);
     }
+  }
+
+  // The track has no audio before `until`. Queue silence up to there so the
+  // clock, which counts samples, keeps following the video.
+  fillHole(until) {
+    if (this.disposed || this.eof) return;
+    if (!this.hasAudio) {
+      this.hasAudio = true;
+      this.streamMediaTime = this.mediaAnchor;
+      this._initStreamOrigin(this.mediaAnchor);
+    }
+    const gap = until - this.streamMediaTime;
+    if (gap <= 0) return;
+    this.inHole = true;
+    this._handleContainerGap(gap);
+    this.streamMediaTime = until;
+    this.audioBufferedUntil = Math.max(this.audioBufferedUntil, until);
   }
 
   _initStreamOrigin(timestamp) {
@@ -693,6 +728,21 @@ export class AudioOutput {
     }
     if (duration > 0) time = Math.min(time, duration);
     return Math.max(this.mediaAnchor, time);
+  }
+
+  // Media time the device will have consumed by its next callback. This runs
+  // ahead of the audible position in getCurrentTime by the output latency.
+  get consumedUntil() {
+    const now = this.context.currentTime || 0;
+    let seconds = Math.min(0.2, this.context.baseLatency || 0);
+    if (this.backend === "buffer") {
+      seconds += Math.max(0, now - this.audioAnchor);
+    } else if (this.workletClock) {
+      const { playedFrames, active, contextTime } = this.workletClock;
+      seconds += playedFrames / this.outputSampleRate;
+      if (active) seconds += Math.max(0, Math.min(0.05, now - contextTime));
+    }
+    return this.mediaAnchor + seconds * this.rate;
   }
 
   destroy() {

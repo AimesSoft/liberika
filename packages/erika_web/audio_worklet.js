@@ -316,7 +316,8 @@ export class LiberikaAudioProcessor extends BaseProcessor {
       }
     }
 
-    const eofDrained = this.eof && this.available === 0 && this.primed;
+    // A seek past the last audio packet reaches EOF without any samples.
+    const eofDrained = this.eof && this.available === 0;
     this.quantumCount++;
     const stateChanged =
       this.lastReportedGen !== this.generation ||

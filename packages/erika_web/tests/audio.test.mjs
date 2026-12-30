@@ -894,3 +894,87 @@ test("ContinuousResampler handles 24->48 kHz upsampling and 48->44.1 kHz downsam
     assert.ok(maxDelta < maxAllowedStep, `${srcRate}->${dstRate} maxDelta=${maxDelta}`);
   }
 });
+
+// Runs the real worklet processor behind AudioOutput, one quantum at a time.
+async function workletOutput(t) {
+  const previousNode = globalThis.AudioWorkletNode, previousTime = globalThis.currentTime;
+  const context = new Context();
+  context.sampleRate = 48000;
+  context.audioWorklet = { addModule: async () => {} };
+  let processor;
+  globalThis.AudioWorkletNode = class {
+    constructor(_context, _name, options) {
+      processor = new LiberikaAudioProcessor(options);
+      this.port = { onmessage: null, postMessage: (message) => processor.handleMessage(message) };
+      processor.port.postMessage = (data) => this.port.onmessage?.({ data });
+    }
+    connect() {}
+    disconnect() {}
+  };
+  const output = new AudioOutput({ context, destination: {} });
+  t.after(() => {
+    output.destroy();
+    globalThis.AudioWorkletNode = previousNode;
+    globalThis.currentTime = previousTime;
+  });
+  assert.equal(await output.ready, "worklet");
+  const time = () => output.getCurrentTime({ hasInfo: true, hasAudioTrack: true, videoBufferedUntil: 100, duration: 100 });
+  const render = (seconds) => {
+    const left = new Float32Array(Math.round(seconds * 375) * 128);
+    for (let i = 0; i < left.length; i += 128) {
+      globalThis.currentTime = context.currentTime;
+      processor.process([], [[left.subarray(i, i + 128), new Float32Array(128)]]);
+      context.currentTime += 128 / 48000;
+    }
+    return left;
+  };
+  return { output, render, time };
+}
+const tone = (timestamp, frames = 4800, value = 0.5) =>
+  ({ timestamp, sampleRate: 48000, planes: [new Float32Array(frames).fill(value)] });
+
+test("the worklet clock crosses a hole and later audio starts at its own timestamp", async t => {
+  const { output, render, time } = await workletOutput(t);
+  output.reset(0, 1, 1);
+  output.setPlaying(true);
+  output.push(tone(0));
+  render(0.2);
+  assert.ok(Math.abs(time() - 0.1) < 0.02, `stalls without data: ${time()}`);
+  output.fillHole(0.5);
+  output.fillHole(0.4); // stale
+  output.push(tone(0.35)); // too late to be heard at all
+  output.push(tone(0.75));
+  const before = time(), samples = render(0.75);
+  assert.ok(Math.abs(time() - 0.85) < 0.02, `clock after the hole: ${time()}`);
+  const first = samples.findIndex((v) => v > 0.4) / 48000 + before;
+  assert.ok(Math.abs(first - 0.75) < 0.006, `audio resumed at ${first}`);
+});
+
+test("audio overlapping the silence is trimmed instead of delayed", async t => {
+  for (const [rate, extra] of [[1, {}], [2, { mediaDuration: 0.2, mediaEnd: 0.6 }]]) {
+    const { output } = await workletOutput(t);
+    output.reset(0, rate, 1);
+    output.fillHole(0.5);
+    output.push({ ...tone(0.4, 4800), ...extra });
+    const heard = extra.mediaDuration ? 0.6 : 0.5;
+    assert.ok(Math.abs(output.streamMediaTime - heard) < 1e-3, `rate ${rate}: ${output.streamMediaTime}`);
+  }
+});
+
+test("a track without audio at the start position does not hold the clock", async t => {
+  const { output, render, time } = await workletOutput(t);
+  output.reset(20, 2, 1);
+  output.setPlaying(true);
+  output.fillHole(21);
+  render(0.25);
+  assert.ok(Math.abs(time() - 20.5) < 0.02, `clock ${time()}`);
+  assert.ok(Math.abs(output.consumedUntil - 20.5) < 0.03, `device position ${output.consumedUntil}`);
+
+  // A seek past the last audio packet reaches EOF with nothing to play.
+  output.reset(30, 1, 2);
+  render(0.05);
+  assert.equal(time(), 30);
+  output.markEof();
+  render(0.5);
+  assert.ok(Math.abs(time() - 30.5) < 0.02, `clock after EOF ${time()}`);
+});
