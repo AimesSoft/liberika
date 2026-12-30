@@ -9,7 +9,7 @@
 /// These options have no effect on other platforms.
 abstract final class ErikaWebOptions {
   /// The `@aimessoft/liberika-web` version that matches this package.
-  static const String runtimeVersion = '0.3.9';
+  static const String runtimeVersion = '0.4.0';
 
   /// The default location of the runtime's entry module.
   static const String defaultRuntimeUrl =

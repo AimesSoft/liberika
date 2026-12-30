@@ -1,6 +1,6 @@
 {
   "name": "erika",
-  "version": "0.3.9",
+  "version": "0.4.0",
   "description": "Native ArkTS media SDK powered by the liberika engine",
   "main": "Index.ets",
   "author": {
