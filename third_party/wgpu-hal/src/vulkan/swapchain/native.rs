@@ -61,11 +61,19 @@ impl NativeSurface {
 }
 
 // A wgpu format carries no color space. On an explicitly opted-in surface,
-// reserve RGB10A2 exclusively for the exact HDR10 WSI pair. Never expose
-// an SDR-only 10-bit format as a PQ-capable swapchain.
+// reserve RGB10A2 exclusively for the HDR10 WSI pair. Never expose an
+// SDR-only 10-bit format as a PQ-capable swapchain.
+//
+// Android 12/13/14's Vulkan loader never reports `HDR10_ST2084_EXT` for
+// surface formats; it only offers `A2B10G10R10_UNORM_PACK32` with
+// `SRGB_NONLINEAR` (Android 15+ also reports the HDR10 color space). Accept
+// that pair as well once opted in: `surface_color_space` still picks
+// `HDR10_ST2084_EXT` when creating the swapchain, and the loader translates
+// it to the BT2020/ST2084 dataspace on the native window.
 fn map_surface_format(pair: vk::SurfaceFormatKHR, hdr10: bool) -> Option<wgt::TextureFormat> {
     if hdr10 && pair.format == vk::Format::A2B10G10R10_UNORM_PACK32 {
-        return (pair.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT)
+        return (pair.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT
+            || pair.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
             .then_some(wgt::TextureFormat::Rgb10a2Unorm);
     }
     conv::map_vk_surface_formats(pair)
@@ -965,7 +973,9 @@ mod hdr10_tests {
         let sdr = Cs::SRGB_NONLINEAR;
         assert_eq!(map(rgb10, pq, false), None);
         assert_eq!(map(rgb10, sdr, false), Some(Tf::Rgb10a2Unorm));
-        assert_eq!(map(rgb10, sdr, true), None);
+        // Android 12/13/14's loader only reports `rgb10 + sdr`; once opted in
+        // that pair is accepted too.
+        assert_eq!(map(rgb10, sdr, true), Some(Tf::Rgb10a2Unorm));
         assert_eq!(map(rgb10, pq, true), Some(Tf::Rgb10a2Unorm));
         assert_eq!(map(rgb10, Cs::DISPLAY_P3_NONLINEAR_EXT, true), None);
         assert_eq!(map(F::A2R10G10B10_UNORM_PACK32, pq, true), None);
