@@ -2,6 +2,13 @@
 
 [中文](CHANGELOG.zh.md) · [日本語](CHANGELOG.ja.md)
 
+## Unreleased
+
+### Android
+
+- `Auto` can now present HDR10 on Android 12 to 14. It previously always fell back to SDR with `hdr10_surface_format_unavailable` (#325).
+- HDR10 output sends static mastering and content light metadata on devices that do not expose `VK_EXT_hdr_metadata`. The picture could look too dark without it (#325).
+
 ## 0.4.0 - 2026-12-31
 
 ### Upgrading

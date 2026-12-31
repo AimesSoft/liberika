@@ -20,12 +20,14 @@ Flutter 创建 `ErikaPlayer` 时传入 `outputMode: ErikaOutputMode.auto`。
 直接合成表面才设置 `direct_composition`。切换显示器时重新检查，能力变化时重新绑定。
 scRGB 的亮度余量设置只用于 `ExtendedLinear`。
 
-HDR10 需要 Android API 28 及以上、不透明视频和同一表面上的 Vulkan 格式组合
-`A2B10G10R10_UNORM_PACK32` / `HDR10_ST2084_EXT`。通过 Rust 依赖引入 Erika
+HDR10 需要 Android API 28 及以上、不透明视频，以及表面支持 10 位 Vulkan 格式
+`A2B10G10R10_UNORM_PACK32`。Android 15 会将它与 `HDR10_ST2084_EXT` 一起列出。
+Android 12 至 14 的 loader 不列出这个色彩空间，因此内核也接受它与 `SRGB_NONLINEAR` 的组合。
+两种情况下，交换链都使用 `HDR10_ST2084_EXT` 创建。通过 Rust 依赖引入 Erika
 的项目还需在自己的根清单中声明[仓库的 wgpu-hal 补丁](../Cargo.toml)。
 每次配置和调整尺寸后，内核都会读取窗口的 `ADATASPACE_BT2020_PQ`。
-字幕和弹幕在线性光空间合成，再进行 PQ 编码。设备支持 `VK_EXT_hdr_metadata` 时，
-内核还会提交静态母版与内容亮度元数据。截图保持 SDR。
+字幕和弹幕在线性光空间合成，再进行 PQ 编码。内核通过 `VK_EXT_hdr_metadata`
+提交静态母版与内容亮度元数据，设备未提供该扩展时直接写入 `ANativeWindow`。截图保持 SDR。
 
 用 `erika_presenter_get_output_status` 或对应的 JSON 状态核对实际输出。
 HDR10 生效时，编码为 `Hdr10Pq`（3），格式为 `TenBitUnorm`（1），

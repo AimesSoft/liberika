@@ -2,6 +2,13 @@
 
 [中文](CHANGELOG.zh.md) · [English](CHANGELOG.md)
 
+## Unreleased
+
+### Android
+
+- `Auto` が Android 12 から 14 でも HDR10 を出力できるようになりました。以前は常に `hdr10_surface_format_unavailable` で SDR に戻っていました（#325）。
+- `VK_EXT_hdr_metadata` を提供しないデバイスでも、HDR10 出力時にマスタリングディスプレイとコンテンツの輝度に関する静的メタデータを渡します。以前はこのデータがなく、映像が暗くなることがありました（#325）。
+
 ## 0.4.0 - 2026-12-31
 
 ### アップグレード
