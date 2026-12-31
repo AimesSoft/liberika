@@ -22,14 +22,19 @@ its user-allowed HDR types include `HDR_TYPE_HDR10`. Set `direct_composition`
 only for a directly composed surface. Recheck on display changes and reattach
 when eligibility changes. The scRGB headroom settings apply to `ExtendedLinear`.
 
-For HDR10, Erika requires Android API 28+, opaque video and the Vulkan
-pair `A2B10G10R10_UNORM_PACK32` / `HDR10_ST2084_EXT` on that surface.
+For HDR10, Erika requires Android API 28+, opaque video and the 10-bit Vulkan
+format `A2B10G10R10_UNORM_PACK32` on that surface. Android 15 lists it with
+`HDR10_ST2084_EXT`. The Android 12 to 14 loaders do not list that color space,
+so Erika also accepts the format with `SRGB_NONLINEAR`. The swapchain is created
+with `HDR10_ST2084_EXT` in both cases.
 Applications using Erika as a Rust dependency must include the
 [workspace wgpu-hal patch](../Cargo.toml) in their own root manifest.
 The Android window must report `ADATASPACE_BT2020_PQ` after configuration
 and after each resize. The renderer composites subtitles and danmaku in
 linear light before PQ encoding. It publishes static mastering and content
-light metadata when `VK_EXT_hdr_metadata` is available. Captures stay SDR.
+light metadata through `VK_EXT_hdr_metadata`, or directly on the
+`ANativeWindow` when the device does not expose that extension. Captures stay
+SDR.
 
 Check `erika_presenter_get_output_status` or the corresponding JSON status.
 Active HDR10 reports `Hdr10Pq` (3), `TenBitUnorm` (1), dataspace

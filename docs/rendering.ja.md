@@ -21,13 +21,17 @@ Flutter では `ErikaPlayer` の作成時に `outputMode: ErikaOutputMode.auto` 
 ディスプレイが変わったら再判定し、対応状況が変化したら接続し直します。
 scRGB のヘッドルーム設定は `ExtendedLinear` に適用します。
 
-HDR10 には Android API 28 以上、不透明な映像、同じサーフェスで利用できる Vulkan の
-`A2B10G10R10_UNORM_PACK32` と `HDR10_ST2084_EXT` の組み合わせが必要です。
+HDR10 には Android API 28 以上、不透明な映像、サーフェスで利用できる 10 ビットの
+Vulkan フォーマット `A2B10G10R10_UNORM_PACK32` が必要です。Android 15 はこれを
+`HDR10_ST2084_EXT` と組み合わせて列挙します。Android 12 から 14 のローダーはこの色空間を
+列挙しないため、`SRGB_NONLINEAR` との組み合わせも受け入れます。どちらの場合も
+スワップチェーンは `HDR10_ST2084_EXT` で作成します。
 Rust の依存関係として Erika を使う場合、ルートのマニフェストにも
 [wgpu-hal パッチ](../Cargo.toml)を指定してください。
 構成時とサイズ変更時にウィンドウの `ADATASPACE_BT2020_PQ` を読み戻して確認します。
-字幕と弾幕は線形光で合成してから PQ に符号化します。`VK_EXT_hdr_metadata` が利用できれば、
-マスタリングディスプレイとコンテンツの輝度に関する静的メタデータも渡します。スクリーンショットは SDR です。
+字幕と弾幕は線形光で合成してから PQ に符号化します。マスタリングディスプレイとコンテンツの輝度に関する
+静的メタデータは `VK_EXT_hdr_metadata` で渡し、この拡張がないデバイスでは `ANativeWindow` に直接設定します。
+スクリーンショットは SDR です。
 
 `erika_presenter_get_output_status` または対応する JSON で実際の出力を確認します。
 HDR10 が有効なときは `Hdr10Pq`（3）、`TenBitUnorm`（1）、
