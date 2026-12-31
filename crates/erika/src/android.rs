@@ -49,6 +49,122 @@ impl AndroidNativeWindow {
     }
 }
 
+/// `android_smpte2086_metadata` (`system/graphics.h`): mastering display
+/// primaries (CIE xy), white point and luminance range.
+#[repr(C)]
+pub(crate) struct Smpte2086Metadata {
+    pub(crate) display_primary_red: [f32; 2],
+    pub(crate) display_primary_green: [f32; 2],
+    pub(crate) display_primary_blue: [f32; 2],
+    pub(crate) white_point: [f32; 2],
+    pub(crate) max_luminance: f32,
+    pub(crate) min_luminance: f32,
+}
+
+/// `android_cta861_3_metadata`: content light level metadata.
+#[repr(C)]
+pub(crate) struct Cta8613Metadata {
+    pub(crate) max_content_light_level: f32,
+    pub(crate) max_frame_average_light_level: f32,
+}
+
+/// Prefix of Android's `struct ANativeWindow` (`system/window.h`), which the
+/// NDK does not expose. `android_native_base_t` is followed by the legacy
+/// fields and hooks up to `perform`.
+#[repr(C)]
+struct NativeWindowBase {
+    magic: i32,
+    version: i32,
+    reserved: [*mut c_void; 4],
+    inc_ref: usize,
+    dec_ref: usize,
+}
+
+#[repr(C)]
+struct NativeWindowPrefix {
+    common: NativeWindowBase,
+    flags: u32,
+    min_swap_interval: i32,
+    max_swap_interval: i32,
+    xdpi: f32,
+    ydpi: f32,
+    oem: [isize; 4],
+    set_swap_interval: usize,
+    dequeue_buffer_deprecated: usize,
+    lock_buffer_deprecated: usize,
+    queue_buffer_deprecated: usize,
+    query: usize,
+    perform: usize,
+}
+
+const ANDROID_NATIVE_WINDOW_MAGIC: i32 = 0x5f77_6e64;
+const NATIVE_WINDOW_SET_BUFFERS_SMPTE2086_METADATA: i32 = 32;
+const NATIVE_WINDOW_SET_BUFFERS_CTA861_3_METADATA: i32 = 33;
+
+impl AndroidNativeWindow {
+    /// Publishes static HDR10 metadata on the window without
+    /// `VK_EXT_hdr_metadata`.
+    ///
+    /// The Android Vulkan loader only advertises `VK_EXT_hdr_metadata` when
+    /// the `has_HDR_display` board config is true, and rejects device creation
+    /// that requests an unadvertised extension. Displays can still report
+    /// HDR10 capabilities through the composer while that config is unset, so
+    /// use the same hooks the loader's `vkSetHdrMetadataEXT` implementation
+    /// calls: `ANativeWindow::perform` with
+    /// `NATIVE_WINDOW_SET_BUFFERS_SMPTE2086_METADATA` / `_CTA861_3_METADATA`.
+    ///
+    /// The legacy `ANativeWindow` layout and the operation codes are a stable
+    /// platform ABI; the magic value guards against an unexpected layout.
+    pub(crate) fn set_hdr_metadata(
+        &self,
+        smpte: &Smpte2086Metadata,
+        cta: &Cta8613Metadata,
+    ) -> Result<(), String> {
+        // SAFETY: self.raw holds a live ANativeWindow reference for the
+        // duration of this call; the prefix layout matches Android's
+        // struct ANativeWindow (verified by the magic check below).
+        let prefix = unsafe { &*(self.raw.as_ptr() as *const NativeWindowPrefix) };
+        if prefix.common.magic != ANDROID_NATIVE_WINDOW_MAGIC {
+            return Err(format!(
+                "ANativeWindow magic mismatch: 0x{:08x} (version {})",
+                prefix.common.magic, prefix.common.version
+            ));
+        }
+        if prefix.perform == 0 {
+            return Err("ANativeWindow perform hook is null".to_string());
+        }
+        // SAFETY: perform points at Surface::hook_perform for a real
+        // ANativeWindow; the varargs follow the system/window.h wrappers.
+        let perform: unsafe extern "C" fn(*mut c_void, i32, ...) -> i32 =
+            unsafe { std::mem::transmute(prefix.perform) };
+        let result = unsafe {
+            perform(
+                self.raw.as_ptr(),
+                NATIVE_WINDOW_SET_BUFFERS_SMPTE2086_METADATA,
+                smpte as *const Smpte2086Metadata,
+            )
+        };
+        if result != 0 {
+            return Err(format!(
+                "ANativeWindow perform(SMPTE2086_METADATA) failed with {result}"
+            ));
+        }
+        let result = unsafe {
+            perform(
+                self.raw.as_ptr(),
+                NATIVE_WINDOW_SET_BUFFERS_CTA861_3_METADATA,
+                cta as *const Cta8613Metadata,
+            )
+        };
+        if result != 0 {
+            return Err(format!(
+                "ANativeWindow perform(CTA861_3_METADATA) failed with {result}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 type SetBuffersDataSpace = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type GetBuffersDataSpace = unsafe extern "C" fn(*mut c_void) -> i32;
 
