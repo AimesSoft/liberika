@@ -2804,11 +2804,12 @@ impl WgpuRenderer {
                 self.surface.as_mut(),
                 self.current_video.as_ref().and_then(|v| v.source_color),
             ) {
-                match attached
-                    .android
-                    .metadata
-                    .publish(&self.device, &attached.surface, source)
-                {
+                match attached.android.metadata.publish(
+                    &self.device,
+                    &attached.surface,
+                    &attached.android.window,
+                    source,
+                ) {
                     Some(true) => self.hdr10.metadata_updates += 1,
                     Some(false) => self.hdr10.metadata_failures += 1,
                     None => {}

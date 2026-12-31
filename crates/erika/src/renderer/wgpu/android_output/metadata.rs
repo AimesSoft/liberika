@@ -90,51 +90,74 @@ impl MetadataState {
         &mut self,
         device: &wgpu::Device,
         surface: &wgpu::Surface<'_>,
+        window: &crate::android::AndroidNativeWindow,
         source: SourceColorState,
     ) -> Option<bool> {
         use ash::vk;
         self.update(source, |m| {
-            // SAFETY: both guards live through the synchronous Vulkan call.
-            // The renderer owns this configured surface, and cannot resize or
-            // release its swapchain while submitting the current frame.
-            let device = unsafe { device.as_hal::<wgpu::hal::vulkan::Api>() }?;
-            if !device
-                .enabled_device_extensions()
-                .contains(&ash::ext::hdr_metadata::NAME)
+            // The Android Vulkan loader only exposes VK_EXT_hdr_metadata when
+            // the has_HDR_display board config is true, and rejects device
+            // creation that requests an unadvertised extension. HDR-capable
+            // displays can leave that config unset, so fall back to the
+            // window's own metadata hooks instead of giving up.
+            let vulkan_device = unsafe { device.as_hal::<wgpu::hal::vulkan::Api>() };
+            let has_extension = vulkan_device.as_ref().is_some_and(|device| {
+                device
+                    .enabled_device_extensions()
+                    .contains(&ash::ext::hdr_metadata::NAME)
+            });
+            if let Some(device) = vulkan_device
+                && has_extension
+                && let Some(surface) = unsafe { surface.as_hal::<wgpu::hal::vulkan::Api>() }
+                && let Some(swapchain) = surface.raw_native_swapchain()
             {
-                crate::trace::diagnostic(
-                    serde_json::json!({
-                        "event": "video_output_mode", "stage": "hdr10_metadata_unavailable",
-                        "reason": "VK_EXT_hdr_metadata not enabled",
-                    })
-                    .to_string(),
+                let ext = ash::ext::hdr_metadata::Device::new(
+                    device.shared_instance().raw_instance(),
+                    device.raw_device(),
                 );
-                return None;
+                let xy = |c: Chromaticity| vk::XYColorEXT { x: c.x, y: c.y };
+                let data = vk::HdrMetadataEXT {
+                    display_primary_red: xy(m.primaries[0]),
+                    display_primary_green: xy(m.primaries[1]),
+                    display_primary_blue: xy(m.primaries[2]),
+                    white_point: xy(m.white),
+                    max_luminance: m.max_nits,
+                    min_luminance: m.min_nits,
+                    max_content_light_level: m.max_cll,
+                    max_frame_average_light_level: m.max_fall,
+                    ..Default::default()
+                };
+                // SAFETY: enabled extension, live native swapchain on this
+                // device, and one initialized record for one swapchain.
+                unsafe { ext.set_hdr_metadata(&[swapchain], &[data]) };
+                return Some(true);
             }
-            let surface = unsafe { surface.as_hal::<wgpu::hal::vulkan::Api>() }?;
-            let Some(swapchain) = surface.raw_native_swapchain() else {
-                return Some(false);
-            };
-            let ext = ash::ext::hdr_metadata::Device::new(
-                device.shared_instance().raw_instance(),
-                device.raw_device(),
-            );
-            let xy = |c: Chromaticity| vk::XYColorEXT { x: c.x, y: c.y };
-            let data = vk::HdrMetadataEXT {
-                display_primary_red: xy(m.primaries[0]),
-                display_primary_green: xy(m.primaries[1]),
-                display_primary_blue: xy(m.primaries[2]),
-                white_point: xy(m.white),
+            let smpte = crate::android::Smpte2086Metadata {
+                display_primary_red: [m.primaries[0].x, m.primaries[0].y],
+                display_primary_green: [m.primaries[1].x, m.primaries[1].y],
+                display_primary_blue: [m.primaries[2].x, m.primaries[2].y],
+                white_point: [m.white.x, m.white.y],
                 max_luminance: m.max_nits,
                 min_luminance: m.min_nits,
+            };
+            let cta = crate::android::Cta8613Metadata {
                 max_content_light_level: m.max_cll,
                 max_frame_average_light_level: m.max_fall,
-                ..Default::default()
             };
-            // SAFETY: enabled extension, live native swapchain on this device,
-            // and one initialized record for one swapchain.
-            unsafe { ext.set_hdr_metadata(&[swapchain], &[data]) };
-            Some(true)
+            match window.set_hdr_metadata(&smpte, &cta) {
+                Ok(()) => Some(true),
+                Err(error) => {
+                    crate::trace::diagnostic(
+                        serde_json::json!({
+                            "event": "video_output_mode",
+                            "stage": "hdr10_metadata_unavailable",
+                            "reason": error,
+                        })
+                        .to_string(),
+                    );
+                    Some(false)
+                }
+            }
         })
     }
 }
