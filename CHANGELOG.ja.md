@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+### Web
+
+- ブラウザーのデマルチプレクサが、zlib のコンテンツエンコーディングで格納された Matroska トラックを展開します。zlib 圧縮の PGS 字幕を選択して表示でき、トラック切り替えやシークの後も表示されます。
+
 ### Android
 
 - `Auto` が Android 12 から 14 でも HDR10 を出力できるようになりました。以前は常に `hdr10_surface_format_unavailable` で SDR に戻っていました（#325）。

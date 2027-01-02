@@ -180,7 +180,7 @@ HTTPS または localhost で配信します。`VideoFrame`、OffscreenCanvas、
 
 ### コンテナーとシーク
 
-MP4/MOV、Matroska/WebM、MPEG-TS、AVI、FLV、Ogg を読み取ります。WebCodecs は H.264、HEVC、VP8、VP9、AV1、AAC、Opus、Vorbis、MP3、FLAC、ALAC に対応します。ソフトウェアデコーダーは AV1 を除くこれらの形式に加え、MPEG-4 Part 2（Xvid/DivX）、Microsoft MPEG-4 v1–v3、MJPEG、MPEG-1/2 映像、MP2、主な PCM 形式、AC-3、E-AC-3、DTS を扱います。CPU で RGBA 画像を生成し、マルチチャンネル音声をステレオにダウンミックスします。
+MP4/MOV、Matroska/WebM、MPEG-TS、AVI、FLV、Ogg を読み取ります。zlib のコンテンツエンコーディングで格納された Matroska トラック（多くの PGS 字幕トラックが該当します）は、デコード前に展開します。WebCodecs は H.264、HEVC、VP8、VP9、AV1、AAC、Opus、Vorbis、MP3、FLAC、ALAC に対応します。ソフトウェアデコーダーは AV1 を除くこれらの形式に加え、MPEG-4 Part 2（Xvid/DivX）、Microsoft MPEG-4 v1–v3、MJPEG、MPEG-1/2 映像、MP2、主な PCM 形式、AC-3、E-AC-3、DTS を扱います。CPU で RGBA 画像を生成し、マルチチャンネル音声をステレオにダウンミックスします。
 
 WebCodecs での MPEG-TS 再生では Annex B の H.264 / HEVC パラメーターセットと ADTS 形式の AAC を扱います。H.264 はパラメーターセットから `avcC` を作成し、長さを付けて送ります。作成できない場合やブラウザーが非対応と判定した場合は Annex B を試します。HEVC は Annex B のまま、MP4 はコンテナー内のデコーダー設定を使用します。
 

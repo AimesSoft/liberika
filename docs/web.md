@@ -313,7 +313,9 @@ either WebGPU or WebGL2. SharedArrayBuffer and cross-origin isolation are option
 
 ### Containers and seeking
 
-The demuxer reads MP4/MOV, Matroska/WebM, MPEG-TS, AVI, FLV and Ogg. The WebCodecs
+The demuxer reads MP4/MOV, Matroska/WebM, MPEG-TS, AVI, FLV and Ogg. Matroska
+tracks stored with zlib content encoding, including many PGS subtitle tracks,
+are decompressed before decode. The WebCodecs
 adapters handle H.264, HEVC, VP8, VP9, AV1, AAC, Opus, Vorbis, MP3, FLAC and ALAC.
 The software module supports these codecs except AV1, plus MPEG-4 Part 2
 (Xvid/DivX), Microsoft MPEG-4 v1–v3, MJPEG, MPEG-1/2 video, MP2, common PCM formats,

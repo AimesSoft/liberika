@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+### 浏览器
+
+- 浏览器解封装会解开使用 zlib 内容编码的 Matroska 轨道。zlib 压缩的 PGS 字幕可以选中并显示，切换字幕或跳转后也一样。
+
 ### Android
 
 - `Auto` 现在可以在 Android 12 至 14 上输出 HDR10。此前总是以 `hdr10_surface_format_unavailable` 回退到 SDR（#325）。

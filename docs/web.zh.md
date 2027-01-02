@@ -246,7 +246,8 @@ Web Audio 和 WebGPU 或 WebGL2。每个播放器使用一个 Worker，无需 Sh
 
 ### 容器与跳转
 
-支持 MP4/MOV、MKV/WebM、MPEG-TS、AVI、FLV 和 Ogg。WebCodecs 适配 H.264、HEVC、
+支持 MP4/MOV、MKV/WebM、MPEG-TS、AVI、FLV 和 Ogg。使用 zlib 内容编码的 Matroska
+轨道（许多 PGS 字幕轨如此）会在解码前解压。WebCodecs 适配 H.264、HEVC、
 VP8、VP9、AV1、AAC、Opus、Vorbis、MP3、FLAC 和 ALAC。除 AV1 外，软解也支持上述编码，
 还可解码 MPEG-4 Part 2（Xvid/DivX）、Microsoft MPEG-4 v1–v3、MJPEG、MPEG-1/2 视频、
 MP2、常见 PCM 格式、AC-3、E-AC-3 和 DTS。软解使用 CPU 生成 RGBA 视频帧，多声道音频会混为立体声。
