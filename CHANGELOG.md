@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+### Web
+
+- The browser demuxer decompresses Matroska tracks stored with zlib content
+  encoding. zlib-compressed PGS subtitles can be selected and displayed,
+  including after a track switch or seek.
+
 ### Android
 
 - `Auto` can now present HDR10 on Android 12 to 14. It previously always fell back to SDR with `hdr10_surface_format_unavailable` (#325).
